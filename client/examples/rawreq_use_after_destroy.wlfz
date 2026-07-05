@@ -1,0 +1,15 @@
+# wlfz v1
+# Destroy a region through libwayland, then keep using its id on the wire.
+connect c0
+bind c0 comp wl_compositor 6
+req comp.create_region new:reg
+req reg.add i:0 i:0 i:10 i:10
+req reg.destroy
+roundtrip c0
+# typed path refuses: skip:dead
+req reg.add i:0 i:0 i:5 i:5
+# raw path sends wl_region.add (opcode 1) on the stale id -> wl_display.error
+rawreq reg 1 i:0 i:0 i:5 i:5
+roundtrip c0
+# connection is gone now: skip:conn_dead
+req comp.create_surface new:s

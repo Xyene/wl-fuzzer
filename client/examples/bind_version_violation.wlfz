@@ -1,0 +1,7 @@
+# wlfz v1
+# bind clamps to the advertised version; bind! sends exactly what is asked.
+connect c0
+bind c0 seat_ok wl_seat 99
+roundtrip c0
+bind! c0 seat_bad wl_seat 99
+roundtrip c0

@@ -1,0 +1,30 @@
+# wlfz v1
+# A correct xdg_toplevel: configure ack via $ev, shm buffer, frame callback.
+# The second ack uses $ev! (each configure value usable once): the repeat is
+# skip:stale instead of a protocol error.
+connect c0
+bind c0 comp wl_compositor 6
+bind c0 shm wl_shm 1
+bind c0 wm xdg_wm_base 5
+req comp.create_surface new:surf
+req wm.get_xdg_surface new:xs o:surf
+req xs.get_toplevel new:top
+req top.set_title s:"wlfz example"
+req top.set_app_id s:"wlfz.example"
+req surf.commit
+roundtrip c0
+req xs.ack_configure u:$ev:xs.configure.0
+req shm.create_pool new:pool h:shm:65536:80 i:65536
+req pool.create_buffer new:buf i:0 i:128 i:128 i:512 u:0
+req surf.attach o:buf i:0 i:0
+req surf.damage_buffer i:0 i:0 i:128 i:128
+req surf.frame new:cb
+req surf.commit
+roundtrip c0
+req xs.ack_configure u:$ev!:xs.configure.0
+req xs.ack_configure u:$ev!:xs.configure.0
+wait 20
+dispatch c0
+req top.set_title s:"wlfz \"quoted\" \xc3\xa9"
+req surf.commit
+roundtrip c0
