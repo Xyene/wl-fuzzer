@@ -1,0 +1,279 @@
+"""Backends: something that boots a compositor, exposes coverage, runs a
+client, and classifies crashes.  Two implementations:
+
+  InstanceBackend -> a harness.instance.Instance (from the target) + the
+                     wlfz-client subprocess
+  MockBackend     -> pure-Python, no compositor; coverage derived from ops; crashes on
+                   the planted P1/P2 patterns.  Used for unit tests + CI of the
+                   engine loop without any of the other components.
+
+All expose the same surface the worker uses:
+    bk.start(); bk.env(); bk.cov_reset(); bk.cov_read()->bytes
+    bk.settle()->str; bk.status()->dict|None; bk.stop()
+    bk.run_client(program_paths, result_path, timeout) -> (rc, [result dicts])
+    bk.ubsan_scan() -> [site dicts]   (new non-fatal UBSan reports since last call)
+"""
+from __future__ import annotations
+
+import json
+import os
+import random
+import subprocess
+import sys
+import time
+
+from cov import MAP_SIZE, ZERO
+
+
+# --------------------------------------------------------------------------
+# Mock backend
+# --------------------------------------------------------------------------
+
+class MockInstance:
+    """Deterministic fake compositor for engine unit tests."""
+
+    def __init__(self, worker_id=0, build="mock", coverage=True, seed=0):
+        self.worker_id = worker_id
+        self.build = build
+        self._map = bytearray(MAP_SIZE)
+        self._status = None
+        self._dead = False
+        self._rt = os.environ.get("TMPDIR", "/tmp")
+        self.rng = random.Random(seed)
+
+    # lifecycle
+    def start(self, timeout=10):
+        self._status = None
+        self._dead = False
+        self._map = bytearray(MAP_SIZE)
+        self._ub_pending = []
+        self._ub_seen = set()      # like libubsan: one report per location per boot
+
+    def ubsan_scan(self, final=None):
+        out, self._ub_pending = getattr(self, "_ub_pending", []), []
+        return out
+
+    def env(self):
+        return {"WAYLAND_DISPLAY": "mock-0", "XDG_RUNTIME_DIR": self._rt}
+
+    def cov_reset(self):
+        self._map = bytearray(MAP_SIZE)
+
+    def cov_read(self):
+        return bytes(self._map)
+
+    def settle(self, timeout=2.0):
+        if self._dead:
+            return "dead"
+        return "ok"
+
+    def status(self):
+        return self._status
+
+    def stop(self):
+        self._dead = True
+
+    # the "client": interpret programs, synthesize coverage + crashes
+    def run_client(self, program_paths, result_path, timeout=8):
+        results = []
+        rc = 0
+        for p in program_paths:
+            with open(p) as f:
+                text = f.read()
+            res, flagged = self._interpret(text, os.path.basename(p))
+            results.append(res)
+            if flagged == "p1":
+                self._status = {
+                    "kind": "asan", "exit_code": None, "signal": 6,
+                    "summary": "heap-buffer-overflow in title_set",
+                    "stack_sig": "handle_set_title|title_store|memcpy",
+                    "report": "SUMMARY: AddressSanitizer: heap-buffer-overflow WLFZ_PLANTED_P1",
+                    "log_tail": "set_title WLFZ_PLANTED_P1"}
+                self._dead = True
+                rc = 4
+            elif flagged == "p2":
+                self._status = {
+                    "kind": "signal", "exit_code": None, "signal": 11,
+                    "summary": "NULL deref after set_buffer_scale(7)+commit",
+                    "stack_sig": "surface_commit|buffer_scale_apply|wlr_surface",
+                    "report": "SIGSEGV buffer scale 7",
+                    "log_tail": "set_buffer_scale 7 / commit"}
+                self._dead = True
+                rc = 4
+            elif flagged == "hang":
+                res["timeout"] = True
+                rc = 5
+        if result_path:
+            with open(result_path, "w") as f:
+                for r in results:
+                    f.write(json.dumps(r) + "\n")
+        return rc, results
+
+    def _interpret(self, text, name):
+        ops = 0
+        executed = 0
+        flagged = None
+        state_title = None
+        scale = {}
+        role = set()
+        for ln in text.splitlines():
+            s = ln.strip()
+            if not s or s.startswith("#"):
+                continue
+            ops += 1
+            executed += 1
+            # synthesize coverage: hash each op token into the map
+            for tok in s.split():
+                h = (hash(tok) & 0x7fffffff) % MAP_SIZE
+                if self._map[h] < 255:
+                    self._map[h] += 1
+            parts = s.split()
+            k = parts[0]
+            # P1: set_title WLFZ_PLANTED_P1
+            if k == "req" and len(parts) >= 3 and parts[1].endswith(".set_title"):
+                if "WLFZ_PLANTED_P1" in s:
+                    flagged = "p1"
+            # track toplevel role creation
+            if k == "req" and len(parts) >= 1 and "get_toplevel" in parts[1]:
+                # host surface name is downstream; approximate: mark any surface role
+                role.add("surface")
+            # P2: set_buffer_scale 7 then commit on a role'd surface
+            if k == "req" and ".set_buffer_scale" in parts[1]:
+                obj = parts[1].split(".")[0]
+                for t in parts[2:]:
+                    if t in ("i:7", "u:7"):
+                        scale[obj] = 7
+            if k == "req" and ".commit" in parts[1]:
+                obj = parts[1].split(".")[0]
+                if scale.get(obj) == 7 and role:
+                    flagged = "p2"
+            # mock non-fatal UBSan site: any WLFZ_MOCK_UBSAN<n> string
+            if "WLFZ_MOCK_UBSAN" in s:
+                import re as _re
+                mm = _re.search(r"WLFZ_MOCK_UBSAN(\d*)", s)
+                loc = "mock/mock.c:%s:1" % (mm.group(1) or "0")
+                seen = getattr(self, "_ub_seen", set())
+                if loc not in seen:
+                    seen.add(loc)
+                    self._ub_seen = seen
+                    import hashlib as _h
+                    getattr(self, "_ub_pending", []).append({
+                        "key": _h.sha1(("%s|mock overflow" % loc).encode()).hexdigest()[:12],
+                        "loc": loc, "type": "mock overflow",
+                        "summary": "UBSan: mock overflow", "stack_sig": "mock_ubsan|main",
+                        "report": loc + ": runtime error: mock overflow"})
+            if k == "wait" and len(parts) >= 2:
+                try:
+                    if int(parts[1]) > 1000:
+                        flagged = "hang"
+                except ValueError:
+                    pass
+        res = {"program": name, "ops_total": ops, "ops_executed": executed,
+               "skipped": [], "degraded": [], "protocol_errors": [],
+               "events_received": executed * 2, "timeout": flagged == "hang",
+               "connect_failed": False, "elapsed_ms": 1}
+        return res, flagged
+
+
+class MockBackend:
+    def __init__(self, worker_id=0, build="mock", coverage=True, seed=0):
+        self.inst = MockInstance(worker_id, build, coverage, seed)
+        self.coverage = coverage
+
+    def start(self, timeout=10): self.inst.start(timeout)
+    def env(self): return self.inst.env()
+    def cov_reset(self): self.inst.cov_reset()
+    def cov_read(self): return self.inst.cov_read()
+    def settle(self, timeout=2.0): return self.inst.settle(timeout)
+    def status(self): return self.inst.status()
+    def stop(self): self.inst.stop()
+    def ubsan_scan(self, final=None): return self.inst.ubsan_scan(final)
+    def run_client(self, paths, result_path, timeout=8):
+        return self.inst.run_client(paths, result_path, timeout)
+
+
+# --------------------------------------------------------------------------
+# Real backend
+# --------------------------------------------------------------------------
+
+class InstanceBackend:
+    """Wraps a harness.instance.Instance + the wlfz-client subprocess.
+
+    `client_bin` is the path to wlfz-client; `target` the target name the
+    client must have been built for (its results report it).
+    """
+
+    def __init__(self, instance, client_bin, coverage=True, target=None):
+        self.inst = instance
+        self.client_bin = client_bin
+        self.coverage = coverage
+        self.target = target
+
+    def start(self, timeout=10):
+        self.inst.start(timeout=timeout)
+
+    def env(self):
+        return self.inst.env()
+
+    def cov_reset(self):
+        if self.coverage and hasattr(self.inst, "cov_reset"):
+            self.inst.cov_reset()
+
+    def cov_read(self):
+        if self.coverage and hasattr(self.inst, "cov_read"):
+            return self.inst.cov_read()
+        return ZERO
+
+    def settle(self, timeout=2.0):
+        return self.inst.settle(timeout=timeout)
+
+    def status(self):
+        return self.inst.status()
+
+    def stop(self):
+        try:
+            self.inst.stop()
+        except Exception:
+            pass
+
+    def ubsan_scan(self, final=None):
+        fn = getattr(self.inst, "ubsan_scan", None)
+        if fn is None:
+            return []
+        try:
+            return fn(final)
+        except Exception:
+            return []
+
+    def run_client(self, paths, result_path, timeout=8):
+        env = dict(os.environ)
+        env.update(self.inst.env())
+        # the client must never write into the compositor's coverage map
+        env.pop("FUZZ_COV_SHM", None)
+        cmd = [self.client_bin, "--result", result_path] + list(paths)
+        rc = 4
+        try:
+            proc = subprocess.run(cmd, env=env, timeout=timeout,
+                                  stdout=subprocess.DEVNULL,
+                                  stderr=subprocess.DEVNULL)
+            rc = proc.returncode
+        except subprocess.TimeoutExpired:
+            rc = 5
+        except FileNotFoundError:
+            rc = 4
+        results = []
+        try:
+            with open(result_path) as f:
+                for line in f:
+                    line = line.strip()
+                    if line:
+                        results.append(json.loads(line))
+        except FileNotFoundError:
+            pass
+        for r in results:
+            got = r.get("target")
+            if self.target and got and got != self.target:
+                raise RuntimeError("%s was built for target %r, not %r "
+                                   "(make -C client TARGET=%s)"
+                                   % (self.client_bin, got, self.target, self.target))
+        return rc, results

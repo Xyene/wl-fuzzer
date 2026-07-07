@@ -1,0 +1,1443 @@
+#!/usr/bin/env python3
+"""Coverage-guided Wayland protocol fuzzer -- engine CLI.
+
+Subcommands:
+    run       multi-worker coverage-guided campaign
+    triage    re-confirm + dedupe + minimize everything in out/<c>/crashes
+    minimize  minimize a single crash dir
+    cmin      corpus minimization (keep a set preserving edge-bucket coverage)
+
+The compositor is chosen with --target/--build/--root/--compositor (see
+harness/targetspec.py). Python 3, stdlib only.
+"""
+from __future__ import annotations
+
+import argparse
+import ctypes
+import hashlib
+import json
+import multiprocessing as mp
+import os
+import random
+import re
+import shlex
+import shutil
+import signal
+import sys
+import time
+import traceback
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.dirname(HERE)
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+if REPO not in sys.path:
+    sys.path.append(REPO)
+
+import cov
+from cov import classify, Virgin, MAP_SIZE
+from ddmin import ddmin
+from wlfz import Program, Line
+from model import Model
+from mutate import Mutator, Ctl
+import backend as backend_mod
+from reqstats import ReqStats, merge as rq_merge, atomic_json
+import targets
+from harness.targetspec import TargetSpec
+
+PROTOCOLS = os.path.join(REPO, "client", "build", "protocols.json")
+REPRO_PY = os.path.join(REPO, "harness", "repro.py")
+SEEDS = os.path.join(REPO, "seeds")
+MEM_WARN_BYTES = 1 * 1024 * 1024 * 1024
+HARD_MAX_WORKERS = 16
+PERIODIC_S = 30.0          # hits.json / reqstats.json / ubsan hit flush cadence
+
+
+# =========================================================================
+# backend construction (poll for real pieces, fall back gracefully)
+# =========================================================================
+
+def mem_available():
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) * 1024
+    except OSError:
+        pass
+    return None
+
+
+# The target spec and ctl settings travel to spawned workers in the
+# environment (multiprocessing uses "spawn": module globals are not shared).
+
+def current_spec():
+    j = os.environ.get("WLFZ_SPEC")
+    return TargetSpec.from_json(j) if j else TargetSpec()
+
+
+def set_spec(spec):
+    os.environ["WLFZ_SPEC"] = spec.to_json()
+
+
+def spec_from_repro(repro, fallback):
+    """Spec recorded in a crash's repro.json, else `fallback`."""
+    t = repro.get("target_spec")
+    return TargetSpec(**t) if isinstance(t, dict) else fallback
+
+
+def make_ctl():
+    """Ctl source for the mutator from the target, or None."""
+    spec = current_spec()
+    t = targets.load(spec.target)
+    samples = t.ctl_samples() if hasattr(t, "ctl_samples") else []
+    gen = getattr(t, "ctl_gen", None)
+    if not samples and not gen:
+        return None
+    return Ctl(allow=targets.ctl_policy_regexes(t), samples=samples, gen=gen,
+               gen_ratio=float(os.environ.get("WLFZ_CTL_GEN_RATIO", "0")),
+               weight=int(os.environ.get("WLFZ_CTL_WEIGHT", "4")))
+
+
+def backend_kind(build, mock):
+    """Decide which backend will be used, without constructing it.
+    Returns 'mock' or 'real'; raises if the real one is unusable."""
+    if mock or build == "mock":
+        return "mock"
+    spec = current_spec()
+    if not os.path.exists(spec.client):
+        raise RuntimeError(
+            "no wlfz-client at %s (make -C client TARGET=%s). "
+            "Pass --mock to run the engine self-test without a compositor."
+            % (spec.client, spec.target))
+    if not spec.compositor and not hasattr(spec.module(), "Instance"):
+        raise RuntimeError("target %r has no launcher; pass --compositor CMD" % spec.target)
+    return "real"
+
+
+def make_backend(build, worker_id, coverage, mock=False, seed=0, ubsan_halt=True):
+    """Construct a backend for the kind backend_kind() chose. No silent mock."""
+    kind = backend_kind(build, mock)
+    if kind == "mock":
+        return backend_mod.MockBackend(worker_id, build, coverage, seed=seed)
+    spec = current_spec()
+    inst = spec.instance(worker_id=worker_id, coverage=coverage, ubsan_halt=ubsan_halt)
+    return backend_mod.InstanceBackend(inst, spec.client, coverage=coverage,
+                                       target=spec.target)
+
+
+MODEL_SOURCE = "unknown"
+BACKEND_KIND = "unknown"
+
+
+class _Deadline(Exception):
+    """Raised to abort minimization when its time budget is exhausted."""
+
+
+def load_model(mock=False):
+    global MODEL_SOURCE
+    if os.path.exists(PROTOCOLS) and not mock:
+        MODEL_SOURCE = PROTOCOLS
+        return Model.load(PROTOCOLS)
+    if not mock and not os.path.exists(PROTOCOLS):
+        # real run must not silently use the tiny test fixture
+        raise RuntimeError("%s missing (make -C client); pass --mock for self-test"
+                           % PROTOCOLS)
+    MODEL_SOURCE = os.path.join(HERE, "testdata_protocols.json")
+    return Model.load(MODEL_SOURCE)
+
+
+def sig_hash_of(stack_sig, summary=None):
+    """Crash bucket id: the ONE place record_crash and --known compute it."""
+    key = stack_sig or (summary if summary is not None else "nosig")
+    return hashlib.sha1(key.encode()).hexdigest()[:12]
+
+
+def load_known(dirs):
+    """--known DIR...: DIR is a crashes/ dir (*/repro.json) or a ubsan/ dir
+    (*/site.json) from earlier runs. Returns (crash_hashes, ubsan_keys, info).
+    Only confirmed crash buckets are preloaded. Unreadable / half-written
+    entries are skipped (a live campaign may be writing them)."""
+    crash, ub = set(), set()
+    info = {"dirs": list(dirs or []), "confirmed": 0, "unconfirmed_skipped": 0,
+            "unreadable": 0, "name_mismatch": [], "ubsan_sites": 0}
+    for d in dirs or []:
+        if not os.path.isdir(d):
+            sys.stderr.write("[engine] --known %s: not a directory\n" % d)
+            continue
+        for name in sorted(os.listdir(d)):
+            sub = os.path.join(d, name)
+            rj = os.path.join(sub, "repro.json")
+            sj = os.path.join(sub, "site.json")
+            if os.path.exists(rj):
+                try:
+                    r = json.load(open(rj))
+                except (OSError, ValueError):
+                    info["unreadable"] += 1
+                    continue
+                if r.get("confirmed") is not True:
+                    info["unconfirmed_skipped"] += 1
+                    continue
+                h = sig_hash_of(r.get("stack_sig") or "", r.get("summary"))
+                if h != name:
+                    info["name_mismatch"].append([name, h])
+                    crash.add(name)          # be generous: dir name is a bucket too
+                crash.add(h)
+                info["confirmed"] += 1
+            elif os.path.exists(sj):
+                try:
+                    j = json.load(open(sj))
+                except (OSError, ValueError):
+                    info["unreadable"] += 1
+                    continue
+                ub.add(j.get("key") or name)
+                info["ubsan_sites"] += 1
+    return crash, ub, info
+
+
+# =========================================================================
+# shared campaign state
+# =========================================================================
+
+class Shared:
+    """Objects shared across worker processes."""
+
+    def __init__(self, workers):
+        self.virgin = mp.Array("B", b"\xff" * MAP_SIZE, lock=False)
+        self.vlock = mp.Lock()
+        mgr = mp.Manager()
+        self.seen_sigs = mgr.dict()        # stack_sig_hash -> attempts|"confirmed"
+        self.hits = mgr.dict()             # stack_sig_hash -> occurrences
+        self.ubsan_sites = mgr.dict()      # site key -> "known" | "new"
+        self.ubsan_hits = mgr.dict()       # site key -> reports seen (<= 1 per boot)
+        self.counters = mgr.dict(execs=0, crashes=0, hangs=0, corpus=0,
+                                 edges=0, skips=0, parse_errs=0, start=time.time())
+        self.clock = mp.Lock()
+        self.stop = mp.Event()
+        self.corpus_lock = mp.Lock()
+
+    def virgin_novel(self, bucketed):
+        vint = int.from_bytes(bytes(self.virgin), "little")  # fast buffer copy
+        return int.from_bytes(bucketed, "little") & vint
+
+    def commit(self, bucketed):
+        """Retire all bits present in bucketed; return edges gained."""
+        with self.vlock:
+            vint = int.from_bytes(bytes(self.virgin), "little")
+            bint = int.from_bytes(bucketed, "little")
+            gained = (bint & vint)
+            if gained == 0:
+                return 0
+            vint &= ~bint
+            ctypes.memmove(self.virgin, vint.to_bytes(MAP_SIZE, "little"), MAP_SIZE)
+        return gained.bit_count()
+
+    def edges_seen(self):
+        """Edge positions with at least one bucket bit retired."""
+        return MAP_SIZE - bytes(self.virgin).count(0xff)
+
+    def bump(self, **kw):
+        with self.clock:
+            for k, v in kw.items():
+                self.counters[k] = self.counters.get(k, 0) + v
+
+
+# =========================================================================
+# worker
+# =========================================================================
+
+class Worker:
+    def __init__(self, wid, build, out, shared, seeds, coverage, restart_n,
+                 last_k, mock, run_until, rng_seed=1234, ubsan_nonfatal=False):
+        self.wid = wid
+        self.build = build
+        self.out = out
+        self.sh = shared
+        self.coverage = coverage
+        self.restart_n = restart_n
+        self.last_k = last_k
+        self.mock = mock
+        self.run_until = run_until
+        self.rng_seed = rng_seed
+        self.rng = random.Random(rng_seed + wid)
+        self.ubsan_nonfatal = ubsan_nonfatal
+        self.model = load_model(mock)
+        self.mut = Mutator(self.model, make_ctl(), corpus=[], rng=self.rng)
+        self.corpus_dir = os.path.join(out, "corpus")
+        self.crash_dir = os.path.join(out, "crashes")
+        self.hang_dir = os.path.join(out, "hangs")
+        self.work = os.path.join(out, "worker%d" % wid)
+        os.makedirs(self.work, exist_ok=True)
+        self.seeds = seeds
+        self.history = []     # programs run since the last compositor start
+        self.cases_since_start = 0
+        self.bk = None
+        self._corpus_cache = {}        # filename -> Program
+        self._local = {}               # batched counters
+        self._last_flush = time.time()
+        self._calib = None             # fixed calibration program (coverage mode)
+        self._calib_ref = None         # edge set from first boot
+        self._per_boot = False         # fell back to per-boot virgin?
+        self._local_virgin = None      # cov.Virgin used only in per-boot mode
+        self._init_extra()
+
+    def _init_extra(self):
+        """State added for long runs; also called by _solo_worker()."""
+        self.ubsan_nonfatal = getattr(self, "ubsan_nonfatal", False)
+        self.ubsan_dir = os.path.join(self.out, "ubsan")
+        self._ub_local_hits = {}       # site key -> hits not yet flushed
+        self._ub_have = set()          # site keys already known/recorded
+        self.rq = ReqStats()
+        self._rq_path = os.path.join(self.work, "reqstats.json")
+        self._last_periodic = time.time()
+
+    def novel(self, bucketed):
+        """Return new bucket bits as an int (0 if nothing new)."""
+        if self._per_boot:
+            if not self._local_virgin:
+                return 0
+            nb = self._local_virgin.novelty(bucketed)
+            return int.from_bytes(nb, "little") if nb else 0
+        return self.sh.virgin_novel(bucketed)
+
+    def commit_cov(self, bucketed):
+        if self._per_boot:
+            return self._local_virgin.commit(bucketed) if self._local_virgin else 0
+        return self.sh.commit(bucketed)
+
+    def bump(self, **kw):
+        for k, v in kw.items():
+            self._local[k] = self._local.get(k, 0) + v
+        if time.time() - self._last_flush > 1.0:
+            self.flush_counters()
+
+    def flush_counters(self, force_periodic=False):
+        if self._local:
+            self.sh.bump(**self._local)
+            self._local = {}
+        self._last_flush = time.time()
+        if self._ub_local_hits:
+            with self.sh.vlock:
+                for k, v in self._ub_local_hits.items():
+                    self.sh.ubsan_hits[k] = self.sh.ubsan_hits.get(k, 0) + v
+            self._ub_local_hits = {}
+        if force_periodic or time.time() - self._last_periodic > PERIODIC_S:
+            self._last_periodic = time.time()
+            if self.rq.dirty:
+                try:
+                    self.rq.write(self._rq_path)
+                except OSError:
+                    pass
+
+    # --- non-fatal UBSan sites (cheap class: dedupe by loc+type, no minimize)
+    def collect_ubsan(self, prog):
+        if not self.ubsan_nonfatal or self.bk is None:
+            return
+        for site in self.bk.ubsan_scan() or []:
+            self.record_ubsan(prog, site)
+
+    def record_ubsan(self, prog, site):
+        k = site["key"]
+        self._ub_local_hits[k] = self._ub_local_hits.get(k, 0) + 1
+        self._local["ubsan_reports"] = self._local.get("ubsan_reports", 0) + 1
+        if k in self._ub_have:
+            return
+        self._ub_have.add(k)
+        with self.sh.vlock:
+            st = self.sh.ubsan_sites.get(k)
+            if st is None:
+                self.sh.ubsan_sites[k] = "new"
+        if st is not None:
+            return
+        self._local["ubsan_sites"] = self._local.get("ubsan_sites", 0) + 1
+        d = os.path.join(self.ubsan_dir, k)
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "program.wlfz"), "w") as f:
+            f.write(prog.serialize())
+        atomic_json(os.path.join(d, "site.json"), {
+            "key": k, "loc": site.get("loc"), "type": site.get("type"),
+            "summary": site.get("summary"), "stack_sig": site.get("stack_sig"),
+            "first_seen_ts": time.time(), "hits": 1, "build": self.build,
+            "target_spec": json.loads(current_spec().to_json()),
+            "worker": self.wid, "history_len": len(self.history)}, indent=2)
+        with open(os.path.join(d, "report.txt"), "w") as f:
+            f.write(site.get("report", ""))
+
+    # --- corpus access (cached; only new files are parsed)
+    def load_corpus(self):
+        progs = list(self._corpus_cache.values())
+        if os.path.isdir(self.corpus_dir):
+            for fn in os.listdir(self.corpus_dir):
+                if fn.endswith(".wlfz") and fn not in self._corpus_cache:
+                    try:
+                        p = Program.parse(open(os.path.join(self.corpus_dir, fn)).read())
+                        self._corpus_cache[fn] = p
+                        progs.append(p)
+                    except Exception:
+                        pass
+        return progs
+
+    def _load_corpus_OLD(self):
+        progs = []
+        for d in (self.corpus_dir,):
+            if os.path.isdir(d):
+                for fn in sorted(os.listdir(d)):
+                    if fn.endswith(".wlfz"):
+                        try:
+                            progs.append(Program.parse(open(os.path.join(d, fn)).read()))
+                        except Exception:
+                            pass
+        return progs
+
+    def save_corpus(self, prog, tag):
+        # monotonic per-worker counter avoids an O(n) listdir on every save
+        self._save_seq = getattr(self, "_save_seq", 0) + 1
+        os.makedirs(self.corpus_dir, exist_ok=True)
+        fn = "id_w%d_%08d_%s.wlfz" % (self.wid, self._save_seq, tag)
+        tmp = os.path.join(self.corpus_dir, "." + fn)
+        with open(tmp, "w") as f:
+            f.write(prog.serialize())
+        os.replace(tmp, os.path.join(self.corpus_dir, fn))  # atomic; readers skip partials
+        self._corpus_cache[fn] = prog
+        self.bump(corpus=1)
+        return fn
+
+    # --- backend lifecycle
+    def boot(self, calibrate=True):
+        if self.bk is not None:
+            self.bk.stop()
+        self.bk = make_backend(self.build, self.wid, self.coverage, self.mock,
+                               seed=self.rng.randrange(1 << 30),
+                               ubsan_halt=not self.ubsan_nonfatal)
+        self.bk.start()
+        # coverage is only real if the backend actually provides it
+        self.coverage = getattr(self.bk, "coverage", self.coverage)
+        self.history = []
+        self.cases_since_start = 0
+        # calibration is only for the fuzzing loop; confirmation/minimize boots
+        # must match exactly what run.sh does (a plain cold boot).
+        if calibrate and self.coverage:
+            self._calibrate()
+        if self._per_boot:
+            import cov as _cov
+            self._local_virgin = _cov.Virgin()
+
+    def _calibrate(self):
+        """Run a fixed program on the fresh boot and check that its edge set is
+        *contained* in a reference built from the first two boots. Two
+        consecutive low-containment boots -> fall back to a per-boot virgin map.
+        Containment (not Jaccard) tolerates benign per-boot workload variance."""
+        if self._calib is None:
+            self._calib = self._calib_program()
+        try:
+            self.bk.cov_reset()
+            path = os.path.join(self.work, "calib.wlfz")
+            with open(path, "w") as f:
+                f.write(self._calib.serialize())
+            self.bk.run_client([path], os.path.join(self.work, "calib.jsonl"), timeout=8)
+            self.bk.settle()
+            es = frozenset(i for i, v in enumerate(self.bk.cov_read()) if v)
+        except Exception:
+            return
+        if not es:
+            return
+        if self._calib_ref is None:
+            self._calib_ref = es          # first boot seeds the reference
+            return
+        if len(self._calib_ref) < 4000:   # grow reference across first 2 boots
+            self._calib_ref = self._calib_ref | es
+            return
+        contained = len(es & self._calib_ref) / max(1, len(es))
+        if contained < 0.9:
+            self._calib_miss = getattr(self, "_calib_miss", 0) + 1
+        else:
+            self._calib_miss = 0
+        if self._calib_miss >= 2 and not self._per_boot:
+            self._per_boot = True
+            self.sh.bump(per_boot_fallback=1)
+            sys.stderr.write("[worker %d] calibration containment %.2f < 0.9 x2: "
+                             "per-boot coverage mode\n" % (self.wid, contained))
+
+    def _calib_program(self):
+        g = self.model.globals
+        comp = next((n for n in g if n == "wl_compositor"), None)
+        lines = ["# wlfz v1 calibration", "connect c0"]
+        if comp:
+            lines += ["bind c0 cp wl_compositor %d" % g[comp],
+                      "req cp.create_surface new:s", "roundtrip c0"]
+        else:
+            lines += ["roundtrip c0"]
+        return Program.parse("\n".join(lines) + "\n")
+
+    # --- one execution; returns (bucketed|None, rc, status)
+    def exec_prog(self, prog):
+        path = os.path.join(self.work, "cur.wlfz")
+        with open(path, "w") as f:
+            f.write(prog.serialize())
+        res_path = os.path.join(self.work, "cur.jsonl")
+        if self.coverage:
+            self.bk.cov_reset()
+        rc, results = self.bk.run_client([path], res_path, timeout=8)
+        state = self.bk.settle()
+        raw = self.bk.cov_read() if self.coverage else cov.ZERO
+        status = self.bk.status()
+        bucketed = classify(raw) if self.coverage else None
+        # before any reboot (which deletes the instance dir and its logs)
+        self.collect_ubsan(prog)
+        if results:
+            try:
+                self.rq.account(prog, results[0], self.model)
+            except Exception:
+                pass
+            nt = int(results[0].get("ops_total", 0) or 0)
+            nsk = sum(1 for e in (results[0].get("skipped") or [])
+                      if isinstance(e, list) and e and isinstance(e[0], int) and e[0] < nt)
+            self.bump(ops=nt, skips=nsk)   # every exec: skips/ops is the skip ratio
+        return bucketed, rc, state, status, results
+
+    def run(self):
+        signal.signal(signal.SIGTERM, lambda *a: self.sh.stop.set())
+        try:
+            self.boot()
+            seed_progs = self._load_seeds()
+            if not seed_progs:
+                seed_progs = [self.mut.generate() for _ in range(4)]
+            # worker 0 primes the corpus from seeds (kept unconditionally)
+            if self.wid == 0:
+                for i, sp in enumerate(seed_progs):
+                    self.consider_seed(sp, i)
+            self._loop(seed_progs)
+        except Exception:
+            sys.stderr.write("[worker %d] fatal:\n%s\n" % (self.wid, traceback.format_exc()))
+            self.sh.bump(workers_died=1)   # surfaced in stats + exit code
+        finally:
+            try:
+                self.flush_counters(force_periodic=True)
+            except Exception:
+                pass
+            if self.bk:
+                self.bk.stop()
+
+    def _load_seeds(self):
+        """Recursively load *.wlfz under each seed dir, skipping findings/ dirs."""
+        out = []
+        for top in self.seeds or []:
+            for root, dirs, files in os.walk(top):
+                dirs[:] = sorted(d for d in dirs if d != "findings")
+                for fn in sorted(files):
+                    if fn.endswith(".wlfz"):
+                        try:
+                            out.append(Program.parse(open(os.path.join(root, fn)).read()))
+                        except Exception:
+                            pass
+        return out
+
+    def consider_seed(self, prog, i):
+        bucketed, rc, state, status, results = self.exec_prog(prog)
+        self.history.append(prog)
+        self.bump(execs=1)
+        if status or state in ("hang", "dead") or rc == 5:
+            self.handle_finding(prog, rc, state, status)
+            self.boot()
+            return   # a crashing/hanging seed is a finding, not corpus
+        if bucketed is not None:
+            n = self.novel(bucketed)
+            if n:
+                self.commit_cov(bucketed)
+        # seeds are always kept, regardless of coverage novelty
+        self.save_corpus(prog, "seed%d" % i)
+
+    def _loop(self, seed_progs):
+        while not self.sh.stop.is_set() and time.time() < self.run_until:
+            corpus = self.load_corpus() or seed_progs
+            self.mut.corpus = corpus
+            if self.rng.random() < 0.08 or not corpus:
+                prog = self.mut.generate()
+            else:
+                parent = self.rng.choice(corpus)
+                prog = self.mut.mutate(parent)
+            self.one_case(prog)
+            self.flush_counters()
+            if self.cases_since_start >= self.restart_n:
+                self.boot()
+
+    def one_case(self, prog):
+        self.cases_since_start += 1
+        try:
+            bucketed, rc, state, status, results = self.exec_prog(prog)
+        except Exception:
+            self.boot()
+            return
+        self.bump(execs=1)
+        self.history.append(prog)   # full history of cases since this compositor start
+        # mutator quality (skips/ops) is counted in exec_prog for every exec
+        if rc == 2:
+            self.bump(parse_errs=1)
+        # crash / hang?
+        if status or state in ("hang", "dead") or rc == 5:
+            if state == "dead" and not status:
+                # the compositor vanished without a classified status; still a finding
+                status = status or {"kind": "signal", "stack_sig": "",
+                                    "summary": "compositor died (no status)", "report": "",
+                                    "log_tail": ""}
+            self.handle_finding(prog, rc, state, status)
+            self.boot()
+            return
+        # coverage novelty with one-reproduction confirmation
+        if bucketed is not None:
+            new = self.novel(bucketed)
+            if new:
+                self.confirm_and_keep(prog, bucketed)
+
+    def confirm_and_keep(self, prog, bucketed1):
+        # re-run once; keep only bits novel in BOTH runs, but retire all seen bits
+        try:
+            bucketed2, rc, state, status, _ = self.exec_prog(prog)
+        except Exception:
+            self.boot()
+            return
+        self.bump(execs=1)
+        if status or state in ("hang", "dead") or rc == 5:
+            self.handle_finding(prog, rc, state, status or
+                                {"kind": "signal", "stack_sig": "", "summary": "crash on reexec",
+                                 "report": "", "log_tail": ""})
+            self.boot()
+            return
+        vb = self.novel(bucketed1)
+        vb2 = self.novel(bucketed2)
+        repro_new = vb & vb2
+        # retire everything seen in either run so flicker doesn't re-trigger
+        both = (int.from_bytes(bucketed1, "little") | int.from_bytes(bucketed2, "little"))
+        gained = self.commit_cov(both.to_bytes(MAP_SIZE, "little"))
+        if gained:
+            self.bump(edges=gained)
+        if repro_new:
+            self.save_corpus(prog, "cov")
+
+    # --- findings (crashes + hangs) ---------------------------------------
+
+    def handle_finding(self, prog, rc, state, status):
+        is_hang = (state == "hang") or (rc == 5) or (status and status.get("kind") == "hang")
+        if is_hang and not (status and status.get("kind") not in ("hang", None)):
+            self.record_hang(prog)
+            return
+        if not status:
+            return
+        self.record_crash(prog, status)
+
+    def record_hang(self, prog):
+        os.makedirs(self.hang_dir, exist_ok=True)
+        h = hashlib.sha1(prog.serialize().encode()).hexdigest()[:12]
+        d = os.path.join(self.hang_dir, h)
+        if os.path.exists(d):
+            return
+        self.sh.bump(hangs=1)
+        os.makedirs(os.path.join(d, "programs"), exist_ok=True)
+        # persist the program + context immediately; then confirm with one cold
+        # re-run (case alone) the same way crashes are confirmed.
+        confirmed = self.hangs_alone(prog)
+        progs = [prog] if confirmed else (self.history[-self.last_k:] or [prog])
+        for i, p in enumerate(progs):
+            with open(os.path.join(d, "programs", "%03d.wlfz" % i), "w") as f:
+                f.write(p.serialize())
+        with open(os.path.join(d, "repro.json"), "w") as f:
+            json.dump({"kind": "hang", "build": self.build, "confirmed": confirmed,
+                       "target_spec": json.loads(current_spec().to_json()),
+                       "ubsan_nonfatal": bool(self.ubsan_nonfatal),
+                       "programs": ["programs/%03d.wlfz" % i for i in range(len(progs))]},
+                      f, indent=2)
+        self._write_run_sh(d, len(progs))
+
+    def hangs_alone(self, prog):
+        """Cold-boot re-run: does this program alone hang/timeout again?"""
+        try:
+            self.boot(calibrate=False)
+            pp = os.path.join(self.work, "hang.wlfz")
+            with open(pp, "w") as f:
+                f.write(prog.serialize())
+            rc, _ = self.bk.run_client([pp], os.path.join(self.work, "hang.jsonl"), timeout=12)
+            state = self.bk.settle()
+        except Exception:
+            return False
+        return state == "hang" or rc == 5
+
+    def record_crash(self, prog, status):
+        sig = status.get("stack_sig") or ""
+        sig_hash = sig_hash_of(sig, status.get("summary", "nosig"))
+        # dedupe by stack_sig. A *confirmed* sig is final. An *unconfirmed* sig
+        # may be retried a few times (a later hit might reproduce).
+        with self.sh.vlock:
+            self.sh.hits[sig_hash] = self.sh.hits.get(sig_hash, 0) + 1  # every occurrence
+            st = self.sh.seen_sigs.get(sig_hash)
+            if st == "confirmed":
+                return
+            attempts = (st or 0)
+            if attempts >= 3:
+                return
+            self.sh.seen_sigs[sig_hash] = attempts + 1
+            first_time = (attempts == 0)
+        if first_time:
+            self.sh.bump(crashes=1)
+        os.makedirs(self.crash_dir, exist_ok=True)
+        d = os.path.join(self.crash_dir, sig_hash)
+        os.makedirs(os.path.join(d, "programs"), exist_ok=True)
+        history = list(self.history)
+        target = sig
+        # keep the original, un-minimized context (full history since the compositor
+        # start, crashing case last) under orig/ before anything is reduced
+        orig = history or [prog]
+        self._write_programs(d, orig, sub="orig")
+        orig_names = ["orig/%03d.wlfz" % i for i in range(len(orig))]
+
+        def write_meta(progs, confirmed, minimized=False):
+            self._write_programs(d, progs)
+            repro = {
+                "kind": status.get("kind"), "build": self.build,
+                "target_spec": json.loads(current_spec().to_json()),
+                "stack_sig": sig, "summary": status.get("summary", ""),
+                "confirmed": confirmed, "minimized": minimized,
+                "programs": ["programs/%03d.wlfz" % i for i in range(len(progs))],
+                "orig_programs": orig_names,
+                "ubsan_nonfatal": bool(self.ubsan_nonfatal),
+                "exit_code": status.get("exit_code"), "signal": status.get("signal"),
+            }
+            with open(os.path.join(d, "repro.json"), "w") as f:
+                json.dump(repro, f, indent=2)
+            with open(os.path.join(d, "report.txt"), "w") as f:
+                f.write("stack_sig: %s\nkind: %s\nconfirmed: %s minimized: %s\n\n%s\n"
+                        "\n--- log tail ---\n%s\n" % (
+                            sig, status.get("kind"), confirmed, minimized,
+                            status.get("report", ""), status.get("log_tail", "")))
+            self._write_run_sh(d, len(progs))
+
+        # 1) Persist IMMEDIATELY on detection so a late/killed worker never
+        #    loses the finding (full history since compositor start, in order).
+        write_meta(history or [prog], confirmed=False)
+        # 2) Confirm on a cold boot (case alone, then last-K), then minimize.
+        repro_progs = self.confirm(prog, history, target)
+        if repro_progs is None:
+            return   # unconfirmed; step-1 artifact (full ordered history) stands
+        with self.sh.vlock:
+            self.sh.seen_sigs[sig_hash] = "confirmed"
+        budget = min(180.0, max(20.0, (self.run_until - time.time())))
+        try:
+            minimized = self.minimize_programs(repro_progs, target,
+                                               deadline=time.time() + budget)
+        except Exception:
+            minimized = repro_progs
+        # verify the minimized set still reproduces; else fall back
+        if not minimized or not self.reproduces(minimized, target):
+            minimized = repro_progs
+        write_meta(minimized, confirmed=True, minimized=True)
+
+    def _write_programs(self, d, progs, sub="programs"):
+        pd = os.path.join(d, sub)
+        if os.path.isdir(pd):
+            for fn in os.listdir(pd):          # clear stale files first
+                if fn.endswith(".wlfz"):
+                    os.remove(os.path.join(pd, fn))
+        os.makedirs(pd, exist_ok=True)
+        for i, p in enumerate(progs):
+            with open(os.path.join(pd, "%03d.wlfz" % i), "w") as f:
+                f.write(p.serialize())
+
+    def _write_run_sh(self, d, nprogs):
+        progs = " ".join("programs/%03d.wlfz" % i for i in range(nprogs))
+        flag = " --ubsan-nonfatal" if getattr(self, "ubsan_nonfatal", False) else ""
+        sh = ("#!/bin/bash\n# Reproduce via the harness. Run from this crash dir.\n"
+              "cd \"$(dirname \"$0\")\"\n"
+              "exec python3 %s %s%s --json repro_out.json %s\n" % (
+                  REPRO_PY, " ".join(shlex.quote(a) for a in current_spec().cli_args()),
+                  flag, progs))
+        p = os.path.join(d, "run.sh")
+        with open(p, "w") as f:
+            f.write(sh)
+        os.chmod(p, 0o755)
+
+    # confirm on a cold boot: case alone, then last-K history
+    def confirm(self, prog, history, target_sig):
+        if self.reproduces([prog], target_sig):
+            return [prog]
+        lastk = history[-self.last_k:]
+        if lastk and self.reproduces(lastk, target_sig):
+            return lastk
+        return None
+
+    def reproduces(self, progs, target_sig, deadline=None):
+        """Boot a fresh instance, run progs in order, check crash matches sig."""
+        if deadline is not None and time.time() > deadline:
+            raise _Deadline()
+        try:
+            self.boot(calibrate=False)
+            paths = []
+            for i, p in enumerate(progs):
+                pp = os.path.join(self.work, "rep%03d.wlfz" % i)
+                with open(pp, "w") as f:
+                    f.write(p.serialize())
+                paths.append(pp)
+            rp = os.path.join(self.work, "rep.jsonl")
+            rc, _ = self.bk.run_client(paths, rp, timeout=12)
+            state = self.bk.settle()
+            status = self.bk.status()
+        except Exception:
+            return False
+        if not status:
+            return False
+        if not target_sig:
+            return True
+        return status.get("stack_sig", "") == target_sig
+
+    def minimize_programs(self, progs, target_sig, deadline=None):
+        try:
+            reduced = ddmin(progs, lambda ss: bool(ss) and
+                            self.reproduces(ss, target_sig, deadline), {})
+            out = []
+            for p in reduced:
+                out.append(self.minimize_lines(p, reduced, target_sig, deadline))
+            return out
+        except _Deadline:
+            sys.stderr.write("[worker %d] minimize hit deadline; using partial\n" % self.wid)
+            return progs
+
+    def minimize_lines(self, prog, siblings, target_sig, deadline=None):
+        op_idx = [i for i, l in enumerate(prog.lines) if l.is_op]
+        ops = [prog.lines[i] for i in op_idx]
+        pos = siblings.index(prog)
+
+        def pred(keep_ops):
+            np = Program()
+            np.lines = [l.copy() for l in keep_ops]
+            seq = list(siblings)
+            seq[pos] = np
+            return self.reproduces(seq, target_sig, deadline)
+
+        kept = ddmin(ops, lambda ks: bool(ks) and pred(ks), {})
+        res = Program()
+        res.lines = [Line(None, [], raw="# wlfz v1 (minimized)")] + [l.copy() for l in kept]
+        return res
+
+
+# =========================================================================
+# run subcommand
+# =========================================================================
+
+def cmd_run(args):
+    workers = args.workers
+    if workers > HARD_MAX_WORKERS:
+        sys.stderr.write("[engine] refusing %d workers (> hard cap %d); aborting.\n"
+                         % (workers, HARD_MAX_WORKERS))
+        sys.exit(2)
+    ma = mem_available()
+    if ma is not None and ma < MEM_WARN_BYTES:
+        sys.stderr.write("[engine] WARNING: MemAvailable %.2f GiB < 1 GiB\n" % (ma / 2 ** 30))
+    # choose + record which backend/model will actually run (no silent mock)
+    global BACKEND_KIND
+    BACKEND_KIND = backend_kind(args.build, args.mock)
+    load_model(args.mock)   # raises if protocols.json missing on a real run
+    built_for = current_spec().client_target() if BACKEND_KIND == "real" else None
+    if built_for and built_for != current_spec().target:
+        sys.stderr.write("[engine] %s was built for target %r, not %r "
+                         "(make -C client TARGET=%s)\n" % (current_spec().client, built_for,
+                                                           current_spec().target,
+                                                           current_spec().target))
+        sys.exit(2)
+    sys.stderr.write("[engine] backend=%s target=%s model=%s workers=%d\n"
+                     % (BACKEND_KIND, current_spec().label(), MODEL_SOURCE, workers))
+    if args.seeds is None:
+        args.seeds = [SEEDS]
+        tseeds = os.path.join(REPO, "targets", current_spec().target, "seeds")
+        if os.path.isdir(tseeds):
+            args.seeds.append(tseeds)
+    out = args.out
+    os.makedirs(os.path.join(out, "corpus"), exist_ok=True)
+    os.makedirs(os.path.join(out, "crashes"), exist_ok=True)
+    os.makedirs(os.path.join(out, "hangs"), exist_ok=True)
+    if args.ubsan_nonfatal:
+        os.makedirs(os.path.join(out, "ubsan"), exist_ok=True)
+    if args.rng_seed is None:
+        args.rng_seed = int.from_bytes(os.urandom(4), "little") & 0x7fffffff
+    shared = Shared(workers)
+    # --known: count these buckets/sites but never re-confirm/minimize them
+    kc, ku, kinfo = load_known(args.known)
+    for h in kc:
+        shared.seen_sigs[h] = "confirmed"
+    for k in ku:
+        shared.ubsan_sites[k] = "known"
+    # resuming into an existing out dir: its own sites are not new again
+    udir = os.path.join(out, "ubsan")
+    if os.path.isdir(udir):
+        for name in os.listdir(udir):
+            if os.path.exists(os.path.join(udir, name, "site.json")):
+                shared.ubsan_sites.setdefault(name, "new")
+    args._known_info = kinfo
+    args._known_n = len(kc)
+    sys.stderr.write("[engine] rng_seed=%d known: %d crash buckets, %d ubsan sites%s "
+                     "ubsan_nonfatal=%s\n" % (
+                         args.rng_seed, len(kc), len(ku),
+                         (" (name mismatch: %s)" % kinfo["name_mismatch"])
+                         if kinfo["name_mismatch"] else "", args.ubsan_nonfatal))
+    run_until = time.time() + args.duration
+
+    procs = []
+    for wid in range(workers):
+        w = Worker(wid, args.build, out, shared, args.seeds, not args.no_cov,
+                   args.restart_n, args.last_k, args.mock, run_until,
+                   rng_seed=args.rng_seed, ubsan_nonfatal=args.ubsan_nonfatal)
+        p = mp.Process(target=w.run, name="w%d" % wid)
+        p.start()
+        procs.append(p)
+
+    stats_path = os.path.join(out, "stats.json")
+    last_mem_warn = 0
+    last_periodic = 0
+    try:
+        while time.time() < run_until and any(p.is_alive() for p in procs):
+            write_stats(stats_path, shared, workers, args)
+            ma = mem_available()
+            now = time.time()
+            if now - last_periodic >= PERIODIC_S:
+                last_periodic = now
+                write_periodic(out, shared, workers)
+            if ma is not None and ma < MEM_WARN_BYTES and now - last_mem_warn > 30:
+                sys.stderr.write("[engine] WARNING: MemAvailable %.2f GiB < 1 GiB\n" % (ma / 2 ** 30))
+                last_mem_warn = now
+            time.sleep(10)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        shared.stop.set()
+        for p in procs:
+            p.join(timeout=20)
+            if p.is_alive():
+                p.terminate()
+        for p in procs:
+            p.join(timeout=5)
+        write_stats(stats_path, shared, workers, args, final=True)
+        write_periodic(out, shared, workers)
+        # stamp final occurrence counts into each crash dir's repro.json
+        cdir = os.path.join(out, "crashes")
+        if os.path.isdir(cdir):
+            for name in os.listdir(cdir):
+                rj = os.path.join(cdir, name, "repro.json")
+                if os.path.exists(rj):
+                    try:
+                        r = json.load(open(rj))
+                        r["hits"] = shared.hits.get(name, 1)
+                        atomic_json(rj, r, indent=2)
+                    except Exception:
+                        pass
+    c = shared.counters
+    died = c.get("workers_died", 0)
+    print(json.dumps({"execs": c.get("execs"), "crashes": c.get("crashes"),
+                      "hangs": c.get("hangs"), "corpus": c.get("corpus"),
+                      "edges": shared.edges_seen(), "workers_died": died,
+                      "ubsan_sites": c.get("ubsan_sites", 0),
+                      "known_hits": sum(v for k, v in dict(shared.hits).items()
+                                        if shared.seen_sigs.get(k) == "confirmed"
+                                        and not os.path.isdir(os.path.join(out, "crashes", k))),
+                      "rng_seed": args.rng_seed}, indent=2))
+    if died:
+        sys.stderr.write("[engine] %d worker(s) died with an exception\n" % died)
+        sys.exit(3)
+
+
+def write_stats(path, shared, workers, args, final=False):
+    c = dict(shared.counters)
+    elapsed = max(1e-6, time.time() - c.get("start", time.time()))
+    execs = c.get("execs", 0)
+    data = {
+        "ts": time.time(), "elapsed_s": round(elapsed, 1),
+        "execs": execs, "execs_per_s": round(execs / elapsed, 2),
+        "execs_per_s_per_worker": round(execs / elapsed / max(1, workers), 2),
+        "edges": shared.edges_seen(),             # from the virgin map
+        "edge_bucket_bits": c.get("edges", 0),    # total bucket-bits retired
+        "corpus": c.get("corpus", 0),
+        "crashes": c.get("crashes", 0), "hangs": c.get("hangs", 0),
+        "skips": c.get("skips", 0), "parse_errs": c.get("parse_errs", 0),
+        "per_boot_fallback": c.get("per_boot_fallback", 0),
+        "ops": c.get("ops", 0),
+        "skip_ratio": round(c.get("skips", 0) / c["ops"], 4) if c.get("ops") else 0.0,
+        "skips_per_exec": round(c.get("skips", 0) / execs, 2) if execs else 0.0,
+        "ubsan_nonfatal": bool(getattr(args, "ubsan_nonfatal", False)),
+        "ubsan_sites": c.get("ubsan_sites", 0),          # new sites (dirs) this run
+        "ubsan_reports": c.get("ubsan_reports", 0),      # all reports incl. known/repeat
+        "ubsan_sites_known": sum(1 for v in shared.ubsan_sites.values() if v == "known"),
+        "known_crash_buckets": getattr(args, "_known_n", 0),
+        "rng_seed": getattr(args, "rng_seed", None),
+        "workers_died": c.get("workers_died", 0),
+        "workers": workers, "target": current_spec().label(), "build": args.build,
+        "backend": BACKEND_KIND,
+        "model": MODEL_SOURCE, "final": final,
+    }
+    atomic_json(path, data, indent=2)
+
+
+def write_periodic(out, shared, workers):
+    """hits.json, ubsan_hits.json, site.json hit counts, merged reqstats.json.
+    Parent-only writer (workers create site dirs once), all atomic."""
+    try:
+        atomic_json(os.path.join(out, "hits.json"), dict(sorted(dict(shared.hits).items())))
+    except Exception:
+        pass
+    try:
+        uh = dict(shared.ubsan_hits)
+        atomic_json(os.path.join(out, "ubsan_hits.json"),
+                    {k: {"hits": v, "status": shared.ubsan_sites.get(k, "new")}
+                     for k, v in sorted(uh.items())})
+        udir = os.path.join(out, "ubsan")
+        cache = getattr(write_periodic, "_written", {})
+        for k, v in uh.items():
+            sj = os.path.join(udir, k, "site.json")
+            if cache.get(k) == v or not os.path.exists(sj):
+                continue
+            try:
+                j = json.load(open(sj))
+            except (OSError, ValueError):
+                continue
+            j["hits"] = v
+            atomic_json(sj, j, indent=2)
+            cache[k] = v
+        write_periodic._written = cache
+    except Exception:
+        pass
+    try:
+        parts = []
+        for wid in range(workers):
+            pth = os.path.join(out, "worker%d" % wid, "reqstats.json")
+            if os.path.exists(pth):
+                try:
+                    parts.append(json.load(open(pth)))
+                except (OSError, ValueError):
+                    pass
+        if parts:
+            model = getattr(write_periodic, "_model", None)
+            if model is None:
+                try:
+                    model = load_model(BACKEND_KIND == "mock")
+                    write_periodic._model = model
+                except Exception:
+                    pass
+            atomic_json(os.path.join(out, "reqstats.json"), rq_merge(parts, model))
+    except Exception:
+        pass
+
+
+# =========================================================================
+# triage + minimize subcommands
+# =========================================================================
+
+def _load_crash_programs(cdir):
+    """Load the programs listed in repro.json (authoritative order), not a glob."""
+    rj = os.path.join(cdir, "repro.json")
+    names = None
+    if os.path.exists(rj):
+        try:
+            names = json.load(open(rj)).get("programs")
+        except Exception:
+            names = None
+    progs = []
+    if names:
+        for rel in names:
+            p = os.path.join(cdir, rel)
+            if os.path.exists(p):
+                progs.append(Program.parse(open(p).read()))
+        return progs
+    pd = os.path.join(cdir, "programs")   # fallback
+    if os.path.isdir(pd):
+        for fn in sorted(os.listdir(pd)):
+            if fn.endswith(".wlfz"):
+                progs.append(Program.parse(open(os.path.join(pd, fn)).read()))
+    return progs
+
+
+def cmd_triage(args):
+    crashes = os.path.join(args.out, "crashes")
+    if not os.path.isdir(crashes):
+        print("no crashes dir")
+        return
+    shared = _SoloShared()
+    seen = {}
+    report = []
+    base_spec = current_spec()
+    for name in sorted(os.listdir(crashes)):
+        cdir = os.path.join(crashes, name)
+        if not os.path.isdir(cdir):
+            continue
+        repro = {}
+        rj = os.path.join(cdir, "repro.json")
+        if os.path.exists(rj):
+            repro = json.load(open(rj))
+        sig = repro.get("stack_sig", "")
+        build = repro.get("build", args.build)
+        set_spec(spec_from_repro(repro, base_spec))
+        progs = _load_crash_programs(cdir)
+        nonfatal = bool(args.ubsan_nonfatal or repro.get("ubsan_nonfatal"))
+        w = _solo_worker(build, args.out, shared, ubsan_nonfatal=nonfatal)
+        ok = w.reproduces(progs, sig) if progs else False
+        sig_hash = hashlib.sha1((sig or name).encode()).hexdigest()[:12]
+        dup = sig_hash in seen
+        seen.setdefault(sig_hash, name)
+        report.append({"crash": name, "reconfirmed": ok, "stack_sig": sig,
+                       "duplicate_of": seen[sig_hash] if dup else None})
+        w.bk.stop()
+    print(json.dumps(report, indent=2))
+
+
+def cmd_minimize(args):
+    cdir = args.crash_dir
+    repro = json.load(open(os.path.join(cdir, "repro.json")))
+    sig = repro.get("stack_sig", "")
+    build = repro.get("build")
+    set_spec(spec_from_repro(repro, current_spec()))
+    progs = _load_crash_programs(cdir)
+    shared = _SoloShared()
+    nonfatal = bool(args.ubsan_nonfatal or repro.get("ubsan_nonfatal"))
+    w = _solo_worker(build, os.path.dirname(os.path.dirname(cdir)) or cdir, shared,
+                     ubsan_nonfatal=nonfatal)
+    if not w.reproduces(progs, sig):
+        print("does not reproduce; aborting minimize")
+        w.bk.stop()
+        return
+    mini = w.minimize_programs(progs, sig)
+    w._write_programs(cdir, mini)
+    repro["programs"] = ["programs/%03d.wlfz" % i for i in range(len(mini))]
+    repro["minimized"] = True
+    json.dump(repro, open(os.path.join(cdir, "repro.json"), "w"), indent=2)
+    w._write_run_sh(cdir, len(mini))
+    print("minimized to %d programs" % len(mini))
+    w.bk.stop()
+
+
+class _SoloShared:
+    """Minimal stand-in for Shared when triaging in one process."""
+    def __init__(self):
+        self.corpus_lock = _Nop()
+        self.vlock = _Nop()
+        self.seen_sigs = {}
+        self.hits = {}
+        self.ubsan_sites = {}
+        self.ubsan_hits = {}
+        import collections
+        self._c = collections.Counter()
+        self.stop = _Flag()
+
+    def bump(self, **kw):
+        for k, v in kw.items():
+            self._c[k] += v
+
+
+class _Nop:
+    def __enter__(self): return self
+    def __exit__(self, *a): return False
+
+
+class _Flag:
+    def is_set(self): return False
+    def set(self): pass
+
+
+def _solo_worker(build, out, shared, ubsan_nonfatal=False):
+    w = Worker.__new__(Worker)
+    w.ubsan_nonfatal = ubsan_nonfatal
+    w.wid = 99
+    w.build = build
+    w.out = out
+    w.sh = shared
+    w.coverage = False
+    w.restart_n = 200
+    w.last_k = 12
+    w.mock = (build == "mock")
+    w.rng = random.Random(7)
+    w.model = load_model(w.mock)
+    w.corpus_dir = os.path.join(out, "corpus")
+    w.crash_dir = os.path.join(out, "crashes")
+    w.hang_dir = os.path.join(out, "hangs")
+    w.work = os.path.join(out, "triage_tmp")
+    os.makedirs(w.work, exist_ok=True)
+    w.history = []
+    w.cases_since_start = 0
+    w.run_until = time.time() + 1e9
+    w._corpus_cache = {}
+    w._local = {}
+    w._last_flush = time.time()
+    w._calib = None
+    w._calib_ref = None
+    w._per_boot = False
+    w._local_virgin = None
+    w._init_extra()
+    w.bk = make_backend(build, 99, False, w.mock, ubsan_halt=not ubsan_nonfatal)
+    return w
+
+
+# =========================================================================
+# cmin subcommand: corpus minimization preserving edge-bucket coverage
+# =========================================================================
+
+CMIN_SKIP_DIRS = {"findings", "crashes", "hangs", "ubsan", "orig", "triage_tmp"}
+
+
+def _cmin_inputs(dirs):
+    """[(path, size)] for every *.wlfz under dirs, skipping findings/,
+    crashes/ (and hangs/, ubsan/, orig/, worker*/, dot-dirs); identical
+    contents are listed once."""
+    out, seen = [], set()
+    for d in dirs:
+        if os.path.isfile(d) and d.endswith(".wlfz"):
+            walk = [(os.path.dirname(d), [], [os.path.basename(d)])]
+        else:
+            walk = os.walk(d)
+        for root, subdirs, files in walk:
+            subdirs[:] = sorted(x for x in subdirs if x not in CMIN_SKIP_DIRS
+                                and not x.startswith(".") and not x.startswith("worker"))
+            for fn in sorted(files):
+                if not fn.endswith(".wlfz") or fn.startswith("."):
+                    continue
+                p = os.path.join(root, fn)
+                try:
+                    data = open(p, "rb").read()
+                except OSError:
+                    continue
+                h = hashlib.sha1(data).digest()
+                if h in seen:
+                    continue
+                seen.add(h)
+                out.append((p, len(data)))
+    return out
+
+
+def _cmin_features(bucketed):
+    """Nonzero bucket bits of a classified map -> array('I') of idx*8+bit."""
+    import array
+    a = array.array("I")
+    for m in re.finditer(rb"[^\x00]", bucketed):
+        i = m.start()
+        a.append(i * 8 + (bucketed[i].bit_length() - 1))
+    return a
+
+
+def _cmin_worker(wid, build, mock, ubsan_halt, restart_n, items, q):
+    """Child: run each (idx, path) on a coverage compositor, put (idx, why, feats)."""
+    import tempfile
+    work = tempfile.mkdtemp(prefix="wlfz-cmin-w%d-" % wid)
+    resp = os.path.join(work, "res.jsonl")
+    bk = None
+    n_since = 0
+
+    def boot():
+        nonlocal bk, n_since
+        if bk is not None:
+            bk.stop()
+        bk = make_backend(build, 60 + wid, True, mock, seed=wid, ubsan_halt=ubsan_halt)
+        bk.start()
+        n_since = 0
+    try:
+        for idx, path in items:
+            why, feats = None, None
+            try:
+                if bk is None or n_since >= restart_n:
+                    boot()
+                n_since += 1
+                bk.cov_reset()
+                rc, results = bk.run_client([path], resp, timeout=8)
+                state = bk.settle()
+                raw = bk.cov_read()
+                status = bk.status()
+                if not ubsan_halt:
+                    bk.ubsan_scan()          # keep the scan offset moving
+                if status or state != "ok":
+                    why = "crash" if (status and status.get("kind") != "hang") else "hang"
+                elif rc == 5:
+                    why = "hang"
+                elif rc == 2 or (results and results[0].get("parse_error")):
+                    why = "parse"
+                elif rc not in (0,):
+                    why = "client_rc%d" % rc
+                else:
+                    feats = _cmin_features(classify(raw)).tobytes()
+                if why in ("crash", "hang"):
+                    boot()
+            except Exception as e:
+                why = "error:%s" % type(e).__name__
+                try:
+                    boot()
+                except Exception:
+                    bk = None
+            q.put((idx, why, feats))
+    finally:
+        q.put(None)
+        if bk is not None:
+            bk.stop()
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def cmd_cmin(args):
+    import array
+    t0 = time.time()
+    workers = max(1, min(args.workers, HARD_MAX_WORKERS))
+    global BACKEND_KIND
+    BACKEND_KIND = backend_kind(args.build, args.mock)
+    inputs = _cmin_inputs(args.inp)
+    if os.path.isdir(args.out) and any(f.endswith(".wlfz") for f in os.listdir(args.out)):
+        if not args.force:
+            sys.stderr.write("[cmin] --out %s already has .wlfz files (use --force)\n" % args.out)
+            sys.exit(2)
+        for f in os.listdir(args.out):
+            if f.endswith(".wlfz"):
+                os.remove(os.path.join(args.out, f))
+    os.makedirs(args.out, exist_ok=True)
+    ubsan_halt = bool(args.ubsan_halt)
+    sys.stderr.write("[cmin] %d unique inputs, %d workers, build=%s ubsan_nonfatal=%s\n"
+                     % (len(inputs), workers, args.build, not ubsan_halt))
+    q = mp.Queue()
+    procs = []
+    for wid in range(workers):
+        items = [(i, inputs[i][0]) for i in range(wid, len(inputs), workers)]
+        p = mp.Process(target=_cmin_worker, name="cmin%d" % wid,
+                       args=(wid, args.build, args.mock, ubsan_halt, args.restart_n, items, q))
+        p.start()
+        procs.append(p)
+    feats = {}                      # idx -> array('I')
+    skipped = {}
+    done = 0
+    pending = workers
+    last_log = time.time()
+    while pending:
+        try:
+            m = q.get(timeout=60)
+        except Exception:
+            if not any(p.is_alive() for p in procs):
+                break
+            continue
+        if m is None:
+            pending -= 1
+            continue
+        idx, why, fb = m
+        done += 1
+        if why:
+            k = why.split(":")[0]
+            skipped[k] = skipped.get(k, 0) + 1
+        elif fb is not None:
+            a = array.array("I")
+            a.frombytes(fb)
+            if args.edges_only:      # ignore hitcount buckets: feature = edge
+                a = array.array("I", sorted({f >> 3 for f in a}))
+            feats[idx] = a
+        if time.time() - last_log > 30:
+            last_log = time.time()
+            sys.stderr.write("[cmin] %d/%d done\n" % (done, len(inputs)))
+    for p in procs:
+        p.join(timeout=10)
+    # AFL-cmin style: for every feature (edge, hitcount bucket) remember the
+    # smallest input that has it; then walk features rarest-first and keep
+    # that input unless an already-kept input covers the feature.
+    order = sorted(feats, key=lambda i: (inputs[i][1], inputs[i][0]))
+    best, count = {}, {}
+    for i in order:
+        for f in feats[i]:
+            if f not in best:
+                best[f] = i
+            count[f] = count.get(f, 0) + 1
+    covered = set()
+    kept = []
+    for f in sorted(best, key=lambda f: (count[f], f)):
+        if f in covered:
+            continue
+        i = best[f]
+        kept.append(i)
+        covered.update(feats[i])
+    kept.sort(key=lambda i: inputs[i][0])
+    names = set()
+    for i in kept:
+        src = inputs[i][0]
+        fn = os.path.basename(src)
+        if fn in names:
+            fn = hashlib.sha1(src.encode()).hexdigest()[:8] + "_" + fn
+        names.add(fn)
+        shutil.copyfile(src, os.path.join(args.out, fn))
+    summary = {"in": len(inputs), "ran": done, "usable": len(feats), "kept": len(kept),
+               "edges": len(best) if args.edges_only else len({f >> 3 for f in best}),
+               "features": len(best), "edges_only": bool(args.edges_only),
+               "kept_features": len(covered), "skipped": skipped,
+               "workers": workers, "target": current_spec().label(), "build": args.build,
+               "ubsan_nonfatal": not ubsan_halt,
+               "elapsed_s": round(time.time() - t0, 1), "out": args.out}
+    try:
+        atomic_json(os.path.join(args.out, "cmin.json"), summary, indent=2)
+    except OSError:
+        pass
+    if args.json:
+        atomic_json(args.json, summary, indent=2)
+    print(json.dumps(summary))
+
+
+# =========================================================================
+
+def main():
+    ap = argparse.ArgumentParser(prog="fuzz.py")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    r = sub.add_parser("run")
+    TargetSpec.add_args(r)
+    r.add_argument("--workers", type=int, default=4)
+    r.add_argument("--duration", type=float, default=3600)
+    r.add_argument("--seeds", action="append", default=None,
+                   help="seed dir, repeatable (default: seeds/ and targets/TARGET/seeds/)")
+    r.add_argument("--out", required=True)
+    r.add_argument("--restart-n", dest="restart_n", type=int, default=200)
+    r.add_argument("--last-k", dest="last_k", type=int, default=12)
+    r.add_argument("--no-cov", action="store_true")
+    r.add_argument("--mock", action="store_true")
+    r.add_argument("--rng-seed", dest="rng_seed", type=int, default=None,
+                   help="worker w uses Random(seed + w); default from os.urandom")
+    r.add_argument("--known", action="append", default=[], metavar="DIR",
+                   help="crashes/ (or ubsan/) dir of an earlier run; its confirmed "
+                        "buckets are counted in hits.json but never re-recorded (repeatable)")
+    r.add_argument("--ubsan-nonfatal", dest="ubsan_nonfatal", action="store_true",
+                   help="UBSan halt_on_error=0; record UBSan sites under <out>/ubsan/")
+    r.add_argument("--ctl-weight", dest="ctl_weight", type=int, default=4,
+                   help="mutator weight of inserting a target ctl op (0: never)")
+    r.add_argument("--ctl-gen-ratio", dest="ctl_gen_ratio", type=float, default=0.0,
+                   help="fraction of inserted ctl ops drawn from the target's "
+                        "generator instead of its fixed samples")
+    r.set_defaults(func=cmd_run)
+
+    t = sub.add_parser("triage")
+    t.add_argument("--out", required=True)
+    TargetSpec.add_args(t)
+    t.add_argument("--ubsan-nonfatal", dest="ubsan_nonfatal", action="store_true")
+    t.set_defaults(func=cmd_triage)
+
+    m = sub.add_parser("minimize")
+    m.add_argument("crash_dir")
+    TargetSpec.add_args(m)
+    m.add_argument("--ubsan-nonfatal", dest="ubsan_nonfatal", action="store_true",
+                   help="(default: taken from repro.json)")
+    m.set_defaults(func=cmd_minimize)
+
+    c = sub.add_parser("cmin", help="corpus minimization preserving edge-bucket coverage")
+    c.add_argument("--in", dest="inp", action="append", required=True, metavar="DIR")
+    c.add_argument("--out", required=True)
+    TargetSpec.add_args(c)
+    c.add_argument("--workers", type=int, default=4)
+    c.add_argument("--restart-n", dest="restart_n", type=int, default=100)
+    c.add_argument("--ubsan-halt", dest="ubsan_halt", action="store_true",
+                   help="halting UBSan (default: non-fatal, so overflow-tripping "
+                        "inputs are kept by coverage instead of dropped as crashes)")
+    c.add_argument("--edges-only", dest="edges_only", action="store_true",
+                   help="preserve edge coverage only (ignore hitcount buckets): "
+                        "much smaller sets")
+    c.add_argument("--json", default=None, help="also write the summary here")
+    c.add_argument("--force", action="store_true", help="clear .wlfz files in --out first")
+    c.add_argument("--mock", action="store_true")
+    c.set_defaults(func=cmd_cmin)
+
+    args = ap.parse_args()
+    set_spec(TargetSpec.from_args(args))
+    os.environ["WLFZ_CTL_WEIGHT"] = str(getattr(args, "ctl_weight", 4))
+    os.environ["WLFZ_CTL_GEN_RATIO"] = str(getattr(args, "ctl_gen_ratio", 0.0))
+    args.func(args)
+
+
+if __name__ == "__main__":
+    mp.set_start_method("spawn", force=True)
+    main()
