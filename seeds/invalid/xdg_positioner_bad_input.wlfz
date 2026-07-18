@@ -1,0 +1,13 @@
+# wlfz v1
+# invalid/xdg_positioner_bad_input: positioner set_size 0x0 / negative anchor rect (invalid_input)
+
+connect c0
+bind c0 c0_wm xdg_wm_base 5
+req c0_wm.create_positioner new:pos
+req pos.set_size i:0 i:0
+roundtrip c0
+connect c1
+bind c1 c1_wm xdg_wm_base 5
+req c1_wm.create_positioner new:pos1
+req pos1.set_anchor_rect i:0 i:0 i:-5 i:-5
+roundtrip c1

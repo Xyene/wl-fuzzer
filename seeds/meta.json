@@ -1,0 +1,2011 @@
+{
+ "invalid/activation_token_reuse.wlfz": {
+  "allow_errors": false,
+  "desc": "xdg_activation_token commit twice (already_used); activate with empty token",
+  "expect": [],
+  "experr": [
+   "xdg_activation_token_v1"
+  ],
+  "ifaces": [
+   "wl_compositor",
+   "xdg_activation_v1"
+  ],
+  "persistent": null
+ },
+ "invalid/bind_above_version.wlfz": {
+  "allow_errors": false,
+  "desc": "bind! globals above the advertised version and version 0",
+  "expect": [],
+  "experr": [
+   "wl_display",
+   "wl_display",
+   "wl_display"
+  ],
+  "ifaces": [
+   "wl_compositor",
+   "wl_seat",
+   "xdg_wm_base",
+   "zwlr_layer_shell_v1"
+  ],
+  "persistent": null
+ },
+ "invalid/constraint_and_inhibit_duplicates.wlfz": {
+  "allow_errors": false,
+  "desc": "lock_pointer twice on one surface/pointer; inhibit_shortcuts twice",
+  "expect": [],
+  "experr": [
+   "zwp_pointer_constraints_v1",
+   "zwp_keyboard_shortcuts_inhibit_manager_v1"
+  ],
+  "ifaces": [
+   "wl_compositor",
+   "wl_seat",
+   "zwlr_virtual_pointer_manager_v1",
+   "zwp_keyboard_shortcuts_inhibit_manager_v1",
+   "zwp_pointer_constraints_v1",
+   "zwp_virtual_keyboard_manager_v1"
+  ],
+  "persistent": null
+ },
+ "invalid/data_control_source_reuse.wlfz": {
+  "allow_errors": false,
+  "desc": "wlr + ext data-control source set twice (used_source); offer after set (invalid_offer)",
+  "expect": [],
+  "experr": [
+   "zwlr_data_control_device_v1",
+   "ext_data_control_source_v1"
+  ],
+  "ifaces": [
+   "ext_data_control_manager_v1",
+   "wl_seat",
+   "zwlr_data_control_manager_v1"
+  ],
+  "persistent": null
+ },
+ "invalid/data_offer_bad_actions.wlfz": {
+  "allow_errors": false,
+  "desc": "data source set_actions with invalid mask; offer accept after finish (invalid_action_mask)",
+  "expect": [],
+  "experr": [
+   "wl_data_source"
+  ],
+  "ifaces": [
+   "wl_data_device_manager"
+  ],
+  "persistent": null
+ },
+ "invalid/data_source_reuse.wlfz": {
+  "allow_errors": false,
+  "desc": "wl_data_source used for two set_selection calls (used_source); offer after use",
+  "expect": [],
+  "experr": [
+   "wl_data_device"
+  ],
+  "ifaces": [
+   "wl_compositor",
+   "wl_data_device_manager",
+   "wl_seat",
+   "wl_shm",
+   "xdg_wm_base",
+   "zwlr_virtual_pointer_manager_v1",
+   "zwp_virtual_keyboard_manager_v1"
+  ],
+  "persistent": null
+ },
+ "invalid/decoration_misuse.wlfz": {
+  "allow_errors": false,
+  "desc": "second xdg decoration (already_constructed); toplevel destroyed before decoration (orphaned); decoration after buffer",
+  "expect": [],
+  "experr": [
+   "zxdg_decoration_manager_v1",
+   "zxdg_toplevel_decoration_v1",
+   "zxdg_decoration_manager_v1"
+  ],
+  "ifaces": [
+   "wl_compositor",
+   "wl_shm",
+   "xdg_wm_base",
+   "zxdg_decoration_manager_v1"
+  ],
+  "persistent": null
+ },
+ "invalid/enum_out_of_range_layer.wlfz": {
+  "allow_errors": false,
+  "desc": "layer shell: layer 7, anchor 99, keyboard_interactivity 5, set_layer 9",
+  "expect": [],
+  "experr": [
+   "zwlr_layer_shell_v1",
+   "zwlr_layer_surface_v1",
+   "zwlr_layer_surface_v1",
+   "zwlr_layer_surface_v1"
+  ],
+  "ifaces": [
+   "wl_compositor",
+   "zwlr_layer_shell_v1"
+  ],
+  "persistent": null
+ },
+ "invalid/enum_out_of_range_misc.wlfz": {
+  "allow_errors": false,
+  "desc": "output power mode 5, virtual pointer axis 5 / axis_source 9, output-config transform 99",
+  "expect": [],
+  "experr": [
+   "zwlr_output_power_v1",
+   "zwlr_virtual_pointer_v1",
+   "zwlr_virtual_pointer_v1",
+   "zwlr_output_configuration_head_v1"
+  ],
+  "ifaces": [
+   "wl_output",
+   "zwlr_output_manager_v1",
+   "zwlr_output_power_manager_v1",
+   "zwlr_virtual_pointer_manager_v1"
+  ],
+  "persistent": null
+ },
+ "invalid/enum_out_of_range_surface_ext.wlfz": {
+  "allow_errors": false,
+  "desc": "out-of-range enums: content_type 9, tearing hint 5, cursor shape 999, alpha mode 9",
+  "expect": [],
+  "experr": null,
+  "ifaces": [
+   "wl_compositor",
+   "wl_seat",
+   "wl_shm",
+   "wp_color_representation_manager_v1",
+   "wp_content_type_manager_v1",
+   "wp_cursor_shape_manager_v1",
+   "wp_tearing_control_manager_v1",
+   "xdg_wm_base",
+   "zwlr_virtual_pointer_manager_v1",
+   "zwp_virtual_keyboard_manager_v1"
+  ],
+  "persistent": null
+ },
+ "invalid/enum_out_of_range_xdg.wlfz": {
+  "allow_errors": false,
+  "desc": "xdg_positioner anchor 42 / gravity 42 / constraint 999; toplevel decoration mode 9",
+  "expect": [],
+  "experr": [
+   "xdg_positioner",
+   "xdg_positioner",
+   "xdg_positioner",
+   "zxdg_toplevel_decoration_v1"
+  ],
+  "ifaces": [
+   "wl_compositor",
+   "wl_shm",
+   "xdg_wm_base",
+   "zxdg_decoration_manager_v1"
+  ],
+  "persistent": null
+ },
+ "invalid/foreign_toplevel_bad_rectangle.wlfz": {
+  "allow_errors": false,
+  "desc": "zwlr_foreign_toplevel set_rectangle negative size (invalid_rectangle); close twice",
+  "expect": [],
+  "experr": [
+   "zwlr_foreign_toplevel_handle_v1"
+  ],
+  "ifaces": [
+   "wl_compositor",
+   "wl_shm",
+   "xdg_wm_base",
+   "zwlr_foreign_toplevel_manager_v1"
+  ],
+  "persistent": null
+ },
+ "invalid/gamma_bad_tables.wlfz": {
+  "allow_errors": false,
+  "desc": "gamma: table too short, pipe fd (EAGAIN), /dev/null; second control on same output (failed)",
+  "expect": [],
+  "experr": null,
+  "ifaces": [
+   "wl_output",
+   "zwlr_gamma_control_manager_v1"
+  ],
+  "persistent": "none (controls destroyed with clients)"
+ },
+ "invalid/image_copy_bad_option_cursor.wlfz": {
+  "allow_errors": false,
+  "desc": "create_session with options 0xff (invalid_option); cursor session twice for same pointer",
+  "expect": [],
+  "experr": [
+   "ext_image_copy_capture_manager_v1"
+  ],
+  "ifaces": [
+   "ext_image_copy_capture_manager_v1",
+   "ext_output_image_capture_source_manager_v1",
+   "wl_output",
+   "wl_seat",
+   "zwlr_virtual_pointer_manager_v1",
+   "zwp_virtual_keyboard_manager_v1"
+  ],
+  "persistent": null
+ },
+ "invalid/image_copy_misuse.wlfz": {
+  "allow_errors": false,
+  "desc": "ext-image-copy: capture without buffer (no_buffer); capture twice; duplicate frame; bad damage",
+  "expect": [],
+  "experr": [
+   "ext_image_copy_capture_frame_v1",
+   "ext_image_copy_capture_frame_v1",
+   "ext_image_copy_capture_session_v1",
+   "ext_image_copy_capture_frame_v1"
+  ],
+  "ifaces": [
+   "ext_image_copy_capture_manager_v1",
+   "ext_output_image_capture_source_manager_v1",
+   "wl_output",
+   "wl_shm"
+  ],
+  "persistent": null
+ },
+ "invalid/layer_ack_unknown_and_twice.wlfz": {
+  "allow_errors": false,
+  "desc": "layer ack of unknown serial; get_layer_surface twice on one surface",
+  "expect": [],
+  "experr": [
+   "zwlr_layer_surface_v1",
+   "zwlr_layer_shell_v1"
+  ],
+  "ifaces": [
+   "wl_compositor",
+   "zwlr_layer_shell_v1"
+  ],
+  "persistent": null
+ },
+ "invalid/layer_bad_states.wlfz": {
+  "allow_errors": false,
+  "desc": "layer: size 0 without anchors; exclusive edge not anchored; buffer before ack",
+  "expect": [],
+  "experr": [
+   "zwlr_layer_surface_v1",
+   "zwlr_layer_surface_v1",
+   "zwlr_layer_surface_v1"
+  ],
+  "ifaces": [
+   "wl_compositor",
+   "wl_shm",
+   "zwlr_layer_shell_v1"
+  ],
+  "persistent": null
+ },
+ "invalid/layer_popup_misuse.wlfz": {
+  "allow_errors": false,
+  "desc": "layer get_popup with a popup that already has an xdg parent; popup with null parent never assigned",
+  "expect": [],
+  "experr": null,
+  "ifaces": [
+   "wl_compositor",
+   "wl_shm",
+   "xdg_wm_base",
+   "zwlr_layer_shell_v1"
+  ],
+  "persistent": null
+ },
+ "invalid/lock_ack_bad_serial.wlfz": {
+  "allow_errors": false,
+  "desc": "ext_session_lock_surface ack of unknown serial (invalid_serial); c1 recovers",
+  "expect": [],
+  "experr": [
+   "ext_session_lock_surface_v1"
+  ],
+  "ifaces": [
+   "ext_session_lock_manager_v1",
+   "wl_compositor",
+   "wl_output",
+   "wp_single_pixel_buffer_manager_v1",
+   "wp_viewporter"
+  ],
+  "persistent": "abandoned lock replaced + unlocked by c1 at the end"
+ },
+ "invalid/lock_destroy_while_locked.wlfz": {
+  "allow_errors": false,
+  "desc": "ext_session_lock_v1.destroy after locked (invalid_destroy); c1 recovers",
+  "expect": [],
+  "experr": [
+   "ext_session_lock_v1"
+  ],
+  "ifaces": [
+   "ext_session_lock_manager_v1",
+   "wl_compositor",
+   "wl_output",
+   "wp_single_pixel_buffer_manager_v1",
+   "wp_viewporter"
+  ],
+  "persistent": "abandoned lock replaced + unlocked by c1 at the end"
+ },
+ "invalid/lock_duplicate_output_and_unlock_early.wlfz": {
+  "allow_errors": false,
+  "desc": "two lock surfaces for one output (duplicate_output); unlock before... relock; c1 recovers",
+  "expect": [],
+  "experr": [
+   "ext_session_lock_v1"
+  ],
+  "ifaces": [
+   "ext_session_lock_manager_v1",
+   "wl_compositor",
+   "wl_output",
+   "wp_single_pixel_buffer_manager_v1",
+   "wp_viewporter"
+  ],
+  "persistent": "abandoned lock replaced + unlocked by c1 at the end"
+ },
+ "invalid/lock_surface_errors.wlfz": {
+  "allow_errors": false,
+  "desc": "lock surface: commit before ack; null buffer; size mismatch; duplicate output; c3 recovers",
+  "expect": [],
+  "experr": [
+   "ext_session_lock_surface_v1",
+   "ext_session_lock_surface_v1",
+   "ext_session_lock_surface_v1"
+  ],
+  "ifaces": [
+   "ext_session_lock_manager_v1",
+   "wl_compositor",
+   "wl_output",
+   "wl_shm",
+   "wp_single_pixel_buffer_manager_v1",
+   "wp_viewporter"
+  ],
+  "persistent": "each erroring client abandons its lock; c3 recovers at the end"
+ },
+ "invalid/output_config_misuse.wlfz": {
+  "allow_errors": false,
+  "desc": "output config: head enabled twice; set_mode twice; scale 0; apply twice",
+  "expect": [],
+  "experr": [
+   "zwlr_output_configuration_v1",
+   "zwlr_output_configuration_head_v1",
+   "zwlr_output_configuration_head_v1",
+   "zwlr_output_configuration_v1"
+  ],
+  "ifaces": [
+   "zwlr_output_manager_v1"
+  ],
+  "persistent": null
+ },
+ "invalid/raw_bad_object_id.wlfz": {
+  "allow_errors": false,
+  "desc": "raw message addressed to an object id that never existed",
+  "expect": [],
+  "experr": [
+   "wl_display"
+  ],
+  "ifaces": [],
+  "persistent": null
+ },
+ "invalid/raw_bad_opcode.wlfz": {
+  "allow_errors": false,
+  "desc": "rawreq with an opcode past the interface's last request",
+  "expect": [],
+  "experr": [
+   "wl_display"
+  ],
+  "ifaces": [
+   "wl_compositor"
+  ],
+  "persistent": null
+ },
+ "invalid/raw_closed_fd.wlfz": {
+  "allow_errors": false,
+  "desc": "create_pool with an already-closed fd via rawreq",
+  "expect": [],
+  "experr": null,
+  "ifaces": [
+   "wl_shm"
+  ],
+  "persistent": null
+ },
+ "invalid/raw_huge_and_garbage.wlfz": {
+  "allow_errors": false,
+  "desc": "raw: size field 0xffff, random garbage, and a string arg with bogus length",
+  "expect": [],
+  "experr": null,
+  "ifaces": [
+   "wl_compositor",
+   "wl_shm",
+   "xdg_wm_base"
+  ],
+  "persistent": null
+ },
+ "invalid/raw_new_id_reuse.wlfz": {
+  "allow_errors": false,
+  "desc": "rawreq create_surface with an already-used id, and with id 0",
+  "expect": [],
+  "experr": [
+   "wl_display",
+   "wl_display"
+  ],
+  "ifaces": [
+   "wl_compositor"
+  ],
+  "persistent": null
+ },
+ "invalid/raw_null_nonnullable.wlfz": {
+  "allow_errors": false,
+  "desc": "rawreq null for non-nullable object args (get_xdg_surface, get_subsurface, set_parent ok-null)",
+  "expect": [],
+  "experr": [
+   "wl_display",
+   "wl_display"
+  ],
+  "ifaces": [
+   "wl_compositor",
+   "wl_subcompositor",
+   "xdg_wm_base"
+  ],
+  "persistent": null
+ },
+ "invalid/raw_registry_bind_bad.wlfz": {
+  "allow_errors": false,
+  "desc": "registry bind with unknown name, and wrong interface name for a real global",
+  "expect": [],
+  "experr": [
+   "wl_display",
+   "wl_display"
+  ],
+  "ifaces": [],
+  "persistent": null
+ },
+ "invalid/raw_short_messages.wlfz": {
+  "allow_errors": false,
+  "desc": "raw: header-only, size < 8, size not multiple of 4, truncated body, huge size",
+  "expect": [],
+  "experr": null,
+  "ifaces": [],
+  "persistent": null
+ },
+ "invalid/raw_use_after_destroy.wlfz": {
+  "allow_errors": false,
+  "desc": "rawreq on destroyed surface/buffer/region ids",
+  "expect": [],
+  "experr": [
+   "wl_display"
+  ],
+  "ifaces": [
+   "wl_compositor",
+   "wl_shm"
+  ],
+  "persistent": null
+ },
+ "invalid/raw_wrong_arg_types.wlfz": {
+  "allow_errors": false,
+  "desc": "rawreq with wrong arg types: int for string, missing fd, extra args, null string",
+  "expect": [],
+  "experr": [
+   "wl_display"
+  ],
+  "ifaces": [
+   "wl_compositor",
+   "wl_shm",
+   "xdg_wm_base"
+  ],
+  "persistent": null
+ },
+ "invalid/role_cursor_then_toplevel.wlfz": {
+  "allow_errors": false,
+  "desc": "surface used as cursor then made an xdg toplevel",
+  "expect": [],
+  "experr": [
+   "xdg_wm_base"
+  ],
+  "ifaces": [
+   "wl_compositor",
+   "wl_seat",
+   "wl_shm",
+   "xdg_wm_base",
+   "zwlr_virtual_pointer_manager_v1",
+   "zwp_virtual_keyboard_manager_v1"
+  ],
+  "persistent": null
+ },
+ "invalid/role_input_popup_on_toplevel.wlfz": {
+  "allow_errors": false,
+  "desc": "zwp_input_popup_surface_v2 on a toplevel surface",
+  "expect": [],
+  "experr": [
+   "zwp_input_method_v2"
+  ],
+  "ifaces": [
+   "wl_compositor",
+   "wl_seat",
+   "wl_shm",
+   "xdg_wm_base",
+   "zwp_input_method_manager_v2"
+  ],
+  "persistent": null
+ },
+ "invalid/role_layer_then_toplevel.wlfz": {
+  "allow_errors": false,
+  "desc": "layer surface reused as xdg toplevel",
+  "expect": [],
+  "experr": [
+   "xdg_wm_base"
+  ],
+  "ifaces": [
+   "wl_compositor",
+   "xdg_wm_base",
+   "zwlr_layer_shell_v1"
+  ],
+  "persistent": null
+ },
+ "invalid/role_popup_on_toplevel_surface_twice.wlfz": {
+  "allow_errors": false,
+  "desc": "get_toplevel twice on one xdg_surface (already_constructed)",
+  "expect": [],
+  "experr": [
+   "xdg_surface"
+  ],
+  "ifaces": [
+   "wl_compositor",
+   "wl_shm",
+   "xdg_wm_base"
+  ],
+  "persistent": null
+ },
+ "invalid/role_subsurface_then_toplevel.wlfz": {
+  "allow_errors": false,
+  "desc": "subsurface surface given an xdg_toplevel role",
+  "expect": [],
+  "experr": [
+   "xdg_wm_base"
+  ],
+  "ifaces": [
+   "wl_compositor",
+   "wl_shm",
+   "wl_subcompositor",
+   "xdg_wm_base"
+  ],
+  "persistent": null
+ },
+ "invalid/role_toplevel_as_lock_surface.wlfz": {
+  "allow_errors": false,
+  "desc": "lock surface requested on a toplevel surface; c1 then recovers the abandoned lock",
+  "expect": [],
+  "experr": [
+   "ext_session_lock_v1"
+  ],
+  "ifaces": [
+   "ext_session_lock_manager_v1",
+   "wl_compositor",
+   "wl_output",
+   "wl_shm",
+   "wp_single_pixel_buffer_manager_v1",
+   "wp_viewporter",
+   "xdg_wm_base"
+  ],
+  "persistent": "lock abandoned by c0 is replaced+unlocked by c1 at the end"
+ },
+ "invalid/role_toplevel_then_layer.wlfz": {
+  "allow_errors": false,
+  "desc": "mapped xdg toplevel surface passed to get_layer_surface",
+  "expect": [],
+  "experr": [
+   "zwlr_layer_shell_v1"
+  ],
+  "ifaces": [
+   "wl_compositor",
+   "wl_shm",
+   "xdg_wm_base",
+   "zwlr_layer_shell_v1"
+  ],
+  "persistent": null
+ },
+ "invalid/role_toplevel_then_subsurface.wlfz": {
+  "allow_errors": false,
+  "desc": "surface with xdg_toplevel role made a subsurface",
+  "expect": [],
+  "experr": [
+   "wl_subcompositor"
+  ],
+  "ifaces": [
+   "wl_compositor",
+   "wl_shm",
+   "wl_subcompositor",
+   "xdg_wm_base"
+  ],
+  "persistent": null
+ },
+ "invalid/screencopy_misuse.wlfz": {
+  "allow_errors": false,
+  "desc": "screencopy: copy into wrong-size buffer (invalid_buffer); copy twice (already_used)",
+  "expect": [],
+  "experr": [
+   "zwlr_screencopy_frame_v1",
+   "zwlr_screencopy_frame_v1"
+  ],
+  "ifaces": [
+   "wl_output",
+   "wl_shm",
+   "zwlr_screencopy_manager_v1"
+  ],
+  "persistent": null
+ },
+ "invalid/seat_missing_capability.wlfz": {
+  "allow_errors": false,
+  "desc": "wl_seat.get_touch when no touch device ever existed (missing_capability)",
+  "expect": [],
+  "experr": [
+   "wl_seat"
+  ],
+  "ifaces": [
+   "wl_seat"
+  ],
+  "persistent": null
+ },
+ "invalid/security_context_pipe_fd.wlfz": {
+  "allow_errors": false,
+  "desc": "security_context create_listener with non-socket fds (invalid_listen_fd); commit twice",
+  "expect": [],
+  "experr": [
+   "wp_security_context_manager_v1"
+  ],
+  "ifaces": [
+   "wp_security_context_manager_v1"
+  ],
+  "persistent": null
+ },
+ "invalid/shm_bad_fds.wlfz": {
+  "allow_errors": false,
+  "desc": "create_pool with /dev/null fd, pipe fd, read-only memfd mapped RW",
+  "expect": [],
+  "experr": null,
+  "ifaces": [
+   "wl_compositor",
+   "wl_shm"
+  ],
+  "persistent": null
+ },
+ "invalid/shm_bad_format.wlfz": {
+  "allow_errors": false,
+  "desc": "create_buffer with unsupported/garbage formats",
+  "expect": [],
+  "experr": [
+   "wl_shm",
+   "wl_shm"
+  ],
+  "ifaces": [
+   "wl_shm"
+  ],
+  "persistent": null
+ },
+ "invalid/shm_bad_offset_bounds.wlfz": {
+  "allow_errors": false,
+  "desc": "negative offset; buffer extending past pool end; width 0",
+  "expect": [],
+  "experr": [
+   "wl_shm",
+   "wl_shm",
+   "wl_shm"
+  ],
+  "ifaces": [
+   "wl_shm"
+  ],
+  "persistent": null
+ },
+ "invalid/shm_bad_pool_sizes.wlfz": {
+  "allow_errors": false,
+  "desc": "pool size 0, negative; pool shrink via resize",
+  "expect": [],
+  "experr": [
+   "wl_shm",
+   "wl_shm",
+   "wl_shm_pool"
+  ],
+  "ifaces": [
+   "wl_shm"
+  ],
+  "persistent": null
+ },
+ "invalid/shm_bad_stride.wlfz": {
+  "allow_errors": false,
+  "desc": "create_buffer with stride < width*4 and negative stride",
+  "expect": [],
+  "experr": [
+   "wl_shm",
+   "wl_shm"
+  ],
+  "ifaces": [
+   "wl_shm"
+  ],
+  "persistent": null
+ },
+ "invalid/shm_destroy_buffer_while_attached.wlfz": {
+  "allow_errors": false,
+  "desc": "wl_buffer destroyed while still the committed buffer; pool resized under it",
+  "expect": [],
+  "experr": null,
+  "ifaces": [
+   "wl_compositor",
+   "wl_shm",
+   "xdg_wm_base"
+  ],
+  "persistent": null
+ },
+ "invalid/shm_pool_larger_than_fd.wlfz": {
+  "allow_errors": false,
+  "desc": "pool size larger than the memfd; buffer in the unbacked tail attached and rendered (SIGBUS path)",
+  "expect": [],
+  "experr": null,
+  "ifaces": [
+   "wl_compositor",
+   "wl_shm",
+   "xdg_wm_base"
+  ],
+  "persistent": null
+ },
+ "invalid/subsurface_bad_parents.wlfz": {
+  "allow_errors": false,
+  "desc": "subsurface parent = itself; ancestor cycle; duplicate subsurface",
+  "expect": [],
+  "experr": [
+   "wl_subcompositor",
+   "wl_subcompositor",
+   "wl_subcompositor"
+  ],
+  "ifaces": [
+   "wl_compositor",
+   "wl_subcompositor"
+  ],
+  "persistent": null
+ },
+ "invalid/subsurface_place_non_sibling.wlfz": {
+  "allow_errors": false,
+  "desc": "place_above with a non-sibling surface (bad_surface)",
+  "expect": [],
+  "experr": [
+   "wl_subsurface"
+  ],
+  "ifaces": [
+   "wl_compositor",
+   "wl_shm",
+   "wl_subcompositor",
+   "xdg_wm_base"
+  ],
+  "persistent": null
+ },
+ "invalid/surface_bad_scale_transform_offset.wlfz": {
+  "allow_errors": false,
+  "desc": "buffer scale 0 / -1; transform 99; attach with nonzero offset on v6",
+  "expect": [],
+  "experr": [
+   "wl_surface",
+   "wl_surface",
+   "wl_surface",
+   "wl_surface"
+  ],
+  "ifaces": [
+   "wl_compositor",
+   "wl_shm"
+  ],
+  "persistent": null
+ },
+ "invalid/surface_buffer_not_multiple_of_scale.wlfz": {
+  "allow_errors": false,
+  "desc": "toplevel buffer 301x201 with scale 2 (invalid_size)",
+  "expect": [],
+  "experr": [
+   "wl_surface"
+  ],
+  "ifaces": [
+   "wl_compositor",
+   "wl_shm",
+   "xdg_wm_base"
+  ],
+  "persistent": null
+ },
+ "invalid/surface_ext_dead_surface.wlfz": {
+  "allow_errors": false,
+  "desc": "alpha-modifier / color-representation requests after their surface died (no_surface / inert)",
+  "expect": [],
+  "experr": [
+   "wp_alpha_modifier_surface_v1",
+   "wp_color_representation_surface_v1"
+  ],
+  "ifaces": [
+   "wl_compositor",
+   "wp_alpha_modifier_v1",
+   "wp_color_representation_manager_v1"
+  ],
+  "persistent": null
+ },
+ "invalid/surface_ext_duplicates.wlfz": {
+  "allow_errors": false,
+  "desc": "second fractional-scale / tearing / content-type / alpha object on one surface",
+  "expect": [],
+  "experr": [
+   "wp_fractional_scale_manager_v1",
+   "wp_tearing_control_manager_v1",
+   "wp_content_type_manager_v1",
+   "wp_alpha_modifier_v1"
+  ],
+  "ifaces": [
+   "wl_compositor",
+   "wp_alpha_modifier_v1",
+   "wp_content_type_manager_v1",
+   "wp_fractional_scale_manager_v1",
+   "wp_tearing_control_manager_v1"
+  ],
+  "persistent": null
+ },
+ "invalid/text_input_ime_misuse.wlfz": {
+  "allow_errors": false,
+  "desc": "IME commit with huge delete lengths, preedit cursor out of range, commit after unavailable",
+  "expect": [],
+  "experr": null,
+  "ifaces": [
+   "wl_compositor",
+   "wl_seat",
+   "wl_shm",
+   "xdg_wm_base",
+   "zwlr_virtual_pointer_manager_v1",
+   "zwp_input_method_manager_v2",
+   "zwp_text_input_manager_v3",
+   "zwp_virtual_keyboard_manager_v1"
+  ],
+  "persistent": null
+ },
+ "invalid/viewport_bad_values.wlfz": {
+  "allow_errors": false,
+  "desc": "viewport: dest 0x0, negative src size, out_of_buffer src, second viewport, use after surface death",
+  "expect": [],
+  "experr": [
+   "wp_viewport",
+   "wp_viewport",
+   "wp_viewport",
+   "wp_viewporter"
+  ],
+  "ifaces": [
+   "wl_compositor",
+   "wl_shm",
+   "wp_viewporter",
+   "xdg_wm_base"
+  ],
+  "persistent": null
+ },
+ "invalid/virtual_keyboard_bad_keymaps.wlfz": {
+  "allow_errors": false,
+  "desc": "keymap: format 2, garbage text, /dev/null fd, size larger than file, size 0",
+  "expect": [],
+  "experr": null,
+  "ifaces": [
+   "wl_seat",
+   "zwp_virtual_keyboard_manager_v1"
+  ],
+  "persistent": null
+ },
+ "invalid/virtual_keyboard_no_keymap.wlfz": {
+  "allow_errors": false,
+  "desc": "virtual keyboard key/modifiers before keymap (no_keymap)",
+  "expect": [],
+  "experr": [
+   "zwp_virtual_keyboard_v1",
+   "zwp_virtual_keyboard_v1"
+  ],
+  "ifaces": [
+   "wl_seat",
+   "zwp_virtual_keyboard_manager_v1"
+  ],
+  "persistent": null
+ },
+ "invalid/xdg_ack_unknown_serial.wlfz": {
+  "allow_errors": false,
+  "desc": "ack_configure with a serial never sent",
+  "expect": [],
+  "experr": [
+   "xdg_surface"
+  ],
+  "ifaces": [
+   "wl_compositor",
+   "wl_shm",
+   "xdg_wm_base"
+  ],
+  "persistent": null
+ },
+ "invalid/xdg_buffer_before_configure.wlfz": {
+  "allow_errors": false,
+  "desc": "attach a buffer on the initial commit (unconfigured_buffer)",
+  "expect": [],
+  "experr": [
+   "xdg_surface"
+  ],
+  "ifaces": [
+   "wl_compositor",
+   "wl_shm",
+   "xdg_wm_base"
+  ],
+  "persistent": null
+ },
+ "invalid/xdg_commit_before_role.wlfz": {
+  "allow_errors": false,
+  "desc": "xdg_surface committed with no role (not_constructed)",
+  "expect": [],
+  "experr": [
+   "xdg_surface"
+  ],
+  "ifaces": [
+   "wl_compositor",
+   "xdg_wm_base"
+  ],
+  "persistent": null
+ },
+ "invalid/xdg_popup_destroyed_parent.wlfz": {
+  "allow_errors": false,
+  "desc": "get_popup whose parent xdg_surface was already destroyed (rawreq, use-after-destroy)",
+  "expect": [],
+  "experr": [
+   "wl_display"
+  ],
+  "ifaces": [
+   "wl_compositor",
+   "wl_shm",
+   "xdg_wm_base"
+  ],
+  "persistent": null
+ },
+ "invalid/xdg_popup_grab_after_map.wlfz": {
+  "allow_errors": false,
+  "desc": "xdg_popup.grab after the popup is mapped (invalid_grab)",
+  "expect": [],
+  "experr": [
+   "xdg_popup"
+  ],
+  "ifaces": [
+   "wl_compositor",
+   "wl_seat",
+   "wl_shm",
+   "xdg_wm_base",
+   "zwlr_virtual_pointer_manager_v1",
+   "zwp_virtual_keyboard_manager_v1"
+  ],
+  "persistent": null
+ },
+ "invalid/xdg_popup_incomplete_positioner.wlfz": {
+  "allow_errors": false,
+  "desc": "get_popup with a positioner lacking size/anchor rect",
+  "expect": [],
+  "experr": [
+   "xdg_wm_base"
+  ],
+  "ifaces": [
+   "wl_compositor",
+   "wl_shm",
+   "xdg_wm_base"
+  ],
+  "persistent": null
+ },
+ "invalid/xdg_popup_not_topmost.wlfz": {
+  "allow_errors": false,
+  "desc": "destroy a grabbing popup that still has a child popup (not_the_topmost_popup)",
+  "expect": [],
+  "experr": [
+   "xdg_wm_base"
+  ],
+  "ifaces": [
+   "wl_compositor",
+   "wl_seat",
+   "wl_shm",
+   "xdg_wm_base",
+   "zwlr_virtual_pointer_manager_v1",
+   "zwp_virtual_keyboard_manager_v1"
+  ],
+  "persistent": null
+ },
+ "invalid/xdg_positioner_bad_input.wlfz": {
+  "allow_errors": false,
+  "desc": "positioner set_size 0x0 / negative anchor rect (invalid_input)",
+  "expect": [],
+  "experr": [
+   "xdg_positioner",
+   "xdg_positioner"
+  ],
+  "ifaces": [
+   "xdg_wm_base"
+  ],
+  "persistent": null
+ },
+ "invalid/xdg_resize_bad_edge.wlfz": {
+  "allow_errors": false,
+  "desc": "xdg_toplevel.resize with edge 99 (invalid_resize_edge)",
+  "expect": [],
+  "experr": [
+   "xdg_toplevel"
+  ],
+  "ifaces": [
+   "wl_compositor",
+   "wl_seat",
+   "wl_shm",
+   "xdg_wm_base"
+  ],
+  "persistent": null
+ },
+ "invalid/xdg_surface_destroyed_before_role.wlfz": {
+  "allow_errors": false,
+  "desc": "xdg_surface destroyed while its toplevel lives (defunct_role_object)",
+  "expect": [],
+  "experr": [
+   "xdg_surface"
+  ],
+  "ifaces": [
+   "wl_compositor",
+   "wl_shm",
+   "xdg_wm_base"
+  ],
+  "persistent": null
+ },
+ "invalid/xdg_toplevel_bad_sizes.wlfz": {
+  "allow_errors": false,
+  "desc": "negative min size; min > max; zero window geometry",
+  "expect": [],
+  "experr": [
+   "xdg_toplevel",
+   "xdg_toplevel",
+   "xdg_surface"
+  ],
+  "ifaces": [
+   "wl_compositor",
+   "wl_shm",
+   "xdg_wm_base"
+  ],
+  "persistent": null
+ },
+ "invalid/xdg_toplevel_parent_self_loop.wlfz": {
+  "allow_errors": false,
+  "desc": "set_parent to itself, then a 2-cycle (invalid_parent)",
+  "expect": [],
+  "experr": [
+   "xdg_toplevel",
+   "xdg_toplevel"
+  ],
+  "ifaces": [
+   "wl_compositor",
+   "wl_shm",
+   "xdg_wm_base"
+  ],
+  "persistent": null
+ },
+ "invalid/xdg_wl_surface_destroyed_first.wlfz": {
+  "allow_errors": false,
+  "desc": "wl_surface destroyed before its xdg_surface/toplevel, then rawreq on the role",
+  "expect": [],
+  "experr": null,
+  "ifaces": [
+   "wl_compositor",
+   "wl_shm",
+   "xdg_wm_base"
+  ],
+  "persistent": null
+ },
+ "invalid/xdg_wm_base_destroyed_with_surfaces.wlfz": {
+  "allow_errors": false,
+  "desc": "xdg_wm_base destroyed while xdg surfaces exist (defunct_surfaces)",
+  "expect": [],
+  "experr": [
+   "xdg_wm_base"
+  ],
+  "ifaces": [
+   "wl_compositor",
+   "wl_shm",
+   "xdg_wm_base"
+  ],
+  "persistent": null
+ },
+ "valid/color_representation.wlfz": {
+  "allow_errors": true,
+  "desc": "color-representation: supported events, alpha modes, coefficients on shm buffer, surface destroyed first",
+  "expect": [
+   "wp_color_representation_manager_v1.done"
+  ],
+  "experr": null,
+  "ifaces": [
+   "wl_compositor",
+   "wl_shm",
+   "wp_color_representation_manager_v1",
+   "xdg_wm_base"
+  ],
+  "persistent": null
+ },
+ "valid/color_representation_coeffs.wlfz": {
+  "allow_errors": true,
+  "desc": "color-representation set_coefficients_and_range from the advertised pair + chroma location",
+  "expect": [
+   "wp_color_representation_manager_v1.supported_coefficients_and_ranges"
+  ],
+  "experr": null,
+  "ifaces": [
+   "wl_compositor",
+   "wl_shm",
+   "wp_color_representation_manager_v1",
+   "xdg_wm_base"
+  ],
+  "persistent": null
+ },
+ "valid/core_frame_callbacks.wlfz": {
+  "allow_errors": false,
+  "desc": "frame callbacks and wl_buffer.release on a mapped toplevel, multi frames",
+  "expect": [
+   "wl_callback.done",
+   "wl_buffer.release"
+  ],
+  "experr": null,
+  "ifaces": [
+   "wl_compositor",
+   "wl_shm",
+   "xdg_wm_base"
+  ],
+  "persistent": null
+ },
+ "valid/core_output_xdg_output.wlfz": {
+  "allow_errors": false,
+  "desc": "wl_output v4 + zxdg_output v3 events, release",
+  "expect": [
+   "wl_output.done",
+   "zxdg_output_v1.logical_size"
+  ],
+  "experr": null,
+  "ifaces": [
+   "wl_output",
+   "zxdg_output_manager_v1"
+  ],
+  "persistent": null
+ },
+ "valid/core_seat_devices.wlfz": {
+  "allow_errors": false,
+  "desc": "virtual devices give seat caps; wl_pointer/keyboard get, set_cursor, release",
+  "expect": [
+   "wl_seat.capabilities",
+   "wl_keyboard.keymap",
+   "wl_pointer.enter",
+   "wl_keyboard.enter"
+  ],
+  "experr": null,
+  "ifaces": [
+   "wl_compositor",
+   "wl_seat",
+   "wl_shm",
+   "xdg_wm_base",
+   "zwlr_virtual_pointer_manager_v1",
+   "zwp_virtual_keyboard_manager_v1"
+  ],
+  "persistent": null
+ },
+ "valid/core_shm_pools.wlfz": {
+  "allow_errors": false,
+  "desc": "wl_shm pools: formats, resize, buffer outliving pool, release",
+  "expect": [
+   "wl_shm.format"
+  ],
+  "experr": null,
+  "ifaces": [
+   "wl_compositor",
+   "wl_shm"
+  ],
+  "persistent": null
+ },
+ "valid/core_subsurface_parent_destroy.wlfz": {
+  "allow_errors": false,
+  "desc": "destroy toplevel surface while subsurfaces live; disconnect with subsurface tree",
+  "expect": [
+   "xdg_surface.configure"
+  ],
+  "experr": null,
+  "ifaces": [
+   "wl_compositor",
+   "wl_shm",
+   "wl_subcompositor",
+   "xdg_wm_base"
+  ],
+  "persistent": null
+ },
+ "valid/core_subsurface_tree.wlfz": {
+  "allow_errors": false,
+  "desc": "subsurfaces: sync/desync, place_above/below, nested, positions",
+  "expect": [
+   "xdg_surface.configure"
+  ],
+  "experr": null,
+  "ifaces": [
+   "wl_compositor",
+   "wl_shm",
+   "wl_subcompositor",
+   "xdg_wm_base"
+  ],
+  "persistent": null
+ },
+ "valid/core_surface_region.wlfz": {
+  "allow_errors": false,
+  "desc": "wl_compositor surfaces/regions, role-less commits, all surface state reqs",
+  "expect": [],
+  "experr": null,
+  "ifaces": [
+   "wl_compositor",
+   "wl_shm"
+  ],
+  "persistent": null
+ },
+ "valid/core_wl_fixes.wlfz": {
+  "allow_errors": false,
+  "desc": "wl_fixes v1 destroy_registry on own registry, then destroy",
+  "expect": [],
+  "experr": null,
+  "ifaces": [
+   "wl_compositor",
+   "wl_fixes"
+  ],
+  "persistent": null
+ },
+ "valid/data_device_dnd_2clients.wlfz": {
+  "allow_errors": false,
+  "desc": "drag and drop from c0 window to c1 window driven by virtual pointer, accept/actions/drop/finish",
+  "expect": [
+   "wl_data_device.enter",
+   "wl_data_device.drop",
+   "wl_data_source.dnd_drop_performed"
+  ],
+  "experr": null,
+  "ifaces": [
+   "wl_compositor",
+   "wl_data_device_manager",
+   "wl_seat",
+   "wl_shm",
+   "xdg_wm_base",
+   "zwlr_data_control_manager_v1",
+   "zwlr_virtual_pointer_manager_v1",
+   "zwp_virtual_keyboard_manager_v1"
+  ],
+  "persistent": null
+ },
+ "valid/data_device_dnd_cancel.wlfz": {
+  "allow_errors": false,
+  "desc": "DnD started, dragged over and back out, cancelled by source destroy and by client disconnect",
+  "expect": [
+   "wl_data_device.enter"
+  ],
+  "experr": null,
+  "ifaces": [
+   "wl_compositor",
+   "wl_data_device_manager",
+   "wl_seat",
+   "wl_shm",
+   "xdg_wm_base",
+   "zwlr_virtual_pointer_manager_v1",
+   "zwp_virtual_keyboard_manager_v1"
+  ],
+  "persistent": null
+ },
+ "valid/data_device_selection_2clients.wlfz": {
+  "allow_errors": false,
+  "desc": "clipboard: c0 sets selection on kbd-enter serial, c1 focused gets offer + receive",
+  "expect": [
+   "wl_data_device.selection",
+   "wl_data_offer.offer",
+   "wl_data_source.send"
+  ],
+  "experr": null,
+  "ifaces": [
+   "wl_compositor",
+   "wl_data_device_manager",
+   "wl_seat",
+   "wl_shm",
+   "xdg_wm_base",
+   "zwlr_virtual_pointer_manager_v1",
+   "zwp_virtual_keyboard_manager_v1"
+  ],
+  "persistent": null
+ },
+ "valid/export_dmabuf.wlfz": {
+  "allow_errors": false,
+  "desc": "wlr-export-dmabuf capture_output (pixman/headless likely cancels), with and without cursor",
+  "expect": [
+   "zwlr_export_dmabuf_frame_v1.cancel"
+  ],
+  "experr": null,
+  "ifaces": [
+   "wl_compositor",
+   "wl_output",
+   "wl_shm",
+   "xdg_wm_base",
+   "zwlr_export_dmabuf_manager_v1"
+  ],
+  "persistent": null
+ },
+ "valid/ext_data_control.wlfz": {
+  "allow_errors": false,
+  "desc": "ext_data_control_v1: selection + primary, offers, receive, manager destroy with live device",
+  "expect": [
+   "ext_data_control_device_v1.selection",
+   "ext_data_control_source_v1.send"
+  ],
+  "experr": null,
+  "ifaces": [
+   "ext_data_control_manager_v1",
+   "wl_seat"
+  ],
+  "persistent": null
+ },
+ "valid/ext_foreign_toplevel_list.wlfz": {
+  "allow_errors": false,
+  "desc": "ext_foreign_toplevel_list: toplevel/title/app_id/identifier events, closed, stop, re-bind",
+  "expect": [
+   "ext_foreign_toplevel_handle_v1.identifier",
+   "ext_foreign_toplevel_handle_v1.closed"
+  ],
+  "experr": null,
+  "ifaces": [
+   "ext_foreign_toplevel_list_v1",
+   "wl_compositor",
+   "wl_shm",
+   "xdg_wm_base"
+  ],
+  "persistent": null
+ },
+ "valid/ext_image_copy_capture_output.wlfz": {
+  "allow_errors": false,
+  "desc": "ext-image-copy-capture from an output source: session constraints, frames, damage, cursor session",
+  "expect": [
+   "ext_image_copy_capture_session_v1.done",
+   "ext_image_copy_capture_frame_v1.ready"
+  ],
+  "experr": null,
+  "ifaces": [
+   "ext_image_copy_capture_manager_v1",
+   "ext_output_image_capture_source_manager_v1",
+   "wl_compositor",
+   "wl_output",
+   "wl_seat",
+   "wl_shm",
+   "xdg_wm_base",
+   "zwlr_virtual_pointer_manager_v1",
+   "zwp_virtual_keyboard_manager_v1"
+  ],
+  "persistent": null
+ },
+ "valid/gamma_control.wlfz": {
+  "allow_errors": false,
+  "desc": "wlr-gamma-control: gamma_size, set_gamma with a correctly sized table, reset by destroy, two controls",
+  "expect": [
+   "zwlr_gamma_control_v1.gamma_size"
+  ],
+  "experr": null,
+  "ifaces": [
+   "wl_compositor",
+   "wl_output",
+   "wl_shm",
+   "xdg_wm_base",
+   "zwlr_gamma_control_manager_v1"
+  ],
+  "persistent": "gamma table applied while the control lives (reset on destroy/disconnect)"
+ },
+ "valid/kde_server_decoration.wlfz": {
+  "allow_errors": false,
+  "desc": "org_kde_kwin_server_decoration: default_mode, request_mode None/Client/Server, release",
+  "expect": [
+   "org_kde_kwin_server_decoration_manager.default_mode",
+   "org_kde_kwin_server_decoration.mode"
+  ],
+  "experr": null,
+  "ifaces": [
+   "org_kde_kwin_server_decoration_manager",
+   "wl_compositor",
+   "wl_shm",
+   "xdg_wm_base"
+  ],
+  "persistent": null
+ },
+ "valid/kitchen_sink_one_surface.wlfz": {
+  "allow_errors": false,
+  "desc": "one toplevel with every surface extension attached at once, then torn down in reverse",
+  "expect": [
+   "xdg_surface.configure"
+  ],
+  "experr": null,
+  "ifaces": [
+   "org_kde_kwin_server_decoration_manager",
+   "wl_compositor",
+   "wl_seat",
+   "wl_shm",
+   "wp_alpha_modifier_v1",
+   "wp_color_representation_manager_v1",
+   "wp_content_type_manager_v1",
+   "wp_fractional_scale_manager_v1",
+   "wp_presentation",
+   "wp_tearing_control_manager_v1",
+   "wp_viewporter",
+   "xdg_toplevel_tag_manager_v1",
+   "xdg_wm_base",
+   "zwp_idle_inhibit_manager_v1",
+   "zwp_keyboard_shortcuts_inhibit_manager_v1",
+   "zxdg_decoration_manager_v1",
+   "zxdg_exporter_v2"
+  ],
+  "persistent": null
+ },
+ "valid/layer_shell_all_layers.wlfz": {
+  "allow_errors": false,
+  "desc": "one layer surface per layer with varied anchors/exclusive zones/margins",
+  "expect": [
+   "zwlr_layer_surface_v1.configure"
+  ],
+  "experr": null,
+  "ifaces": [
+   "wl_compositor",
+   "wl_output",
+   "wl_shm",
+   "xdg_wm_base",
+   "zwlr_layer_shell_v1"
+  ],
+  "persistent": null
+ },
+ "valid/layer_shell_keyboard_interactivity.wlfz": {
+  "allow_errors": false,
+  "desc": "exclusive/on_demand/none layer kbd interactivity with a focused toplevel and typing",
+  "expect": [
+   "wl_keyboard.enter",
+   "zwlr_layer_surface_v1.configure"
+  ],
+  "experr": null,
+  "ifaces": [
+   "wl_compositor",
+   "wl_output",
+   "wl_seat",
+   "wl_shm",
+   "xdg_wm_base",
+   "zwlr_layer_shell_v1",
+   "zwlr_virtual_pointer_manager_v1",
+   "zwp_virtual_keyboard_manager_v1"
+  ],
+  "persistent": null
+ },
+ "valid/layer_shell_popup.wlfz": {
+  "allow_errors": false,
+  "desc": "xdg_popup with null parent assigned to layer surface via get_popup, grab, nested popup",
+  "expect": [
+   "xdg_popup.configure"
+  ],
+  "experr": null,
+  "ifaces": [
+   "wl_compositor",
+   "wl_seat",
+   "wl_shm",
+   "xdg_wm_base",
+   "zwlr_layer_shell_v1",
+   "zwlr_virtual_pointer_manager_v1",
+   "zwp_virtual_keyboard_manager_v1"
+  ],
+  "persistent": null
+ },
+ "valid/layer_shell_v5_edges_layers.wlfz": {
+  "allow_errors": false,
+  "desc": "set_layer changes, set_exclusive_edge (v5), remap with new anchor, destroy surface before role",
+  "expect": [
+   "zwlr_layer_surface_v1.configure"
+  ],
+  "experr": null,
+  "ifaces": [
+   "wl_compositor",
+   "wl_shm",
+   "xdg_wm_base",
+   "zwlr_layer_shell_v1"
+  ],
+  "persistent": null
+ },
+ "valid/output_management_apply.wlfz": {
+  "allow_errors": false,
+  "desc": "wlr-output-management: heads/modes, test then apply mode/position/transform/scale/adaptive sync, restore",
+  "expect": [
+   "zwlr_output_manager_v1.done",
+   "zwlr_output_configuration_v1.succeeded"
+  ],
+  "experr": null,
+  "ifaces": [
+   "wl_compositor",
+   "wl_shm",
+   "xdg_wm_base",
+   "zwlr_output_manager_v1"
+  ],
+  "persistent": "none if completed (config restored); partial run can leave the first output transformed/scaled"
+ },
+ "valid/output_power.wlfz": {
+  "allow_errors": false,
+  "desc": "wlr-output-power: mode events, off/on with mapped toplevel, two power objects",
+  "expect": [
+   "zwlr_output_power_v1.mode"
+  ],
+  "experr": null,
+  "ifaces": [
+   "wl_compositor",
+   "wl_output",
+   "wl_shm",
+   "xdg_wm_base",
+   "zwlr_output_power_manager_v1"
+  ],
+  "persistent": "output left ON at end; a cut run may leave the first output powered off"
+ },
+ "valid/presentation_feedback.wlfz": {
+  "allow_errors": false,
+  "desc": "wp_presentation v2: clock_id, feedback per commit (presented/discarded), on unmapped surface",
+  "expect": [
+   "wp_presentation.clock_id",
+   "wp_presentation_feedback.presented"
+  ],
+  "experr": null,
+  "ifaces": [
+   "wl_compositor",
+   "wl_shm",
+   "wp_presentation",
+   "xdg_wm_base"
+  ],
+  "persistent": null
+ },
+ "valid/primary_selection_2clients.wlfz": {
+  "allow_errors": false,
+  "desc": "zwp_primary_selection: c0 sets, focused c1 receives; replace and clear",
+  "expect": [
+   "zwp_primary_selection_device_v1.selection",
+   "zwp_primary_selection_source_v1.send"
+  ],
+  "experr": null,
+  "ifaces": [
+   "wl_compositor",
+   "wl_seat",
+   "wl_shm",
+   "xdg_wm_base",
+   "zwlr_virtual_pointer_manager_v1",
+   "zwp_primary_selection_device_manager_v1",
+   "zwp_virtual_keyboard_manager_v1"
+  ],
+  "persistent": null
+ },
+ "valid/relative_pointer_gestures.wlfz": {
+  "allow_errors": false,
+  "desc": "relative pointer events; swipe/pinch/hold gesture objects; release",
+  "expect": [
+   "zwp_relative_pointer_v1.relative_motion"
+  ],
+  "experr": null,
+  "ifaces": [
+   "wl_compositor",
+   "wl_seat",
+   "wl_shm",
+   "xdg_wm_base",
+   "zwlr_virtual_pointer_manager_v1",
+   "zwp_pointer_gestures_v1",
+   "zwp_relative_pointer_manager_v1",
+   "zwp_virtual_keyboard_manager_v1"
+  ],
+  "persistent": null
+ },
+ "valid/screencopy_shm.wlfz": {
+  "allow_errors": false,
+  "desc": "wlr-screencopy v3: capture_output / region, copy and copy_with_damage into shm buffers sized from events",
+  "expect": [
+   "zwlr_screencopy_frame_v1.buffer",
+   "zwlr_screencopy_frame_v1.ready"
+  ],
+  "experr": null,
+  "ifaces": [
+   "wl_compositor",
+   "wl_output",
+   "wl_shm",
+   "xdg_wm_base",
+   "zwlr_screencopy_manager_v1"
+  ],
+  "persistent": null
+ },
+ "valid/security_context_bind.wlfz": {
+  "allow_errors": false,
+  "desc": "wp_security_context_manager_v1: bind + destroy only (no listening-socket h: kind)",
+  "expect": [],
+  "experr": null,
+  "ifaces": [
+   "wp_security_context_manager_v1"
+  ],
+  "persistent": null
+ },
+ "valid/session_lock_basic.wlfz": {
+  "allow_errors": false,
+  "desc": "lock, lock surface (spb+viewport sized to configure), typing, unlock_and_destroy",
+  "expect": [
+   "ext_session_lock_v1.locked",
+   "ext_session_lock_surface_v1.configure"
+  ],
+  "experr": null,
+  "ifaces": [
+   "ext_session_lock_manager_v1",
+   "wl_compositor",
+   "wl_output",
+   "wl_seat",
+   "wl_shm",
+   "wp_single_pixel_buffer_manager_v1",
+   "wp_viewporter",
+   "xdg_wm_base",
+   "zwlr_virtual_pointer_manager_v1",
+   "zwp_virtual_keyboard_manager_v1"
+  ],
+  "persistent": null
+ },
+ "valid/session_lock_disconnect_locked.wlfz": {
+  "allow_errors": false,
+  "desc": "lock, lock surface, then disconnect while locked (lock abandoned), then a recovery client relocks + unlocks",
+  "expect": [
+   "ext_session_lock_v1.locked"
+  ],
+  "experr": null,
+  "ifaces": [
+   "ext_session_lock_manager_v1",
+   "wl_compositor",
+   "wl_output",
+   "wl_shm",
+   "wp_single_pixel_buffer_manager_v1",
+   "wp_viewporter",
+   "xdg_wm_base"
+  ],
+  "persistent": "if the program is cut before the recovery part, the compositor stays LOCKED (abandoned lock). The tail re-locks from c1 (if the compositor replaces an abandoned lock) and unlocks."
+ },
+ "valid/session_lock_disconnect_locked_norecover.wlfz": {
+  "allow_errors": false,
+  "desc": "MARKED: lock then disconnect while locked; leaves the compositor LOCKED (abandoned lock) with nothing to unlock",
+  "expect": [
+   "ext_session_lock_v1.locked"
+  ],
+  "experr": null,
+  "ifaces": [
+   "ext_session_lock_manager_v1",
+   "wl_compositor",
+   "wl_output",
+   "wl_shm",
+   "wp_single_pixel_buffer_manager_v1",
+   "wp_viewporter",
+   "xdg_wm_base"
+  ],
+  "persistent": "LEAVES THE COMPOSITOR LOCKED (abandoned session lock). Only a new ext_session_lock that unlocks recovers. Run last / restart the compositor after."
+ },
+ "valid/session_lock_recover.wlfz": {
+  "allow_errors": false,
+  "desc": "relock + unlock: recovers the compositor from an abandoned lock left by an earlier case",
+  "expect": [
+   "ext_session_lock_v1.locked"
+  ],
+  "experr": null,
+  "ifaces": [
+   "ext_session_lock_manager_v1",
+   "wl_compositor",
+   "wl_output",
+   "wp_single_pixel_buffer_manager_v1",
+   "wp_viewporter"
+  ],
+  "persistent": null
+ },
+ "valid/session_lock_two_clients.wlfz": {
+  "allow_errors": false,
+  "desc": "two lockers race: second lock gets finished; first unlocks",
+  "expect": [
+   "ext_session_lock_v1.locked",
+   "ext_session_lock_v1.finished"
+  ],
+  "experr": null,
+  "ifaces": [
+   "ext_session_lock_manager_v1",
+   "wl_compositor",
+   "wl_output",
+   "wp_single_pixel_buffer_manager_v1",
+   "wp_viewporter"
+  ],
+  "persistent": null
+ },
+ "valid/single_pixel_buffer.wlfz": {
+  "allow_errors": false,
+  "desc": "single-pixel buffers as toplevel content (viewport-scaled), subsurface, cursor; buffer reuse",
+  "expect": [
+   "xdg_surface.configure"
+  ],
+  "experr": null,
+  "ifaces": [
+   "wl_compositor",
+   "wl_subcompositor",
+   "wp_single_pixel_buffer_manager_v1",
+   "wp_viewporter",
+   "xdg_wm_base"
+  ],
+  "persistent": null
+ },
+ "valid/tablet_seat_cursor_shape.wlfz": {
+  "allow_errors": false,
+  "desc": "tablet manager/seat (no tablets), cursor-shape on pointer with every shape",
+  "expect": [
+   "wl_pointer.enter"
+  ],
+  "experr": null,
+  "ifaces": [
+   "wl_compositor",
+   "wl_seat",
+   "wl_shm",
+   "wp_cursor_shape_manager_v1",
+   "xdg_wm_base",
+   "zwlr_virtual_pointer_manager_v1",
+   "zwp_tablet_manager_v2",
+   "zwp_virtual_keyboard_manager_v1"
+  ],
+  "persistent": null
+ },
+ "valid/text_input_ime.wlfz": {
+  "allow_errors": false,
+  "desc": "input-method-v2 (c0) <-> text-input-v3 (c1): enable, surrounding, preedit/commit, popup surface, kbd grab",
+  "expect": [
+   "zwp_text_input_v3.enter",
+   "zwp_input_method_v2.activate",
+   "zwp_text_input_v3.commit_string",
+   "zwp_input_popup_surface_v2.text_input_rectangle"
+  ],
+  "experr": null,
+  "ifaces": [
+   "wl_compositor",
+   "wl_seat",
+   "wl_shm",
+   "xdg_wm_base",
+   "zwlr_virtual_pointer_manager_v1",
+   "zwp_input_method_manager_v2",
+   "zwp_text_input_manager_v3",
+   "zwp_virtual_keyboard_manager_v1"
+  ],
+  "persistent": null
+ },
+ "valid/transient_seat.wlfz": {
+  "allow_errors": false,
+  "desc": "ext_transient_seat: create -> ready, bind new seat, virtual input on it, destroy",
+  "expect": [
+   "ext_transient_seat_v1.ready"
+  ],
+  "experr": null,
+  "ifaces": [
+   "ext_transient_seat_manager_v1",
+   "wl_compositor",
+   "wl_seat",
+   "wl_shm",
+   "xdg_wm_base",
+   "zwp_virtual_keyboard_manager_v1"
+  ],
+  "persistent": null
+ },
+ "valid/virtual_keyboard_typing.wlfz": {
+  "allow_errors": false,
+  "desc": "virtual keyboard keymap, keys, modifiers into a focused toplevel; re-keymap; destroy",
+  "expect": [
+   "wl_keyboard.key",
+   "wl_keyboard.modifiers"
+  ],
+  "experr": null,
+  "ifaces": [
+   "wl_compositor",
+   "wl_seat",
+   "wl_shm",
+   "xdg_wm_base",
+   "zwp_virtual_keyboard_manager_v1"
+  ],
+  "persistent": null
+ },
+ "valid/virtual_pointer_input.wlfz": {
+  "allow_errors": false,
+  "desc": "virtual pointer: rel/abs motion, buttons, axis/axis_source/discrete/stop across 2 windows, with_output",
+  "expect": [
+   "wl_pointer.enter",
+   "wl_pointer.axis",
+   "wl_pointer.leave"
+  ],
+  "experr": null,
+  "ifaces": [
+   "wl_compositor",
+   "wl_output",
+   "wl_seat",
+   "wl_shm",
+   "xdg_wm_base",
+   "zwlr_virtual_pointer_manager_v1",
+   "zwp_virtual_keyboard_manager_v1"
+  ],
+  "persistent": null
+ },
+ "valid/wlr_data_control.wlfz": {
+  "allow_errors": false,
+  "desc": "zwlr_data_control v2: set selection + primary from a manager client; regular client sees offers",
+  "expect": [
+   "zwlr_data_control_device_v1.selection",
+   "zwlr_data_control_source_v1.send"
+  ],
+  "experr": null,
+  "ifaces": [
+   "wl_compositor",
+   "wl_data_device_manager",
+   "wl_seat",
+   "wl_shm",
+   "xdg_wm_base",
+   "zwlr_data_control_manager_v1",
+   "zwlr_virtual_pointer_manager_v1",
+   "zwp_virtual_keyboard_manager_v1"
+  ],
+  "persistent": null
+ },
+ "valid/wlr_foreign_toplevel_control.wlfz": {
+  "allow_errors": false,
+  "desc": "zwlr_foreign_toplevel v3 handles for another client's windows: activate/max/min/fullscreen/rect/close",
+  "expect": [
+   "zwlr_foreign_toplevel_manager_v1.toplevel",
+   "zwlr_foreign_toplevel_handle_v1.done",
+   "xdg_toplevel.close"
+  ],
+  "experr": null,
+  "ifaces": [
+   "wl_compositor",
+   "wl_output",
+   "wl_seat",
+   "wl_shm",
+   "xdg_wm_base",
+   "zwlr_foreign_toplevel_manager_v1"
+  ],
+  "persistent": null
+ },
+ "valid/xdg_decoration.wlfz": {
+  "allow_errors": false,
+  "desc": "zxdg_decoration v2: create before map, set_mode client/server, unset, after map, destroy before toplevel",
+  "expect": [
+   "zxdg_toplevel_decoration_v1.configure"
+  ],
+  "experr": null,
+  "ifaces": [
+   "wl_compositor",
+   "wl_shm",
+   "xdg_wm_base",
+   "zxdg_decoration_manager_v1"
+  ],
+  "persistent": null
+ },
+ "valid/xdg_foreign_v1_v2.wlfz": {
+  "allow_errors": false,
+  "desc": "export toplevel (v1,v2), import handle in another client, set_parent_of, exported destroyed",
+  "expect": [
+   "zxdg_exported_v2.handle",
+   "zxdg_imported_v2.destroyed"
+  ],
+  "experr": null,
+  "ifaces": [
+   "wl_compositor",
+   "wl_shm",
+   "xdg_wm_base",
+   "zxdg_exporter_v1",
+   "zxdg_exporter_v2",
+   "zxdg_importer_v1",
+   "zxdg_importer_v2"
+  ],
+  "persistent": null
+ },
+ "valid/xdg_popup_basic.wlfz": {
+  "allow_errors": false,
+  "desc": "positioner with every field, popup on toplevel, map, unmap, remap, destroy",
+  "expect": [
+   "xdg_popup.configure"
+  ],
+  "experr": null,
+  "ifaces": [
+   "wl_compositor",
+   "wl_shm",
+   "xdg_wm_base"
+  ],
+  "persistent": null
+ },
+ "valid/xdg_popup_nested_grab.wlfz": {
+  "allow_errors": false,
+  "desc": "grabbing popup chain from a button serial, nested popups, popup_done, destroy top-down",
+  "expect": [
+   "xdg_popup.configure",
+   "wl_pointer.button"
+  ],
+  "experr": null,
+  "ifaces": [
+   "wl_compositor",
+   "wl_seat",
+   "wl_shm",
+   "xdg_wm_base",
+   "zwlr_virtual_pointer_manager_v1",
+   "zwp_virtual_keyboard_manager_v1"
+  ],
+  "persistent": null
+ },
+ "valid/xdg_popup_parent_destroyed.wlfz": {
+  "allow_errors": true,
+  "desc": "toplevel unmapped and destroyed while it still has a mapped popup + subsurface child of popup",
+  "expect": [
+   "xdg_popup.configure"
+  ],
+  "experr": null,
+  "ifaces": [
+   "wl_compositor",
+   "wl_shm",
+   "wl_subcompositor",
+   "xdg_wm_base"
+  ],
+  "persistent": null
+ },
+ "valid/xdg_toplevel_buffer_scale.wlfz": {
+  "allow_errors": false,
+  "desc": "toplevel with wl_surface.set_buffer_scale 1 and 2 + commit (planted-bug P2 seed)",
+  "expect": [
+   "xdg_surface.configure",
+   "wl_surface.preferred_buffer_scale"
+  ],
+  "experr": null,
+  "ifaces": [
+   "wl_compositor",
+   "wl_shm",
+   "xdg_wm_base"
+  ],
+  "persistent": null
+ },
+ "valid/xdg_toplevel_parent_cross_unmapped.wlfz": {
+  "allow_errors": false,
+  "desc": "parent set to an unmapped toplevel, then parent mapped and unmapped",
+  "expect": [
+   "xdg_toplevel.configure"
+  ],
+  "experr": null,
+  "ifaces": [
+   "wl_compositor",
+   "wl_shm",
+   "xdg_wm_base"
+  ],
+  "persistent": null
+ },
+ "valid/xdg_toplevel_states.wlfz": {
+  "allow_errors": false,
+  "desc": "maximize/unmaximize, fullscreen on output/null, unset, minimize, before and after map",
+  "expect": [
+   "xdg_toplevel.configure"
+  ],
+  "experr": null,
+  "ifaces": [
+   "wl_compositor",
+   "wl_output",
+   "wl_shm",
+   "xdg_wm_base"
+  ],
+  "persistent": null
+ },
+ "valid/xdg_toplevel_tag.wlfz": {
+  "allow_errors": false,
+  "desc": "xdg_toplevel_tag: set tag/description before and after map, long strings, toplevel destroyed",
+  "expect": [],
+  "experr": null,
+  "ifaces": [
+   "wl_compositor",
+   "wl_shm",
+   "xdg_toplevel_tag_manager_v1",
+   "xdg_wm_base"
+  ],
+  "persistent": null
+ },
+ "valid/xdg_toplevel_unmap_remap.wlfz": {
+  "allow_errors": false,
+  "desc": "map, null-attach unmap, reconfigure, remap, repeat; reuse xdg_surface",
+  "expect": [
+   "xdg_surface.configure"
+  ],
+  "experr": null,
+  "ifaces": [
+   "wl_compositor",
+   "wl_shm",
+   "xdg_wm_base"
+  ],
+  "persistent": null
+ },
+ "valid/xdg_wm_base_misc.wlfz": {
+  "allow_errors": false,
+  "desc": "pong, positioner-only lifetime, xdg_wm_base destroy with no surfaces left",
+  "expect": [],
+  "experr": null,
+  "ifaces": [
+   "wl_compositor",
+   "xdg_wm_base"
+  ],
+  "persistent": null
+ }
+}

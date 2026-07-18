@@ -1,0 +1,19 @@
+# wlfz v1
+# invalid/surface_ext_dead_surface: alpha-modifier / color-representation requests after their surface died (no_surface / inert)
+
+connect c0
+bind c0 c0_alpha wp_alpha_modifier_v1 1
+bind c0 c0_comp wl_compositor 6
+req c0_comp.create_surface new:s
+req c0_alpha.get_surface new:a o:s
+req s.destroy
+req a.set_multiplier u:5
+roundtrip c0
+connect c1
+bind c1 c1_crep wp_color_representation_manager_v1 1
+bind c1 c1_comp wl_compositor 6
+req c1_comp.create_surface new:s1
+req c1_crep.get_surface new:cr1 o:s1
+req s1.destroy
+req cr1.set_alpha_mode u:0
+roundtrip c1

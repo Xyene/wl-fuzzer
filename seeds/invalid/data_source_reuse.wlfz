@@ -1,0 +1,43 @@
+# wlfz v1
+# invalid/data_source_reuse: wl_data_source used for two set_selection calls (used_source); offer after use
+
+connect c1
+bind c1 c1_seat wl_seat 9
+bind c1 c1_vpm zwlr_virtual_pointer_manager_v1 2
+req c1_vpm.create_virtual_pointer o:c1_seat new:c1_vp
+bind c1 c1_vkm zwp_virtual_keyboard_manager_v1 1
+req c1_vkm.create_virtual_keyboard o:c1_seat new:c1_vk
+req c1_vk.keymap u:1 h:keymap u:$keymap_size
+roundtrip c1
+connect c0
+bind c0 c0_ddm wl_data_device_manager 3
+bind c0 c0_seat wl_seat 9
+req c0_seat.get_pointer new:c0_ptr
+req c0_seat.get_keyboard new:c0_kbd
+req c0_ddm.get_data_device new:dd o:c0_seat
+bind c0 c0_wm xdg_wm_base 5
+bind c0 c0_comp wl_compositor 6
+req c0_comp.create_surface new:w0
+req c0_wm.get_xdg_surface new:w0_xs o:w0
+req w0_xs.get_toplevel new:w0_t
+req w0_t.set_title s:"wlfz w0"
+req w0_t.set_app_id s:"wlfz.w0"
+req w0.commit
+roundtrip c0
+req c0_wm.pong u:$ev:c0_wm.ping.0
+req w0_xs.ack_configure u:$ev:w0_xs.configure.0
+bind c0 c0_shm wl_shm 2
+req c0_shm.create_pool new:w0_buf_pool h:shm:160000:80 i:160000
+req w0_buf_pool.create_buffer new:w0_buf i:0 i:200 i:200 i:800 u:1
+req w0.attach o:w0_buf i:0 i:0
+req w0.damage_buffer i:0 i:0 i:200 i:200
+req w0.commit
+roundtrip c0
+req w0_xs.ack_configure u:$ev:w0_xs.configure.0
+req w0.commit
+roundtrip c0
+req c0_ddm.create_data_source new:src
+req src.offer s:"text/plain"
+req dd.set_selection o:src u:$ev:c0_kbd.enter.0
+req dd.set_selection o:src u:$ev:c0_kbd.enter.0
+roundtrip c0

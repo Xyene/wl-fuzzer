@@ -1,0 +1,16 @@
+# wlfz v1
+# invalid/raw_short_messages: raw: header-only, size < 8, size not multiple of 4, truncated body, huge size
+# each on its own client; expect error or disconnect, no crash
+
+connect c0
+raw c0 01000000
+roundtrip c0
+connect c1
+raw c1 0100000000000400
+roundtrip c1
+connect c2
+raw c2 010000000100110041414141
+roundtrip c2
+connect c3
+raw c3 01000000000010000300000041
+roundtrip c3

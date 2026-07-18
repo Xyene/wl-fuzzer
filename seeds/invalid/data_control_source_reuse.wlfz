@@ -1,0 +1,21 @@
+# wlfz v1
+# invalid/data_control_source_reuse: wlr + ext data-control source set twice (used_source); offer after set (invalid_offer)
+
+connect c0
+bind c0 c0_wdc zwlr_data_control_manager_v1 2
+bind c0 c0_seat wl_seat 9
+req c0_wdc.get_data_device new:d0 o:c0_seat
+req c0_wdc.create_data_source new:s0
+req s0.offer s:"text/plain"
+req d0.set_selection o:s0
+req d0.set_primary_selection o:s0
+roundtrip c0
+connect c1
+bind c1 c1_edc ext_data_control_manager_v1 1
+bind c1 c1_seat wl_seat 9
+req c1_edc.get_data_device new:d1 o:c1_seat
+req c1_edc.create_data_source new:s1
+req s1.offer s:"text/plain"
+req d1.set_selection o:s1
+req s1.offer s:"late/offer"
+roundtrip c1

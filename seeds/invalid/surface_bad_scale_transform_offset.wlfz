@@ -1,0 +1,26 @@
+# wlfz v1
+# invalid/surface_bad_scale_transform_offset: buffer scale 0 / -1; transform 99; attach with nonzero offset on v6
+
+connect c0
+bind c0 c0_comp wl_compositor 6
+req c0_comp.create_surface new:s0
+req s0.set_buffer_scale i:0
+roundtrip c0
+connect c1
+bind c1 c1_comp wl_compositor 6
+req c1_comp.create_surface new:s1
+req s1.set_buffer_scale i:-1
+roundtrip c1
+connect c2
+bind c2 c2_comp wl_compositor 6
+req c2_comp.create_surface new:s2
+req s2.set_buffer_transform i:99
+roundtrip c2
+connect c3
+bind c3 c3_comp wl_compositor 6
+req c3_comp.create_surface new:s3
+bind c3 c3_shm wl_shm 2
+req c3_shm.create_pool new:b3_pool h:shm:400:80 i:400
+req b3_pool.create_buffer new:b3 i:0 i:10 i:10 i:40 u:1
+req s3.attach o:b3 i:5 i:5
+roundtrip c3

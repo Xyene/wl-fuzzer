@@ -1,0 +1,24 @@
+# wlfz v1
+# valid/session_lock_recover: relock + unlock: recovers the compositor from an abandoned lock left by an earlier case
+# expect: ext_session_lock_v1.locked
+
+connect c0
+bind c0 c0_slm ext_session_lock_manager_v1 1
+bind c0 c0_out wl_output 4
+req c0_slm.lock new:lk
+roundtrip c0
+bind c0 c0_comp wl_compositor 6
+req c0_comp.create_surface new:ls0
+req lk.get_lock_surface new:ls0_ls o:ls0 o:c0_out
+roundtrip c0
+req ls0_ls.ack_configure u:$ev:ls0_ls.configure.0
+bind c0 c0_spb wp_single_pixel_buffer_manager_v1 1
+bind c0 c0_vpr wp_viewporter 1
+req c0_spb.create_u32_rgba_buffer new:ls0_b u:0 u:2147483648 u:0 u:4294967295
+req c0_vpr.get_viewport new:ls0_vp o:ls0
+req ls0_vp.set_destination i:$ev:ls0_ls.configure.1 i:$ev:ls0_ls.configure.2
+req ls0.attach o:ls0_b i:0 i:0
+req ls0.commit
+roundtrip c0
+req lk.unlock_and_destroy
+roundtrip c0

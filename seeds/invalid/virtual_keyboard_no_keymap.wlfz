@@ -1,0 +1,15 @@
+# wlfz v1
+# invalid/virtual_keyboard_no_keymap: virtual keyboard key/modifiers before keymap (no_keymap)
+
+connect c0
+bind c0 c0_vkm zwp_virtual_keyboard_manager_v1 1
+bind c0 c0_seat wl_seat 9
+req c0_vkm.create_virtual_keyboard o:c0_seat new:vk
+req vk.key u:0 u:30 u:1
+roundtrip c0
+connect c1
+bind c1 c1_vkm zwp_virtual_keyboard_manager_v1 1
+bind c1 c1_seat wl_seat 9
+req c1_vkm.create_virtual_keyboard o:c1_seat new:vk1
+req vk1.modifiers u:1 u:0 u:0 u:0
+roundtrip c1

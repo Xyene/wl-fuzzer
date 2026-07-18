@@ -1,0 +1,47 @@
+# wlfz v1
+# invalid/shm_pool_larger_than_fd: pool size larger than the memfd; buffer in the unbacked tail attached and rendered (SIGBUS path)
+# the compositor must survive the SIGBUS (it has a handler) and error the client
+
+connect c0
+bind c0 c0_wm xdg_wm_base 5
+bind c0 c0_comp wl_compositor 6
+req c0_comp.create_surface new:w0
+req c0_wm.get_xdg_surface new:w0_xs o:w0
+req w0_xs.get_toplevel new:w0_t
+req w0_t.set_title s:"wlfz w0"
+req w0_t.set_app_id s:"wlfz.w0"
+req w0.commit
+roundtrip c0
+req c0_wm.pong u:$ev:c0_wm.ping.0
+req w0_xs.ack_configure u:$ev:w0_xs.configure.0
+bind c0 c0_shm wl_shm 2
+req c0_shm.create_pool new:pl h:shm:4096 i:1048576
+req pl.create_buffer new:b i:524288 i:256 i:256 i:1024 u:1
+req w0.attach o:b i:0 i:0
+req w0.damage_buffer i:0 i:0 i:256 i:256
+req w0.commit
+roundtrip c0
+wait 30
+roundtrip c0
+connect c1
+bind c1 c1_wm xdg_wm_base 5
+bind c1 c1_comp wl_compositor 6
+req c1_comp.create_surface new:w1
+req c1_wm.get_xdg_surface new:w1_xs o:w1
+req w1_xs.get_toplevel new:w1_t
+req w1_t.set_title s:"wlfz w1"
+req w1_t.set_app_id s:"wlfz.w1"
+req w1.commit
+roundtrip c1
+req c1_wm.pong u:$ev:c1_wm.ping.0
+req w1_xs.ack_configure u:$ev:w1_xs.configure.0
+bind c1 c1_shm wl_shm 2
+req c1_shm.create_pool new:pl1 h:shm:4096 i:4096
+req pl1.resize i:2097152
+req pl1.create_buffer new:b1 i:0 i:512 i:512 i:2048 u:1
+req w1.attach o:b1 i:0 i:0
+req w1.damage_buffer i:0 i:0 i:512 i:512
+req w1.commit
+roundtrip c1
+wait 30
+roundtrip c1

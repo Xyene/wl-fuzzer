@@ -1,0 +1,61 @@
+# wlfz v1
+# valid/xdg_popup_parent_destroyed: toplevel unmapped and destroyed while it still has a mapped popup + subsurface child of popup
+# expect: xdg_popup.configure
+# xdg-shell says popups should be destroyed first; the compositor may post an error. allow_errors.
+
+connect c0
+bind c0 c0_wm xdg_wm_base 5
+bind c0 c0_comp wl_compositor 6
+req c0_comp.create_surface new:w0
+req c0_wm.get_xdg_surface new:w0_xs o:w0
+req w0_xs.get_toplevel new:w0_t
+req w0_t.set_title s:"wlfz w0"
+req w0_t.set_app_id s:"wlfz.w0"
+req w0.commit
+roundtrip c0
+req c0_wm.pong u:$ev:c0_wm.ping.0
+req w0_xs.ack_configure u:$ev:w0_xs.configure.0
+bind c0 c0_shm wl_shm 2
+req c0_shm.create_pool new:w0_buf_pool h:shm:480000:80 i:480000
+req w0_buf_pool.create_buffer new:w0_buf i:0 i:400 i:300 i:1600 u:1
+req w0.attach o:w0_buf i:0 i:0
+req w0.damage_buffer i:0 i:0 i:400 i:300
+req w0.commit
+roundtrip c0
+req w0_xs.ack_configure u:$ev:w0_xs.configure.0
+req w0.commit
+req c0_wm.create_positioner new:pos0
+req pos0.set_size i:100 i:100
+req pos0.set_anchor_rect i:20 i:20 i:10 i:10
+req pos0.set_anchor u:8
+req pos0.set_gravity u:8
+req pos0.set_constraint_adjustment u:0
+req c0_comp.create_surface new:pp
+req c0_wm.get_xdg_surface new:pp_xs o:pp
+req pp_xs.get_popup new:pp_p o:w0_xs o:pos0
+req pp.commit
+roundtrip c0
+req pp_xs.ack_configure u:$ev:pp_xs.configure.0
+req c0_shm.create_pool new:pp_buf_pool h:shm:40000:c0 i:40000
+req pp_buf_pool.create_buffer new:pp_buf i:0 i:100 i:100 i:400 u:1
+req pp.attach o:pp_buf i:0 i:0
+req pp.damage_buffer i:0 i:0 i:100 i:100
+req pp.commit
+roundtrip c0
+bind c0 c0_subc wl_subcompositor 1
+req c0_comp.create_surface new:pps
+req c0_subc.get_subsurface new:ppsub o:pps o:pp
+req c0_shm.create_pool new:ppsb_pool h:shm:400:ff i:400
+req ppsb_pool.create_buffer new:ppsb i:0 i:10 i:10 i:40 u:1
+req pps.attach o:ppsb i:0 i:0
+req pps.damage_buffer i:0 i:0 i:10 i:10
+req pps.commit
+req pp.commit
+roundtrip c0
+req w0.attach o:null i:0 i:0
+req w0.commit
+roundtrip c0
+req pp.commit
+roundtrip c0
+req w0_t.destroy
+roundtrip c0

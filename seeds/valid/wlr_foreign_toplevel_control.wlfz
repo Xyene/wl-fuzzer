@@ -1,0 +1,157 @@
+# wlfz v1
+# valid/wlr_foreign_toplevel_control: zwlr_foreign_toplevel v3 handles for another client's windows: activate/max/min/fullscreen/rect/close
+# expect: zwlr_foreign_toplevel_manager_v1.toplevel zwlr_foreign_toplevel_handle_v1.done xdg_toplevel.close
+
+connect c1
+bind c1 c1_wm xdg_wm_base 5
+bind c1 c1_comp wl_compositor 6
+req c1_comp.create_surface new:w0
+req c1_wm.get_xdg_surface new:w0_xs o:w0
+req w0_xs.get_toplevel new:w0_t
+req w0_t.set_title s:"wlfz w0"
+req w0_t.set_app_id s:"wlfz.w0"
+req w0.commit
+roundtrip c1
+req c1_wm.pong u:$ev:c1_wm.ping.0
+req w0_xs.ack_configure u:$ev:w0_xs.configure.0
+bind c1 c1_shm wl_shm 2
+req c1_shm.create_pool new:w0_buf_pool h:shm:240000:80 i:240000
+req w0_buf_pool.create_buffer new:w0_buf i:0 i:300 i:200 i:1200 u:1
+req w0.attach o:w0_buf i:0 i:0
+req w0.damage_buffer i:0 i:0 i:300 i:200
+req w0.commit
+roundtrip c1
+req w0_xs.ack_configure u:$ev:w0_xs.configure.0
+req w0.commit
+req c1_comp.create_surface new:w1
+req c1_wm.get_xdg_surface new:w1_xs o:w1
+req w1_xs.get_toplevel new:w1_t
+req w1_t.set_title s:"wlfz w1"
+req w1_t.set_app_id s:"wlfz.w1"
+req w1_t.set_parent o:w0_t
+req w1.commit
+roundtrip c1
+req w1_xs.ack_configure u:$ev:w1_xs.configure.0
+req c1_shm.create_pool new:w1_buf_pool h:shm:240000:80 i:240000
+req w1_buf_pool.create_buffer new:w1_buf i:0 i:300 i:200 i:1200 u:1
+req w1.attach o:w1_buf i:0 i:0
+req w1.damage_buffer i:0 i:0 i:300 i:200
+req w1.commit
+roundtrip c1
+req w1_xs.ack_configure u:$ev:w1_xs.configure.0
+req w1.commit
+req c1_comp.create_surface new:w2
+req c1_wm.get_xdg_surface new:w2_xs o:w2
+req w2_xs.get_toplevel new:w2_t
+req w2_t.set_title s:"wlfz w2"
+req w2_t.set_app_id s:"wlfz.w2"
+req w2.commit
+roundtrip c1
+req w2_xs.ack_configure u:$ev:w2_xs.configure.0
+req c1_shm.create_pool new:w2_buf_pool h:shm:240000:80 i:240000
+req w2_buf_pool.create_buffer new:w2_buf i:0 i:300 i:200 i:1200 u:1
+req w2.attach o:w2_buf i:0 i:0
+req w2.damage_buffer i:0 i:0 i:300 i:200
+req w2.commit
+roundtrip c1
+req w2_xs.ack_configure u:$ev:w2_xs.configure.0
+req w2.commit
+connect c0
+bind c0 c0_wftm zwlr_foreign_toplevel_manager_v1 3
+bind c0 c0_seat wl_seat 9
+bind c0 c0_out wl_output 4
+roundtrip c0
+bind c0 c0_comp wl_compositor 6
+req c0_comp.create_surface new:rs
+req zwlr_foreign_toplevel_handle_v1_0.activate o:c0_seat
+roundtrip c0
+roundtrip c1
+req w0_xs.ack_configure u:$ev:w0_xs.configure.0
+req w0.commit
+req w1_xs.ack_configure u:$ev:w1_xs.configure.0
+req w1.commit
+req w2_xs.ack_configure u:$ev:w2_xs.configure.0
+req w2.commit
+req zwlr_foreign_toplevel_handle_v1_0.set_maximized
+roundtrip c0
+roundtrip c1
+req w0.commit
+req w1.commit
+req w2.commit
+req zwlr_foreign_toplevel_handle_v1_0.unset_maximized
+roundtrip c0
+roundtrip c1
+req w0.commit
+req w1.commit
+req w2.commit
+req zwlr_foreign_toplevel_handle_v1_1.set_fullscreen o:c0_out
+roundtrip c0
+roundtrip c1
+req w0_xs.ack_configure u:$ev:w0_xs.configure.0
+req w0.commit
+req w1_xs.ack_configure u:$ev:w1_xs.configure.0
+req w1.commit
+req w2.commit
+req zwlr_foreign_toplevel_handle_v1_1.unset_fullscreen
+roundtrip c0
+roundtrip c1
+req w0.commit
+req w1.commit
+req w2.commit
+req zwlr_foreign_toplevel_handle_v1_1.set_fullscreen o:null
+roundtrip c0
+roundtrip c1
+req w0.commit
+req w1.commit
+req w2.commit
+req zwlr_foreign_toplevel_handle_v1_2.set_minimized
+roundtrip c0
+roundtrip c1
+req w0.commit
+req w1.commit
+req w2.commit
+req zwlr_foreign_toplevel_handle_v1_2.unset_minimized
+roundtrip c0
+roundtrip c1
+req w0.commit
+req w1.commit
+req w2.commit
+req zwlr_foreign_toplevel_handle_v1_2.set_rectangle o:rs i:0 i:0 i:50 i:20
+roundtrip c0
+roundtrip c1
+req w0.commit
+req w1.commit
+req w2.commit
+req zwlr_foreign_toplevel_handle_v1_0.activate o:c0_seat
+roundtrip c0
+roundtrip c1
+req w0.commit
+req w1.commit
+req w2.commit
+req zwlr_foreign_toplevel_handle_v1_1.unset_fullscreen
+roundtrip c0
+roundtrip c1
+req w0.commit
+req w1.commit
+req w2.commit
+req zwlr_foreign_toplevel_handle_v1_2.close
+roundtrip c0
+roundtrip c1
+req w0.commit
+req w1.commit
+req w2.commit
+req w0_t.set_title s:"renamed"
+req w0_t.set_app_id s:"wlfz.renamed"
+req w0.commit
+req w1_t.set_parent o:null
+req w1.commit
+roundtrip c1
+roundtrip c0
+req w2_t.destroy
+roundtrip c1
+roundtrip c0
+req zwlr_foreign_toplevel_handle_v1_2.destroy
+req zwlr_foreign_toplevel_handle_v1_0.close
+req c0_wftm.stop
+roundtrip c0
+roundtrip c1

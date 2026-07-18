@@ -1,0 +1,24 @@
+# wlfz v1
+# valid/xdg_wm_base_misc: pong, positioner-only lifetime, xdg_wm_base destroy with no surfaces left
+
+connect c0
+bind c0 c0_wm xdg_wm_base 5
+req c0_wm.pong u:0
+req c0_wm.create_positioner new:pz
+req pz.set_size i:10 i:10
+req pz.set_anchor_rect i:0 i:0 i:1 i:1
+req pz.set_anchor u:1
+req pz.set_gravity u:1
+req pz.set_constraint_adjustment u:0
+req pz.destroy
+roundtrip c0
+req c0_wm.destroy
+roundtrip c0
+bind c0 c0_wm_b xdg_wm_base 5
+bind c0 c0_comp wl_compositor 6
+req c0_comp.create_surface new:s
+req c0_wm_b.get_xdg_surface new:xs o:s
+req xs.destroy
+req s.destroy
+req c0_wm_b.destroy
+roundtrip c0

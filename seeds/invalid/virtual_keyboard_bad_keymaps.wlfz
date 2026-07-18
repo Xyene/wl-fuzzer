@@ -1,0 +1,28 @@
+# wlfz v1
+# invalid/virtual_keyboard_bad_keymaps: keymap: format 2, garbage text, /dev/null fd, size larger than file, size 0
+# the compositor should error/ignore; must not crash
+
+connect c0
+bind c0 c0_vkm zwp_virtual_keyboard_manager_v1 1
+bind c0 c0_seat wl_seat 9
+req c0_vkm.create_virtual_keyboard o:c0_seat new:vk0
+req vk0.keymap u:2 h:keymap u:$keymap_size
+req vk0.key u:0 u:30 u:1
+req vk0.key u:1 u:30 u:0
+roundtrip c0
+connect c1
+bind c1 c1_vkm zwp_virtual_keyboard_manager_v1 1
+bind c1 c1_seat wl_seat 9
+req c1_vkm.create_virtual_keyboard o:c1_seat new:vk1
+req vk1.keymap u:1 h:shm:4096:41 u:4096
+req vk1.key u:0 u:30 u:1
+req vk1.key u:1 u:30 u:0
+roundtrip c1
+connect c2
+bind c2 c2_vkm zwp_virtual_keyboard_manager_v1 1
+bind c2 c2_seat wl_seat 9
+req c2_vkm.create_virtual_keyboard o:c2_seat new:vk2
+req vk2.keymap u:1 h:devnull u:4096
+req vk2.key u:0 u:30 u:1
+req vk2.key u:1 u:30 u:0
+roundtrip c2

@@ -1,0 +1,29 @@
+# wlfz v1
+# invalid/image_copy_bad_option_cursor: create_session with options 0xff (invalid_option); cursor session twice for same pointer
+
+connect c0
+bind c0 c0_icc ext_image_copy_capture_manager_v1 1
+bind c0 c0_oics ext_output_image_capture_source_manager_v1 1
+bind c0 c0_out wl_output 4
+req c0_oics.create_source new:src o:c0_out
+req c0_icc.create_session new:ses o:src u:255
+roundtrip c0
+connect c2
+bind c2 c2_seat wl_seat 9
+bind c2 c2_vpm zwlr_virtual_pointer_manager_v1 2
+req c2_vpm.create_virtual_pointer o:c2_seat new:c2_vp
+bind c2 c2_vkm zwp_virtual_keyboard_manager_v1 1
+req c2_vkm.create_virtual_keyboard o:c2_seat new:c2_vk
+req c2_vk.keymap u:1 h:keymap u:$keymap_size
+roundtrip c2
+connect c1
+bind c1 c1_seat wl_seat 9
+req c1_seat.get_pointer new:c1_ptr
+bind c1 c1_icc ext_image_copy_capture_manager_v1 1
+bind c1 c1_oics ext_output_image_capture_source_manager_v1 1
+bind c1 c1_out wl_output 4
+req c1_oics.create_source new:src1 o:c1_out
+req c1_icc.create_pointer_cursor_session new:cs1 o:src1 o:c1_ptr
+req cs1.get_capture_session new:x1
+req cs1.get_capture_session new:x2
+roundtrip c1

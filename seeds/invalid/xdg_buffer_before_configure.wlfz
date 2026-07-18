@@ -1,0 +1,16 @@
+# wlfz v1
+# invalid/xdg_buffer_before_configure: attach a buffer on the initial commit (unconfigured_buffer)
+
+connect c0
+bind c0 c0_wm xdg_wm_base 5
+bind c0 c0_comp wl_compositor 6
+req c0_comp.create_surface new:s
+req c0_wm.get_xdg_surface new:xs o:s
+req xs.get_toplevel new:t
+bind c0 c0_shm wl_shm 2
+req c0_shm.create_pool new:b_pool h:shm:40000:80 i:40000
+req b_pool.create_buffer new:b i:0 i:100 i:100 i:400 u:1
+req s.attach o:b i:0 i:0
+req s.damage_buffer i:0 i:0 i:100 i:100
+req s.commit
+roundtrip c0

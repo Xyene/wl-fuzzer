@@ -1,0 +1,66 @@
+# wlfz v1
+# invalid/xdg_toplevel_parent_self_loop: set_parent to itself, then a 2-cycle (invalid_parent)
+
+connect c0
+bind c0 c0_wm xdg_wm_base 5
+bind c0 c0_comp wl_compositor 6
+req c0_comp.create_surface new:w0
+req c0_wm.get_xdg_surface new:w0_xs o:w0
+req w0_xs.get_toplevel new:w0_t
+req w0_t.set_title s:"wlfz w0"
+req w0_t.set_app_id s:"wlfz.w0"
+req w0.commit
+roundtrip c0
+req c0_wm.pong u:$ev:c0_wm.ping.0
+req w0_xs.ack_configure u:$ev:w0_xs.configure.0
+bind c0 c0_shm wl_shm 2
+req c0_shm.create_pool new:w0_buf_pool h:shm:160000:80 i:160000
+req w0_buf_pool.create_buffer new:w0_buf i:0 i:200 i:200 i:800 u:1
+req w0.attach o:w0_buf i:0 i:0
+req w0.damage_buffer i:0 i:0 i:200 i:200
+req w0.commit
+roundtrip c0
+req w0_xs.ack_configure u:$ev:w0_xs.configure.0
+req w0.commit
+req w0_t.set_parent o:w0_t
+roundtrip c0
+connect c1
+bind c1 c1_wm xdg_wm_base 5
+bind c1 c1_comp wl_compositor 6
+req c1_comp.create_surface new:a
+req c1_wm.get_xdg_surface new:a_xs o:a
+req a_xs.get_toplevel new:a_t
+req a_t.set_title s:"wlfz a"
+req a_t.set_app_id s:"wlfz.a"
+req a.commit
+roundtrip c1
+req c1_wm.pong u:$ev:c1_wm.ping.0
+req a_xs.ack_configure u:$ev:a_xs.configure.0
+bind c1 c1_shm wl_shm 2
+req c1_shm.create_pool new:a_buf_pool h:shm:160000:80 i:160000
+req a_buf_pool.create_buffer new:a_buf i:0 i:200 i:200 i:800 u:1
+req a.attach o:a_buf i:0 i:0
+req a.damage_buffer i:0 i:0 i:200 i:200
+req a.commit
+roundtrip c1
+req a_xs.ack_configure u:$ev:a_xs.configure.0
+req a.commit
+req c1_comp.create_surface new:b
+req c1_wm.get_xdg_surface new:b_xs o:b
+req b_xs.get_toplevel new:b_t
+req b_t.set_title s:"wlfz b"
+req b_t.set_app_id s:"wlfz.b"
+req b_t.set_parent o:a_t
+req b.commit
+roundtrip c1
+req b_xs.ack_configure u:$ev:b_xs.configure.0
+req c1_shm.create_pool new:b_buf_pool h:shm:160000:80 i:160000
+req b_buf_pool.create_buffer new:b_buf i:0 i:200 i:200 i:800 u:1
+req b.attach o:b_buf i:0 i:0
+req b.damage_buffer i:0 i:0 i:200 i:200
+req b.commit
+roundtrip c1
+req b_xs.ack_configure u:$ev:b_xs.configure.0
+req b.commit
+req a_t.set_parent o:b_t
+roundtrip c1

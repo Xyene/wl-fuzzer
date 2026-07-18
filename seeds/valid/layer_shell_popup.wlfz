@@ -1,0 +1,108 @@
+# wlfz v1
+# valid/layer_shell_popup: xdg_popup with null parent assigned to layer surface via get_popup, grab, nested popup
+# expect: xdg_popup.configure
+
+connect c0
+bind c0 c0_seat wl_seat 9
+bind c0 c0_vpm zwlr_virtual_pointer_manager_v1 2
+req c0_vpm.create_virtual_pointer o:c0_seat new:c0_vp
+bind c0 c0_vkm zwp_virtual_keyboard_manager_v1 1
+req c0_vkm.create_virtual_keyboard o:c0_seat new:c0_vk
+req c0_vk.keymap u:1 h:keymap u:$keymap_size
+roundtrip c0
+req c0_seat.get_pointer new:c0_ptr
+req c0_seat.get_keyboard new:c0_kbd
+bind c0 c0_layer zwlr_layer_shell_v1 5
+bind c0 c0_comp wl_compositor 6
+req c0_comp.create_surface new:ly
+req c0_layer.get_layer_surface new:lyf o:ly o:null u:2 s:"wlfz-panel"
+req lyf.set_size u:0 u:40
+req lyf.set_anchor u:13
+req lyf.set_exclusive_zone i:40
+req lyf.set_keyboard_interactivity u:2
+req ly.commit
+roundtrip c0
+req lyf.ack_configure u:$ev:lyf.configure.0
+bind c0 c0_shm wl_shm 2
+req c0_shm.create_pool new:lyb_pool h:shm:204800:22 i:204800
+req lyb_pool.create_buffer new:lyb i:0 i:1280 i:40 i:5120 u:1
+req ly.attach o:lyb i:0 i:0
+req ly.damage_buffer i:0 i:0 i:1280 i:40
+req ly.commit
+roundtrip c0
+req c0_vp.motion_absolute u:0 u:100 u:20 u:1280 u:800
+req c0_vp.frame
+req c0_vp.motion u:0 f:1 f:1
+req c0_vp.frame
+roundtrip c0
+req c0_vp.button u:1 u:272 u:1
+req c0_vp.frame
+roundtrip c0
+roundtrip c0
+bind c0 c0_wm xdg_wm_base 5
+req c0_wm.create_positioner new:pos0
+req pos0.set_size i:200 i:300
+req pos0.set_anchor_rect i:90 i:0 i:20 i:40
+req pos0.set_anchor u:6
+req pos0.set_gravity u:8
+req pos0.set_constraint_adjustment u:15
+req c0_comp.create_surface new:lp
+req c0_wm.get_xdg_surface new:lp_xs o:lp
+req lp_xs.get_popup new:lp_p o:null o:pos0
+req lp_p.grab o:c0_seat u:$ev:c0_ptr.button.0
+req lyf.get_popup o:lp_p
+req lp.commit
+roundtrip c0
+req lp_xs.ack_configure u:$ev:lp_xs.configure.0
+req c0_shm.create_pool new:lp_buf_pool h:shm:240000:c0 i:240000
+req lp_buf_pool.create_buffer new:lp_buf i:0 i:200 i:300 i:800 u:1
+req lp.attach o:lp_buf i:0 i:0
+req lp.damage_buffer i:0 i:0 i:200 i:300
+req lp.commit
+roundtrip c0
+req c0_wm.create_positioner new:pos1
+req pos1.set_size i:150 i:100
+req pos1.set_anchor_rect i:200 i:10 i:1 i:20
+req pos1.set_anchor u:4
+req pos1.set_gravity u:4
+req pos1.set_constraint_adjustment u:63
+req c0_comp.create_surface new:lp2
+req c0_wm.get_xdg_surface new:lp2_xs o:lp2
+req lp2_xs.get_popup new:lp2_p o:lp_xs o:pos1
+req lp2_p.grab o:c0_seat u:$ev:c0_ptr.button.0
+req lp2.commit
+roundtrip c0
+req lp2_xs.ack_configure u:$ev:lp2_xs.configure.0
+req c0_shm.create_pool new:lp2_buf_pool h:shm:60000:c0 i:60000
+req lp2_buf_pool.create_buffer new:lp2_buf i:0 i:150 i:100 i:600 u:1
+req lp2.attach o:lp2_buf i:0 i:0
+req lp2.damage_buffer i:0 i:0 i:150 i:100
+req lp2.commit
+roundtrip c0
+req c0_vp.button u:2 u:272 u:0
+req c0_vp.frame
+roundtrip c0
+roundtrip c0
+req lp2_p.destroy
+req lp_p.destroy
+roundtrip c0
+# ungrabbed popup on layer, then layer unmapped under it
+req c0_comp.create_surface new:lp3
+req c0_wm.get_xdg_surface new:lp3_xs o:lp3
+req lp3_xs.get_popup new:lp3_p o:null o:pos0
+req lyf.get_popup o:lp3_p
+req lp3.commit
+roundtrip c0
+req lp3_xs.ack_configure u:$ev:lp3_xs.configure.0
+req c0_shm.create_pool new:lp3_buf_pool h:shm:240000:c0 i:240000
+req lp3_buf_pool.create_buffer new:lp3_buf i:0 i:200 i:300 i:800 u:1
+req lp3.attach o:lp3_buf i:0 i:0
+req lp3.damage_buffer i:0 i:0 i:200 i:300
+req lp3.commit
+roundtrip c0
+req ly.attach o:null i:0 i:0
+req ly.commit
+roundtrip c0
+req lp3_p.destroy
+req lyf.destroy
+roundtrip c0

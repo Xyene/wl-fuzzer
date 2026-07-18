@@ -1,0 +1,54 @@
+# wlfz v1
+# valid/single_pixel_buffer: single-pixel buffers as toplevel content (viewport-scaled), subsurface, cursor; buffer reuse
+# expect: xdg_surface.configure
+
+connect c0
+bind c0 c0_spb wp_single_pixel_buffer_manager_v1 1
+bind c0 c0_vpr wp_viewporter 1
+bind c0 c0_wm xdg_wm_base 5
+bind c0 c0_comp wl_compositor 6
+req c0_comp.create_surface new:w0
+req c0_wm.get_xdg_surface new:w0_xs o:w0
+req w0_xs.get_toplevel new:w0_t
+req w0_t.set_title s:"wlfz w0"
+req w0_t.set_app_id s:"wlfz.w0"
+req w0.commit
+roundtrip c0
+req c0_wm.pong u:$ev:c0_wm.ping.0
+req w0_xs.ack_configure u:$ev:w0_xs.configure.0
+req c0_vpr.get_viewport new:vw o:w0
+req vw.set_destination i:400 i:300
+req c0_spb.create_u32_rgba_buffer new:px0 u:0 u:0 u:0 u:0
+req c0_spb.create_u32_rgba_buffer new:px1 u:4294967295 u:4294967295 u:4294967295 u:4294967295
+req c0_spb.create_u32_rgba_buffer new:px2 u:2147483648 u:0 u:0 u:4294967295
+req c0_spb.create_u32_rgba_buffer new:px3 u:1 u:2 u:3 u:4
+req w0.attach o:px0 i:0 i:0
+req w0.commit
+roundtrip c0
+req w0_xs.ack_configure u:$ev:w0_xs.configure.0
+req w0.commit
+req w0.attach o:px1 i:0 i:0
+req w0.commit
+roundtrip c0
+req w0.attach o:px2 i:0 i:0
+req w0.commit
+roundtrip c0
+req w0.attach o:px3 i:0 i:0
+req w0.commit
+roundtrip c0
+req w0.attach o:px1 i:0 i:0
+req w0.commit
+roundtrip c0
+bind c0 c0_subc wl_subcompositor 1
+req c0_comp.create_surface new:ss
+req c0_subc.get_subsurface new:sub o:ss o:w0
+req ss.attach o:px2 i:0 i:0
+req ss.commit
+req w0.commit
+roundtrip c0
+req px2.destroy
+req ss.commit
+req w0.commit
+roundtrip c0
+req c0_spb.destroy
+roundtrip c0

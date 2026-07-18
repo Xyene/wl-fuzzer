@@ -1,0 +1,46 @@
+# wlfz v1
+# valid/kde_server_decoration: org_kde_kwin_server_decoration: default_mode, request_mode None/Client/Server, release
+# expect: org_kde_kwin_server_decoration_manager.default_mode org_kde_kwin_server_decoration.mode
+
+connect c0
+bind c0 c0_kdeco org_kde_kwin_server_decoration_manager 1
+bind c0 c0_wm xdg_wm_base 5
+bind c0 c0_comp wl_compositor 6
+req c0_comp.create_surface new:w0
+req c0_wm.get_xdg_surface new:w0_xs o:w0
+req w0_xs.get_toplevel new:w0_t
+req w0_t.set_title s:"wlfz w0"
+req w0_t.set_app_id s:"wlfz.w0"
+req w0.commit
+roundtrip c0
+req c0_wm.pong u:$ev:c0_wm.ping.0
+req w0_xs.ack_configure u:$ev:w0_xs.configure.0
+req c0_kdeco.create new:kd0 o:w0
+bind c0 c0_shm wl_shm 2
+req c0_shm.create_pool new:w0_buf_pool h:shm:240000:80 i:240000
+req w0_buf_pool.create_buffer new:w0_buf i:0 i:300 i:200 i:1200 u:1
+req w0.attach o:w0_buf i:0 i:0
+req w0.damage_buffer i:0 i:0 i:300 i:200
+req w0.commit
+roundtrip c0
+req w0_xs.ack_configure u:$ev:w0_xs.configure.0
+req w0.commit
+req kd0.request_mode u:2
+req w0.commit
+roundtrip c0
+req kd0.request_mode u:1
+req w0.commit
+roundtrip c0
+req kd0.request_mode u:0
+req w0.commit
+roundtrip c0
+req kd0.request_mode u:2
+req w0.commit
+roundtrip c0
+req kd0.release
+req c0_comp.create_surface new:bare
+req c0_kdeco.create new:kd1 o:bare
+req bare.destroy
+roundtrip c0
+req kd1.release
+roundtrip c0

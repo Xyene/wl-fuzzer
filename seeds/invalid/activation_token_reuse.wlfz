@@ -1,0 +1,15 @@
+# wlfz v1
+# invalid/activation_token_reuse: xdg_activation_token commit twice (already_used); activate with empty token
+
+connect c0
+bind c0 c0_act xdg_activation_v1 1
+req c0_act.get_activation_token new:tok
+req tok.commit
+req tok.commit
+roundtrip c0
+connect c1
+bind c1 c1_act xdg_activation_v1 1
+bind c1 c1_comp wl_compositor 6
+req c1_comp.create_surface new:s
+req c1_act.activate s:"" o:s
+roundtrip c1

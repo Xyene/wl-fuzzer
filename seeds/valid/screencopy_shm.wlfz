@@ -1,0 +1,54 @@
+# wlfz v1
+# valid/screencopy_shm: wlr-screencopy v3: capture_output / region, copy and copy_with_damage into shm buffers sized from events
+# expect: zwlr_screencopy_frame_v1.buffer zwlr_screencopy_frame_v1.ready
+
+connect c1
+bind c1 c1_wm xdg_wm_base 5
+bind c1 c1_comp wl_compositor 6
+req c1_comp.create_surface new:w0
+req c1_wm.get_xdg_surface new:w0_xs o:w0
+req w0_xs.get_toplevel new:w0_t
+req w0_t.set_title s:"wlfz w0"
+req w0_t.set_app_id s:"wlfz.w0"
+req w0.commit
+roundtrip c1
+req c1_wm.pong u:$ev:c1_wm.ping.0
+req w0_xs.ack_configure u:$ev:w0_xs.configure.0
+bind c1 c1_shm wl_shm 2
+req c1_shm.create_pool new:w0_buf_pool h:shm:240000:80 i:240000
+req w0_buf_pool.create_buffer new:w0_buf i:0 i:300 i:200 i:1200 u:1
+req w0.attach o:w0_buf i:0 i:0
+req w0.damage_buffer i:0 i:0 i:300 i:200
+req w0.commit
+roundtrip c1
+req w0_xs.ack_configure u:$ev:w0_xs.configure.0
+req w0.commit
+connect c0
+bind c0 c0_scopy zwlr_screencopy_manager_v1 3
+bind c0 c0_out wl_output 4
+bind c0 c0_shm wl_shm 2
+req c0_shm.create_pool new:pool h:shm:4096000 i:4096000
+req c0_scopy.capture_output new:f0 i:0 o:c0_out
+roundtrip c0
+req pool.create_buffer new:b0 i:0 i:$ev:f0.buffer.1 i:$ev:f0.buffer.2 i:$ev:f0.buffer.3 u:$ev:f0.buffer.0
+req f0.copy o:b0
+roundtrip c0
+wait 30
+roundtrip c0
+req f0.destroy
+req c0_scopy.capture_output_region new:f1 i:1 o:c0_out i:100 i:100 i:300 i:200
+roundtrip c0
+req pool.create_buffer new:b1 i:0 i:$ev:f1.buffer.1 i:$ev:f1.buffer.2 i:$ev:f1.buffer.3 u:$ev:f1.buffer.0
+req f1.copy_with_damage o:b1
+roundtrip c0
+req w0.damage_buffer i:0 i:0 i:50 i:50
+req w0.commit
+roundtrip c1
+wait 30
+roundtrip c0
+req f1.destroy
+req c0_scopy.capture_output_region new:f2 i:0 o:c0_out i:-100 i:-100 i:5000 i:5000
+roundtrip c0
+req f2.destroy
+roundtrip c0
+req c0_scopy.destroy

@@ -1,0 +1,38 @@
+# wlfz v1
+# valid/core_surface_region: wl_compositor surfaces/regions, role-less commits, all surface state reqs
+
+connect c0
+bind c0 c0_comp wl_compositor 6
+req c0_comp.create_surface new:s0
+req c0_comp.create_region new:rg0
+req rg0.add i:0 i:0 i:100 i:100
+req rg0.add i:50 i:50 i:100 i:100
+req rg0.subtract i:20 i:20 i:10 i:10
+req c0_comp.create_region new:rg1
+req rg1.add i:-10 i:-10 i:2147483647 i:5
+req s0.set_opaque_region o:rg0
+req s0.set_input_region o:rg1
+req s0.set_buffer_transform i:3
+req s0.set_buffer_scale i:1
+req s0.damage i:0 i:0 i:10 i:10
+req s0.damage_buffer i:0 i:0 i:2147483647 i:2147483647
+req s0.offset i:5 i:-5
+req s0.frame new:cb0
+bind c0 c0_shm wl_shm 2
+req c0_shm.create_pool new:b0_pool h:shm:16384:ff i:16384
+req b0_pool.create_buffer new:b0 i:0 i:64 i:64 i:256 u:0
+req s0.attach o:b0 i:0 i:0
+req s0.damage_buffer i:0 i:0 i:64 i:64
+req s0.commit
+req rg0.destroy
+req s0.set_opaque_region o:null
+req s0.set_input_region o:null
+req s0.commit
+roundtrip c0
+req s0.set_buffer_transform i:7
+req s0.attach o:null i:0 i:0
+req s0.commit
+req rg1.destroy
+req b0.destroy
+req s0.destroy
+roundtrip c0

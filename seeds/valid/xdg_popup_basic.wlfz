@@ -1,0 +1,183 @@
+# wlfz v1
+# valid/xdg_popup_basic: positioner with every field, popup on toplevel, map, unmap, remap, destroy
+# expect: xdg_popup.configure
+
+connect c0
+bind c0 c0_wm xdg_wm_base 5
+bind c0 c0_comp wl_compositor 6
+req c0_comp.create_surface new:w0
+req c0_wm.get_xdg_surface new:w0_xs o:w0
+req w0_xs.get_toplevel new:w0_t
+req w0_t.set_title s:"wlfz w0"
+req w0_t.set_app_id s:"wlfz.w0"
+req w0.commit
+roundtrip c0
+req c0_wm.pong u:$ev:c0_wm.ping.0
+req w0_xs.ack_configure u:$ev:w0_xs.configure.0
+bind c0 c0_shm wl_shm 2
+req c0_shm.create_pool new:w0_buf_pool h:shm:480000:80 i:480000
+req w0_buf_pool.create_buffer new:w0_buf i:0 i:400 i:300 i:1600 u:1
+req w0.attach o:w0_buf i:0 i:0
+req w0.damage_buffer i:0 i:0 i:400 i:300
+req w0.commit
+roundtrip c0
+req w0_xs.ack_configure u:$ev:w0_xs.configure.0
+req w0.commit
+req c0_wm.create_positioner new:pos0
+req pos0.set_size i:120 i:80
+req pos0.set_anchor_rect i:50 i:50 i:30 i:20
+req pos0.set_anchor u:8
+req pos0.set_gravity u:8
+req pos0.set_constraint_adjustment u:63
+req pos0.set_offset i:4 i:-4
+req pos0.set_reactive
+req pos0.set_parent_size i:400 i:300
+req pos0.set_parent_configure u:$ev:w0_xs.configure.0
+req c0_comp.create_surface new:pp0
+req c0_wm.get_xdg_surface new:pp0_xs o:pp0
+req pp0_xs.get_popup new:pp0_p o:w0_xs o:pos0
+req pp0.commit
+roundtrip c0
+req pp0_xs.ack_configure u:$ev:pp0_xs.configure.0
+req c0_shm.create_pool new:pp0_buf_pool h:shm:38400:c0 i:38400
+req pp0_buf_pool.create_buffer new:pp0_buf i:0 i:120 i:80 i:480 u:1
+req pp0.attach o:pp0_buf i:0 i:0
+req pp0.damage_buffer i:0 i:0 i:120 i:80
+req pp0.commit
+roundtrip c0
+req pp0_xs.set_window_geometry i:0 i:0 i:120 i:80
+req pp0.commit
+roundtrip c0
+req pp0.attach o:null i:0 i:0
+req pp0.commit
+roundtrip c0
+req pp0_p.destroy
+req pp0_xs.destroy
+req pp0.destroy
+roundtrip c0
+req c0_wm.create_positioner new:posx0
+req posx0.set_size i:60 i:40
+req posx0.set_anchor_rect i:0 i:0 i:10 i:10
+req posx0.set_anchor u:1
+req posx0.set_gravity u:2
+req posx0.set_constraint_adjustment u:0
+req c0_comp.create_surface new:px0
+req c0_wm.get_xdg_surface new:px0_xs o:px0
+req px0_xs.get_popup new:px0_p o:w0_xs o:posx0
+req px0.commit
+roundtrip c0
+req px0_xs.ack_configure u:$ev:px0_xs.configure.0
+req c0_shm.create_pool new:px0_buf_pool h:shm:9600:c0 i:9600
+req px0_buf_pool.create_buffer new:px0_buf i:0 i:60 i:40 i:240 u:1
+req px0.attach o:px0_buf i:0 i:0
+req px0.damage_buffer i:0 i:0 i:60 i:40
+req px0.commit
+roundtrip c0
+req px0_p.destroy
+req px0_xs.destroy
+roundtrip c0
+req c0_wm.create_positioner new:posx1
+req posx1.set_size i:70 i:40
+req posx1.set_anchor_rect i:7 i:5 i:10 i:10
+req posx1.set_anchor u:2
+req posx1.set_gravity u:1
+req posx1.set_constraint_adjustment u:9
+req c0_comp.create_surface new:px1
+req c0_wm.get_xdg_surface new:px1_xs o:px1
+req px1_xs.get_popup new:px1_p o:w0_xs o:posx1
+req px1.commit
+roundtrip c0
+req px1_xs.ack_configure u:$ev:px1_xs.configure.0
+req c0_shm.create_pool new:px1_buf_pool h:shm:11200:c0 i:11200
+req px1_buf_pool.create_buffer new:px1_buf i:0 i:70 i:40 i:280 u:1
+req px1.attach o:px1_buf i:0 i:0
+req px1.damage_buffer i:0 i:0 i:70 i:40
+req px1.commit
+roundtrip c0
+req px1_p.destroy
+req px1_xs.destroy
+roundtrip c0
+req c0_wm.create_positioner new:posx2
+req posx2.set_size i:80 i:40
+req posx2.set_anchor_rect i:14 i:10 i:10 i:10
+req posx2.set_anchor u:3
+req posx2.set_gravity u:4
+req posx2.set_constraint_adjustment u:18
+req c0_comp.create_surface new:px2
+req c0_wm.get_xdg_surface new:px2_xs o:px2
+req px2_xs.get_popup new:px2_p o:w0_xs o:posx2
+req px2.commit
+roundtrip c0
+req px2_xs.ack_configure u:$ev:px2_xs.configure.0
+req c0_shm.create_pool new:px2_buf_pool h:shm:12800:c0 i:12800
+req px2_buf_pool.create_buffer new:px2_buf i:0 i:80 i:40 i:320 u:1
+req px2.attach o:px2_buf i:0 i:0
+req px2.damage_buffer i:0 i:0 i:80 i:40
+req px2.commit
+roundtrip c0
+req px2_p.destroy
+req px2_xs.destroy
+roundtrip c0
+req c0_wm.create_positioner new:posx3
+req posx3.set_size i:90 i:40
+req posx3.set_anchor_rect i:21 i:15 i:10 i:10
+req posx3.set_anchor u:5
+req posx3.set_gravity u:8
+req posx3.set_constraint_adjustment u:27
+req c0_comp.create_surface new:px3
+req c0_wm.get_xdg_surface new:px3_xs o:px3
+req px3_xs.get_popup new:px3_p o:w0_xs o:posx3
+req px3.commit
+roundtrip c0
+req px3_xs.ack_configure u:$ev:px3_xs.configure.0
+req c0_shm.create_pool new:px3_buf_pool h:shm:14400:c0 i:14400
+req px3_buf_pool.create_buffer new:px3_buf i:0 i:90 i:40 i:360 u:1
+req px3.attach o:px3_buf i:0 i:0
+req px3.damage_buffer i:0 i:0 i:90 i:40
+req px3.commit
+roundtrip c0
+req px3_p.destroy
+req px3_xs.destroy
+roundtrip c0
+req c0_wm.create_positioner new:posx4
+req posx4.set_size i:100 i:40
+req posx4.set_anchor_rect i:28 i:20 i:10 i:10
+req posx4.set_anchor u:0
+req posx4.set_gravity u:0
+req posx4.set_constraint_adjustment u:36
+req c0_comp.create_surface new:px4
+req c0_wm.get_xdg_surface new:px4_xs o:px4
+req px4_xs.get_popup new:px4_p o:w0_xs o:posx4
+req px4.commit
+roundtrip c0
+req px4_xs.ack_configure u:$ev:px4_xs.configure.0
+req c0_shm.create_pool new:px4_buf_pool h:shm:16000:c0 i:16000
+req px4_buf_pool.create_buffer new:px4_buf i:0 i:100 i:40 i:400 u:1
+req px4.attach o:px4_buf i:0 i:0
+req px4.damage_buffer i:0 i:0 i:100 i:40
+req px4.commit
+roundtrip c0
+req px4_p.destroy
+req px4_xs.destroy
+roundtrip c0
+req c0_wm.create_positioner new:posx5
+req posx5.set_size i:110 i:40
+req posx5.set_anchor_rect i:35 i:25 i:10 i:10
+req posx5.set_anchor u:7
+req posx5.set_gravity u:6
+req posx5.set_constraint_adjustment u:45
+req c0_comp.create_surface new:px5
+req c0_wm.get_xdg_surface new:px5_xs o:px5
+req px5_xs.get_popup new:px5_p o:w0_xs o:posx5
+req px5.commit
+roundtrip c0
+req px5_xs.ack_configure u:$ev:px5_xs.configure.0
+req c0_shm.create_pool new:px5_buf_pool h:shm:17600:c0 i:17600
+req px5_buf_pool.create_buffer new:px5_buf i:0 i:110 i:40 i:440 u:1
+req px5.attach o:px5_buf i:0 i:0
+req px5.damage_buffer i:0 i:0 i:110 i:40
+req px5.commit
+roundtrip c0
+req px5_p.destroy
+req px5_xs.destroy
+roundtrip c0

@@ -1,0 +1,7 @@
+# wlfz v1
+# invalid/seat_missing_capability: wl_seat.get_touch when no touch device ever existed (missing_capability)
+
+connect c0
+bind c0 c0_seat wl_seat 9
+req c0_seat.get_touch new:t
+roundtrip c0

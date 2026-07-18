@@ -1,0 +1,32 @@
+# wlfz v1
+# valid/ext_data_control: ext_data_control_v1: selection + primary, offers, receive, manager destroy with live device
+# expect: ext_data_control_device_v1.selection ext_data_control_source_v1.send
+
+connect c0
+bind c0 c0_edc ext_data_control_manager_v1 1
+bind c0 c0_seat wl_seat 9
+req c0_edc.get_data_device new:ed o:c0_seat
+req c0_edc.create_data_source new:es
+req es.offer s:"text/plain"
+req ed.set_selection o:es
+req c0_edc.create_data_source new:ep
+req ep.offer s:"text/plain;charset=utf-8"
+req ed.set_primary_selection o:ep
+roundtrip c0
+req ext_data_control_offer_v1_0.receive s:"text/plain" h:pipe_w
+roundtrip c0
+connect c1
+bind c1 c1_edc ext_data_control_manager_v1 1
+bind c1 c1_seat wl_seat 9
+req c1_edc.get_data_device new:ed1 o:c1_seat
+roundtrip c1
+req c1_edc.create_data_source new:es1
+req es1.offer s:"x/y"
+req ed1.set_selection o:es1
+roundtrip c1
+roundtrip c0
+req c0_edc.destroy
+req ed.set_selection o:null
+roundtrip c0
+req ed1.destroy
+roundtrip c1

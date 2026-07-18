@@ -1,0 +1,25 @@
+# wlfz v1
+# invalid/subsurface_bad_parents: subsurface parent = itself; ancestor cycle; duplicate subsurface
+
+connect c0
+bind c0 c0_subc wl_subcompositor 1
+bind c0 c0_comp wl_compositor 6
+req c0_comp.create_surface new:s
+req c0_subc.get_subsurface new:x o:s o:s
+roundtrip c0
+connect c1
+bind c1 c1_subc wl_subcompositor 1
+bind c1 c1_comp wl_compositor 6
+req c1_comp.create_surface new:a
+req c1_comp.create_surface new:b
+req c1_subc.get_subsurface new:ab o:a o:b
+req c1_subc.get_subsurface new:ba o:b o:a
+roundtrip c1
+connect c2
+bind c2 c2_subc wl_subcompositor 1
+bind c2 c2_comp wl_compositor 6
+req c2_comp.create_surface new:p2
+req c2_comp.create_surface new:k2
+req c2_subc.get_subsurface new:k2a o:k2 o:p2
+req c2_subc.get_subsurface new:k2b o:k2 o:p2
+roundtrip c2

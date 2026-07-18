@@ -1,0 +1,8 @@
+# wlfz v1
+# invalid/raw_closed_fd: create_pool with an already-closed fd via rawreq
+# sendmsg may fail client-side (EBADF); either way no compositor crash
+
+connect c0
+bind c0 c0_shm wl_shm 2
+rawreq c0_shm 0 new:pl h:closed i:4096
+roundtrip c0

@@ -1,0 +1,24 @@
+# wlfz v1
+# invalid/screencopy_misuse: screencopy: copy into wrong-size buffer (invalid_buffer); copy twice (already_used)
+
+connect c0
+bind c0 c0_scopy zwlr_screencopy_manager_v1 3
+bind c0 c0_out wl_output 4
+req c0_scopy.capture_output new:c0f i:0 o:c0_out
+roundtrip c0
+bind c0 c0_shm wl_shm 2
+req c0_shm.create_pool new:c0b_pool h:shm:400:80 i:400
+req c0b_pool.create_buffer new:c0b i:0 i:10 i:10 i:40 u:1
+req c0f.copy o:c0b
+roundtrip c0
+connect c1
+bind c1 c1_scopy zwlr_screencopy_manager_v1 3
+bind c1 c1_out wl_output 4
+req c1_scopy.capture_output new:c1f i:0 o:c1_out
+roundtrip c1
+bind c1 c1_shm wl_shm 2
+req c1_shm.create_pool new:c1pl h:shm:4096000 i:4096000
+req c1pl.create_buffer new:c1b i:0 i:$ev:c1f.buffer.1 i:$ev:c1f.buffer.2 i:$ev:c1f.buffer.3 u:$ev:c1f.buffer.0
+req c1f.copy o:c1b
+req c1f.copy o:c1b
+roundtrip c1

@@ -1,0 +1,20 @@
+# wlfz v1
+# invalid/layer_ack_unknown_and_twice: layer ack of unknown serial; get_layer_surface twice on one surface
+
+connect c0
+bind c0 c0_layer zwlr_layer_shell_v1 5
+bind c0 c0_comp wl_compositor 6
+req c0_comp.create_surface new:s0
+req c0_layer.get_layer_surface new:l0 o:s0 o:null u:2 s:"x"
+req l0.set_size u:100 u:100
+req s0.commit
+roundtrip c0
+req l0.ack_configure u:987654
+roundtrip c0
+connect c1
+bind c1 c1_layer zwlr_layer_shell_v1 5
+bind c1 c1_comp wl_compositor 6
+req c1_comp.create_surface new:s1
+req c1_layer.get_layer_surface new:l1 o:s1 o:null u:2 s:"x"
+req c1_layer.get_layer_surface new:l1b o:s1 o:null u:2 s:"y"
+roundtrip c1

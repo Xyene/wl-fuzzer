@@ -1,0 +1,121 @@
+# wlfz v1
+# valid/virtual_pointer_input: virtual pointer: rel/abs motion, buttons, axis/axis_source/discrete/stop across 2 windows, with_output
+# expect: wl_pointer.enter wl_pointer.axis wl_pointer.leave
+
+connect c2
+bind c2 c2_seat wl_seat 9
+bind c2 c2_vpm zwlr_virtual_pointer_manager_v1 2
+req c2_vpm.create_virtual_pointer o:c2_seat new:c2_vp
+bind c2 c2_vkm zwp_virtual_keyboard_manager_v1 1
+req c2_vkm.create_virtual_keyboard o:c2_seat new:c2_vk
+req c2_vk.keymap u:1 h:keymap u:$keymap_size
+roundtrip c2
+connect c0
+bind c0 c0_seat wl_seat 9
+req c0_seat.get_pointer new:c0_ptr
+connect c1
+bind c1 c1_seat wl_seat 9
+req c1_seat.get_pointer new:c1_ptr
+bind c0 c0_wm xdg_wm_base 5
+bind c0 c0_comp wl_compositor 6
+req c0_comp.create_surface new:w0
+req c0_wm.get_xdg_surface new:w0_xs o:w0
+req w0_xs.get_toplevel new:w0_t
+req w0_t.set_title s:"wlfz w0"
+req w0_t.set_app_id s:"wlfz.w0"
+req w0.commit
+roundtrip c0
+req c0_wm.pong u:$ev:c0_wm.ping.0
+req w0_xs.ack_configure u:$ev:w0_xs.configure.0
+bind c0 c0_shm wl_shm 2
+req c0_shm.create_pool new:w0_buf_pool h:shm:4096000:80 i:4096000
+req w0_buf_pool.create_buffer new:w0_buf i:0 i:1280 i:800 i:5120 u:1
+req w0.attach o:w0_buf i:0 i:0
+req w0.damage_buffer i:0 i:0 i:1280 i:800
+req w0.commit
+roundtrip c0
+req w0_xs.ack_configure u:$ev:w0_xs.configure.0
+req w0.commit
+bind c1 c1_wm xdg_wm_base 5
+bind c1 c1_comp wl_compositor 6
+req c1_comp.create_surface new:w1
+req c1_wm.get_xdg_surface new:w1_xs o:w1
+req w1_xs.get_toplevel new:w1_t
+req w1_t.set_title s:"wlfz w1"
+req w1_t.set_app_id s:"wlfz.w1"
+req w1.commit
+roundtrip c1
+req c1_wm.pong u:$ev:c1_wm.ping.0
+req w1_xs.ack_configure u:$ev:w1_xs.configure.0
+bind c1 c1_shm wl_shm 2
+req c1_shm.create_pool new:w1_buf_pool h:shm:4096000:80 i:4096000
+req w1_buf_pool.create_buffer new:w1_buf i:0 i:1280 i:800 i:5120 u:1
+req w1.attach o:w1_buf i:0 i:0
+req w1.damage_buffer i:0 i:0 i:1280 i:800
+req w1.commit
+roundtrip c1
+req w1_xs.ack_configure u:$ev:w1_xs.configure.0
+req w1.commit
+roundtrip c0
+req w0_xs.ack_configure u:$ev:w0_xs.configure.0
+req w0.commit
+roundtrip c1
+req w1.commit
+roundtrip c0
+roundtrip c1
+wait 10
+req c2_vp.motion_absolute u:0 u:120 u:120 u:1280 u:800
+req c2_vp.frame
+req c2_vp.motion u:0 f:1 f:1
+req c2_vp.frame
+roundtrip c2
+req c2_vp.button u:1 u:272 u:1
+req c2_vp.frame
+req c2_vp.button u:2 u:272 u:0
+req c2_vp.frame
+roundtrip c2
+req c2_vp.axis_source u:0
+req c2_vp.axis u:5 u:0 f:10.0
+req c2_vp.axis_discrete u:5 u:0 f:15.0 i:1
+req c2_vp.frame
+req c2_vp.axis_source u:1
+req c2_vp.axis u:6 u:1 f:-3.5
+req c2_vp.axis_stop u:7 u:1
+req c2_vp.frame
+req c2_vp.axis_source u:3
+req c2_vp.axis u:6 u:1 f:1.0
+req c2_vp.frame
+roundtrip c0
+req c2_vp.motion u:0 f:400 f:0
+req c2_vp.frame
+roundtrip c2
+req c2_vp.motion u:0 f:10000 f:10000
+req c2_vp.frame
+roundtrip c2
+req c2_vp.motion u:0 f:-50000 f:-0.5
+req c2_vp.frame
+roundtrip c2
+req c2_vp.button u:1 u:273 u:1
+req c2_vp.frame
+req c2_vp.button u:2 u:273 u:0
+req c2_vp.frame
+roundtrip c2
+req c2_vp.button u:1 u:274 u:1
+req c2_vp.frame
+req c2_vp.button u:2 u:274 u:0
+req c2_vp.frame
+roundtrip c2
+roundtrip c1
+bind c2 c2_out wl_output 4
+req c2_vpm.create_virtual_pointer_with_output o:c2_seat o:c2_out new:vpo
+req vpo.motion_absolute u:0 u:100 u:100 u:200 u:200
+req vpo.frame
+req c2_vpm.create_virtual_pointer_with_output o:null o:null new:vpn
+req vpn.motion u:0 f:1 f:1
+req vpn.frame
+roundtrip c2
+req vpo.destroy
+req vpn.destroy
+req c2_vp.destroy
+roundtrip c0
+roundtrip c1
