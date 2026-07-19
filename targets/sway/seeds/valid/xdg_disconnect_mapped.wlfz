@@ -1,0 +1,119 @@
+# wlfz v1
+# valid/xdg_disconnect_mapped: disconnect abruptly with mapped toplevels, popups, subsurfaces, decorations
+# expect: xdg_surface.configure
+
+connect c1
+bind c1 c1_wm xdg_wm_base 5
+bind c1 c1_comp wl_compositor 6
+req c1_comp.create_surface new:keep
+req c1_wm.get_xdg_surface new:keep_xs o:keep
+req keep_xs.get_toplevel new:keep_t
+req keep_t.set_title s:"wlfz keep"
+req keep_t.set_app_id s:"wlfz.keep"
+req keep.commit
+roundtrip c1
+req c1_wm.pong u:$ev:c1_wm.ping.0
+req keep_xs.ack_configure u:$ev:keep_xs.configure.0
+bind c1 c1_shm wl_shm 2
+req c1_shm.create_pool new:keep_buf_pool h:shm:160000:80 i:160000
+req keep_buf_pool.create_buffer new:keep_buf i:0 i:200 i:200 i:800 u:1
+req keep.attach o:keep_buf i:0 i:0
+req keep.damage_buffer i:0 i:0 i:200 i:200
+req keep.commit
+roundtrip c1
+req keep_xs.ack_configure u:$ev:keep_xs.configure.0
+req keep.commit
+connect c0
+bind c0 c0_wm xdg_wm_base 5
+bind c0 c0_comp wl_compositor 6
+req c0_comp.create_surface new:w0
+req c0_wm.get_xdg_surface new:w0_xs o:w0
+req w0_xs.get_toplevel new:w0_t
+req w0_t.set_title s:"wlfz w0"
+req w0_t.set_app_id s:"wlfz.w0"
+bind c0 c0_deco zxdg_decoration_manager_v1 2
+req c0_deco.get_toplevel_decoration new:w0_deco o:w0_t
+req w0_deco.set_mode u:2
+req w0.commit
+roundtrip c0
+req c0_wm.pong u:$ev:c0_wm.ping.0
+req w0_xs.ack_configure u:$ev:w0_xs.configure.0
+bind c0 c0_shm wl_shm 2
+req c0_shm.create_pool new:w0_buf_pool h:shm:480000:80 i:480000
+req w0_buf_pool.create_buffer new:w0_buf i:0 i:400 i:300 i:1600 u:1
+req w0.attach o:w0_buf i:0 i:0
+req w0.damage_buffer i:0 i:0 i:400 i:300
+req w0.commit
+roundtrip c0
+req w0_xs.ack_configure u:$ev:w0_xs.configure.0
+req w0.commit
+req c0_comp.create_surface new:w1
+req c0_wm.get_xdg_surface new:w1_xs o:w1
+req w1_xs.get_toplevel new:w1_t
+req w1_t.set_title s:"wlfz w1"
+req w1_t.set_app_id s:"wlfz.w1"
+req w1_t.set_parent o:w0_t
+req w1.commit
+roundtrip c0
+req w1_xs.ack_configure u:$ev:w1_xs.configure.0
+req c0_shm.create_pool new:w1_buf_pool h:shm:240000:80 i:240000
+req w1_buf_pool.create_buffer new:w1_buf i:0 i:300 i:200 i:1200 u:1
+req w1.attach o:w1_buf i:0 i:0
+req w1.damage_buffer i:0 i:0 i:300 i:200
+req w1.commit
+roundtrip c0
+req w1_xs.ack_configure u:$ev:w1_xs.configure.0
+req w1.commit
+req c0_wm.create_positioner new:pos0
+req pos0.set_size i:100 i:100
+req pos0.set_anchor_rect i:20 i:20 i:10 i:10
+req pos0.set_anchor u:8
+req pos0.set_gravity u:8
+req pos0.set_constraint_adjustment u:0
+req c0_comp.create_surface new:pp
+req c0_wm.get_xdg_surface new:pp_xs o:pp
+req pp_xs.get_popup new:pp_p o:w0_xs o:pos0
+req pp.commit
+roundtrip c0
+req pp_xs.ack_configure u:$ev:pp_xs.configure.0
+req c0_shm.create_pool new:pp_buf_pool h:shm:40000:c0 i:40000
+req pp_buf_pool.create_buffer new:pp_buf i:0 i:100 i:100 i:400 u:1
+req pp.attach o:pp_buf i:0 i:0
+req pp.damage_buffer i:0 i:0 i:100 i:100
+req pp.commit
+roundtrip c0
+bind c0 c0_subc wl_subcompositor 1
+req c0_comp.create_surface new:ss
+req c0_subc.get_subsurface new:sub o:ss o:w1
+req c0_shm.create_pool new:sb_pool h:shm:400:ff i:400
+req sb_pool.create_buffer new:sb i:0 i:10 i:10 i:40 u:1
+req ss.attach o:sb i:0 i:0
+req ss.damage_buffer i:0 i:0 i:10 i:10
+req ss.commit
+req w1.commit
+ctl "fullscreen enable"
+roundtrip c0
+disconnect c0
+roundtrip c1
+connect c2
+bind c2 c2_wm xdg_wm_base 5
+bind c2 c2_comp wl_compositor 6
+req c2_comp.create_surface new:after
+req c2_wm.get_xdg_surface new:after_xs o:after
+req after_xs.get_toplevel new:after_t
+req after_t.set_title s:"wlfz after"
+req after_t.set_app_id s:"wlfz.after"
+req after.commit
+roundtrip c2
+req c2_wm.pong u:$ev:c2_wm.ping.0
+req after_xs.ack_configure u:$ev:after_xs.configure.0
+bind c2 c2_shm wl_shm 2
+req c2_shm.create_pool new:after_buf_pool h:shm:160000:80 i:160000
+req after_buf_pool.create_buffer new:after_buf i:0 i:200 i:200 i:800 u:1
+req after.attach o:after_buf i:0 i:0
+req after.damage_buffer i:0 i:0 i:200 i:200
+req after.commit
+roundtrip c2
+req after_xs.ack_configure u:$ev:after_xs.configure.0
+req after.commit
+roundtrip c1

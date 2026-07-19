@@ -1,0 +1,79 @@
+# wlfz v1
+# valid/fractional_scale_viewport: fractional-scale preferred_scale under output scale changes + viewport src/dest variations
+# expect: wp_fractional_scale_v1.preferred_scale
+# PERSISTENT: none if completed (scale restored to 1)
+
+connect c0
+bind c0 c0_frac wp_fractional_scale_manager_v1 1
+bind c0 c0_vpr wp_viewporter 1
+bind c0 c0_wm xdg_wm_base 5
+bind c0 c0_comp wl_compositor 6
+req c0_comp.create_surface new:w0
+req c0_wm.get_xdg_surface new:w0_xs o:w0
+req w0_xs.get_toplevel new:w0_t
+req w0_t.set_title s:"wlfz w0"
+req w0_t.set_app_id s:"wlfz.w0"
+req w0.commit
+roundtrip c0
+req c0_wm.pong u:$ev:c0_wm.ping.0
+req w0_xs.ack_configure u:$ev:w0_xs.configure.0
+req c0_frac.get_fractional_scale new:fs o:w0
+req c0_vpr.get_viewport new:vw o:w0
+bind c0 c0_shm wl_shm 2
+req c0_shm.create_pool new:w0_buf_pool h:shm:480000:80 i:480000
+req w0_buf_pool.create_buffer new:w0_buf i:0 i:400 i:300 i:1600 u:1
+req w0.attach o:w0_buf i:0 i:0
+req w0.damage_buffer i:0 i:0 i:400 i:300
+req w0.commit
+roundtrip c0
+req w0_xs.ack_configure u:$ev:w0_xs.configure.0
+req w0.commit
+ctl "output HEADLESS-1 scale 1.25"
+roundtrip c0
+req w0_xs.ack_configure u:$ev:w0_xs.configure.0
+req w0.commit
+ctl "output HEADLESS-1 scale 1.5"
+roundtrip c0
+req w0_xs.ack_configure u:$ev:w0_xs.configure.0
+req w0.commit
+ctl "output HEADLESS-1 scale 2"
+roundtrip c0
+req w0_xs.ack_configure u:$ev:w0_xs.configure.0
+req w0.commit
+ctl "output HEADLESS-1 scale 1"
+roundtrip c0
+req w0_xs.ack_configure u:$ev:w0_xs.configure.0
+req w0.commit
+req vw.set_destination i:200 i:150
+req vw.set_source f:0 f:0 f:400 f:300
+req w0.commit
+roundtrip c0
+req vw.set_destination i:200 i:100
+req vw.set_source f:10.5 f:20.25 f:100.75 f:50.5
+req w0.commit
+roundtrip c0
+req vw.set_destination i:800 i:600
+req vw.set_source f:-1 f:-1 f:-1 f:-1
+req w0.commit
+roundtrip c0
+req vw.set_destination i:1 i:1
+req vw.set_source f:0 f:0 f:1 f:1
+req w0.commit
+roundtrip c0
+req vw.set_destination i:-1 i:-1
+req vw.set_source f:399 f:299 f:1 f:1
+req w0.commit
+roundtrip c0
+req vw.destroy
+req w0.commit
+req fs.destroy
+req c0_frac.destroy
+req c0_vpr.get_viewport new:vw2 o:w0
+req vw2.set_destination i:50 i:50
+req w0.commit
+roundtrip c0
+req w0_t.destroy
+req w0_xs.destroy
+req w0.destroy
+req vw2.destroy
+roundtrip c0

@@ -1,0 +1,363 @@
+{
+ "valid/ext_image_copy_capture_toplevel.wlfz": {
+  "allow_errors": false,
+  "desc": "ext foreign-toplevel list -> toplevel capture source -> session; toplevel resizes and closes during capture",
+  "expect": [
+   "ext_foreign_toplevel_list_v1.toplevel",
+   "ext_image_copy_capture_session_v1.buffer_size"
+  ],
+  "experr": null,
+  "ifaces": [
+   "ext_foreign_toplevel_image_capture_source_manager_v1",
+   "ext_foreign_toplevel_list_v1",
+   "ext_image_copy_capture_manager_v1",
+   "wl_compositor",
+   "wl_shm",
+   "xdg_wm_base"
+  ],
+  "persistent": null
+ },
+ "valid/ext_workspace.wlfz": {
+  "allow_errors": false,
+  "desc": "ext-workspace: groups/workspaces, create_workspace, activate/deactivate/remove/assign, commit",
+  "expect": [
+   "ext_workspace_manager_v1.done",
+   "ext_workspace_handle_v1.name"
+  ],
+  "experr": null,
+  "ifaces": [
+   "ext_workspace_manager_v1",
+   "wl_compositor",
+   "wl_shm",
+   "xdg_wm_base"
+  ],
+  "persistent": "creates a HEADLESS-N output (outputs accumulate)"
+ },
+ "valid/fractional_scale_viewport.wlfz": {
+  "allow_errors": false,
+  "desc": "fractional-scale preferred_scale under output scale changes + viewport src/dest variations",
+  "expect": [
+   "wp_fractional_scale_v1.preferred_scale"
+  ],
+  "experr": null,
+  "ifaces": [
+   "wl_compositor",
+   "wl_shm",
+   "wp_fractional_scale_manager_v1",
+   "wp_viewporter",
+   "xdg_wm_base"
+  ],
+  "persistent": "none if completed (scale restored to 1)"
+ },
+ "valid/idle_inhibit_notify.wlfz": {
+  "allow_errors": false,
+  "desc": "idle notifications (short timeouts, input and plain), idle-inhibitor on visible surface",
+  "expect": [
+   "ext_idle_notification_v1.idled",
+   "ext_idle_notification_v1.resumed"
+  ],
+  "experr": null,
+  "ifaces": [
+   "ext_idle_notifier_v1",
+   "wl_compositor",
+   "wl_seat",
+   "wl_shm",
+   "xdg_wm_base",
+   "zwlr_virtual_pointer_manager_v1",
+   "zwp_idle_inhibit_manager_v1",
+   "zwp_virtual_keyboard_manager_v1"
+  ],
+  "persistent": null
+ },
+ "valid/ipc_output_disable_reenable_fullscreen.wlfz": {
+  "allow_errors": false,
+  "desc": "fullscreen window on output, disable output, enable, kill",
+  "expect": [
+   "xdg_toplevel.configure"
+  ],
+  "experr": null,
+  "ifaces": [
+   "wl_compositor",
+   "wl_output",
+   "wl_shm",
+   "xdg_wm_base"
+  ],
+  "persistent": "none if run to completion (output re-enabled)"
+ },
+ "valid/ipc_output_ops_mapped.wlfz": {
+  "allow_errors": false,
+  "desc": "output disable/enable/scale/transform/create_output with mapped toplevel, layer, popup",
+  "expect": [
+   "wl_output.done"
+  ],
+  "experr": null,
+  "ifaces": [
+   "wl_compositor",
+   "wl_output",
+   "wl_shm",
+   "xdg_wm_base",
+   "zwlr_layer_shell_v1"
+  ],
+  "persistent": "creates a HEADLESS-N output (outputs accumulate); scale/transform restored"
+ },
+ "valid/ipc_tree_ops_mapped.wlfz": {
+  "allow_errors": false,
+  "desc": "sway tree IPC (fullscreen/floating/move/workspace/sticky/swap) on mapped surfaces",
+  "expect": [
+   "xdg_toplevel.configure"
+  ],
+  "experr": null,
+  "ifaces": [
+   "wl_compositor",
+   "wl_shm",
+   "xdg_wm_base"
+  ],
+  "persistent": null
+ },
+ "valid/keyboard_shortcuts_inhibit.wlfz": {
+  "allow_errors": false,
+  "desc": "inhibit shortcuts on focused surface, focus change toggles active/inactive, destroy",
+  "expect": [
+   "zwp_keyboard_shortcuts_inhibitor_v1.active"
+  ],
+  "experr": null,
+  "ifaces": [
+   "wl_compositor",
+   "wl_seat",
+   "wl_shm",
+   "xdg_wm_base",
+   "zwlr_virtual_pointer_manager_v1",
+   "zwp_keyboard_shortcuts_inhibit_manager_v1",
+   "zwp_virtual_keyboard_manager_v1"
+  ],
+  "persistent": null
+ },
+ "valid/layer_shell_output_hotplug.wlfz": {
+  "allow_errors": false,
+  "desc": "layer surfaces bound to a created output; output disabled under them",
+  "expect": [
+   "zwlr_layer_surface_v1.configure"
+  ],
+  "experr": null,
+  "ifaces": [
+   "wl_compositor",
+   "wl_output",
+   "wl_shm",
+   "xdg_wm_base",
+   "zwlr_layer_shell_v1"
+  ],
+  "persistent": "creates a HEADLESS-N output (outputs accumulate)"
+ },
+ "valid/output_management_multihead.wlfz": {
+  "allow_errors": false,
+  "desc": "two heads: disable one via config, re-enable, positions; concurrent ipc change cancels config",
+  "expect": [
+   "zwlr_output_head_v1.name",
+   "zwlr_output_configuration_v1.succeeded"
+  ],
+  "experr": null,
+  "ifaces": [
+   "wl_compositor",
+   "wl_shm",
+   "xdg_wm_base",
+   "zwlr_output_manager_v1"
+  ],
+  "persistent": "creates a HEADLESS-N output (outputs accumulate); both heads re-enabled at end"
+ },
+ "valid/pointer_constraints.wlfz": {
+  "allow_errors": false,
+  "desc": "lock (oneshot/persistent, regions, cursor hint) and confine pointer, driven by virtual pointer",
+  "expect": [
+   "zwp_locked_pointer_v1.locked",
+   "zwp_confined_pointer_v1.confined"
+  ],
+  "experr": null,
+  "ifaces": [
+   "wl_compositor",
+   "wl_seat",
+   "wl_shm",
+   "xdg_wm_base",
+   "zwlr_virtual_pointer_manager_v1",
+   "zwp_pointer_constraints_v1",
+   "zwp_virtual_keyboard_manager_v1"
+  ],
+  "persistent": null
+ },
+ "valid/session_lock_shm_hotplug.wlfz": {
+  "allow_errors": false,
+  "desc": "lock with shm lock surface sized from configure, create_output while locked, 2nd lock surface",
+  "expect": [
+   "ext_session_lock_v1.locked"
+  ],
+  "experr": null,
+  "ifaces": [
+   "ext_session_lock_manager_v1",
+   "wl_compositor",
+   "wl_output",
+   "wl_shm",
+   "wp_single_pixel_buffer_manager_v1",
+   "wp_viewporter",
+   "xdg_wm_base"
+  ],
+  "persistent": "creates a HEADLESS-N output (outputs accumulate)"
+ },
+ "valid/tearing_content_alpha.wlfz": {
+  "allow_errors": false,
+  "desc": "tearing-control hints, content-type values, alpha-modifier multipliers on a toplevel and subsurface",
+  "expect": [
+   "xdg_surface.configure"
+  ],
+  "experr": null,
+  "ifaces": [
+   "wl_compositor",
+   "wl_shm",
+   "wl_subcompositor",
+   "wp_alpha_modifier_v1",
+   "wp_content_type_manager_v1",
+   "wp_tearing_control_manager_v1",
+   "xdg_wm_base"
+  ],
+  "persistent": null
+ },
+ "valid/text_input_ime_focus_switch.wlfz": {
+  "allow_errors": false,
+  "desc": "IME active across focus switches between two text-input clients; 2nd IME is unavailable",
+  "expect": [
+   "zwp_input_method_v2.unavailable",
+   "zwp_text_input_v3.leave"
+  ],
+  "experr": null,
+  "ifaces": [
+   "wl_compositor",
+   "wl_seat",
+   "wl_shm",
+   "xdg_wm_base",
+   "zwp_input_method_manager_v2",
+   "zwp_text_input_manager_v3"
+  ],
+  "persistent": null
+ },
+ "valid/xdg_activation.wlfz": {
+  "allow_errors": false,
+  "desc": "xdg-activation tokens: with serial/seat/app_id/surface, activate another client's window, bogus token",
+  "expect": [
+   "xdg_activation_token_v1.done"
+  ],
+  "experr": null,
+  "ifaces": [
+   "wl_compositor",
+   "wl_seat",
+   "wl_shm",
+   "xdg_activation_v1",
+   "xdg_wm_base",
+   "zwlr_virtual_pointer_manager_v1",
+   "zwp_virtual_keyboard_manager_v1"
+  ],
+  "persistent": null
+ },
+ "valid/xdg_disconnect_mapped.wlfz": {
+  "allow_errors": false,
+  "desc": "disconnect abruptly with mapped toplevels, popups, subsurfaces, decorations",
+  "expect": [
+   "xdg_surface.configure"
+  ],
+  "experr": null,
+  "ifaces": [
+   "wl_compositor",
+   "wl_shm",
+   "wl_subcompositor",
+   "xdg_wm_base",
+   "zxdg_decoration_manager_v1"
+  ],
+  "persistent": null
+ },
+ "valid/xdg_many_clients_tiling.wlfz": {
+  "allow_errors": false,
+  "desc": "4 clients x 2 windows, layout changes, focus moves, kill some",
+  "expect": [
+   "xdg_toplevel.configure"
+  ],
+  "experr": null,
+  "ifaces": [
+   "wl_compositor",
+   "wl_shm",
+   "xdg_wm_base"
+  ],
+  "persistent": null
+ },
+ "valid/xdg_popup_reposition.wlfz": {
+  "allow_errors": false,
+  "desc": "reactive positioners, reposition with tokens, parent move/resize, constraint adjustments at edges",
+  "expect": [
+   "xdg_popup.repositioned"
+  ],
+  "experr": null,
+  "ifaces": [
+   "wl_compositor",
+   "wl_shm",
+   "xdg_wm_base"
+  ],
+  "persistent": null
+ },
+ "valid/xdg_toplevel_basic.wlfz": {
+  "allow_errors": false,
+  "desc": "map a toplevel, retitle, window geometry, ack every configure, close via ipc kill",
+  "expect": [
+   "xdg_toplevel.configure",
+   "xdg_toplevel.wm_capabilities",
+   "xdg_toplevel.close"
+  ],
+  "experr": null,
+  "ifaces": [
+   "wl_compositor",
+   "wl_shm",
+   "xdg_wm_base"
+  ],
+  "persistent": null
+ },
+ "valid/xdg_toplevel_interactive.wlfz": {
+  "allow_errors": false,
+  "desc": "move/resize/show_window_menu with a real button serial",
+  "expect": [
+   "wl_pointer.button"
+  ],
+  "experr": null,
+  "ifaces": [
+   "wl_compositor",
+   "wl_seat",
+   "wl_shm",
+   "xdg_wm_base",
+   "zwlr_virtual_pointer_manager_v1",
+   "zwp_virtual_keyboard_manager_v1"
+  ],
+  "persistent": null
+ },
+ "valid/xdg_toplevel_min_max_size.wlfz": {
+  "allow_errors": false,
+  "desc": "min/max size hints tiled and floating, fixed-size dialog becomes floating",
+  "expect": [
+   "xdg_toplevel.configure"
+  ],
+  "experr": null,
+  "ifaces": [
+   "wl_compositor",
+   "wl_shm",
+   "xdg_wm_base"
+  ],
+  "persistent": null
+ },
+ "valid/xdg_toplevel_parent_chain.wlfz": {
+  "allow_errors": false,
+  "desc": "set_parent chain A<-B<-C, reparent, unset, destroy root parent first",
+  "expect": [
+   "xdg_toplevel.configure"
+  ],
+  "experr": null,
+  "ifaces": [
+   "wl_compositor",
+   "wl_shm",
+   "xdg_wm_base"
+  ],
+  "persistent": null
+ }
+}

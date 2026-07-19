@@ -1,0 +1,87 @@
+# wlfz v1
+# valid/tearing_content_alpha: tearing-control hints, content-type values, alpha-modifier multipliers on a toplevel and subsurface
+# expect: xdg_surface.configure
+
+connect c0
+bind c0 c0_tear wp_tearing_control_manager_v1 1
+bind c0 c0_ctype wp_content_type_manager_v1 1
+bind c0 c0_alpha wp_alpha_modifier_v1 1
+bind c0 c0_wm xdg_wm_base 5
+bind c0 c0_comp wl_compositor 6
+req c0_comp.create_surface new:w0
+req c0_wm.get_xdg_surface new:w0_xs o:w0
+req w0_xs.get_toplevel new:w0_t
+req w0_t.set_title s:"wlfz w0"
+req w0_t.set_app_id s:"wlfz.w0"
+req w0.commit
+roundtrip c0
+req c0_wm.pong u:$ev:c0_wm.ping.0
+req w0_xs.ack_configure u:$ev:w0_xs.configure.0
+bind c0 c0_shm wl_shm 2
+req c0_shm.create_pool new:w0_buf_pool h:shm:240000:80 i:240000
+req w0_buf_pool.create_buffer new:w0_buf i:0 i:300 i:200 i:1200 u:1
+req w0.attach o:w0_buf i:0 i:0
+req w0.damage_buffer i:0 i:0 i:300 i:200
+req w0.commit
+roundtrip c0
+req w0_xs.ack_configure u:$ev:w0_xs.configure.0
+req w0.commit
+bind c0 c0_subc wl_subcompositor 1
+req c0_comp.create_surface new:ss
+req c0_subc.get_subsurface new:sub o:ss o:w0
+req c0_shm.create_pool new:ssb_pool h:shm:10000:ff i:10000
+req ssb_pool.create_buffer new:ssb i:0 i:50 i:50 i:200 u:0
+req ss.attach o:ssb i:0 i:0
+req ss.damage_buffer i:0 i:0 i:50 i:50
+req ss.commit
+req c0_tear.get_tearing_control new:tc o:w0
+req c0_ctype.get_surface_content_type new:ctp o:w0
+req c0_alpha.get_surface new:ams o:ss
+req c0_alpha.get_surface new:amw o:w0
+req tc.set_presentation_hint u:1
+req ctp.set_content_type u:3
+req ams.set_multiplier u:0
+req amw.set_multiplier u:0
+req ss.commit
+req w0.commit
+roundtrip c0
+req tc.set_presentation_hint u:0
+req ctp.set_content_type u:2
+req ams.set_multiplier u:2147483648
+req amw.set_multiplier u:2147483648
+req ss.commit
+req w0.commit
+roundtrip c0
+req tc.set_presentation_hint u:1
+req ctp.set_content_type u:1
+req ams.set_multiplier u:4294967295
+req amw.set_multiplier u:4294967295
+req ss.commit
+req w0.commit
+roundtrip c0
+req tc.set_presentation_hint u:0
+req ctp.set_content_type u:0
+req ams.set_multiplier u:1
+req amw.set_multiplier u:1
+req ss.commit
+req w0.commit
+roundtrip c0
+ctl "fullscreen enable"
+req tc.set_presentation_hint u:1
+req w0.commit
+roundtrip c0
+req w0_xs.ack_configure u:$ev:w0_xs.configure.0
+req w0.commit
+req tc.destroy
+req ctp.destroy
+req ams.destroy
+req w0.commit
+req c0_tear.destroy
+req c0_ctype.destroy
+req c0_alpha.destroy
+roundtrip c0
+req w0_t.destroy
+req w0_xs.destroy
+req w0.destroy
+req amw.destroy
+roundtrip c0

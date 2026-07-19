@@ -1,0 +1,94 @@
+# wlfz v1
+# valid/xdg_toplevel_parent_chain: set_parent chain A<-B<-C, reparent, unset, destroy root parent first
+# expect: xdg_toplevel.configure
+
+connect c0
+bind c0 c0_wm xdg_wm_base 5
+bind c0 c0_comp wl_compositor 6
+req c0_comp.create_surface new:a
+req c0_wm.get_xdg_surface new:a_xs o:a
+req a_xs.get_toplevel new:a_t
+req a_t.set_title s:"wlfz a"
+req a_t.set_app_id s:"wlfz.a"
+req a.commit
+roundtrip c0
+req c0_wm.pong u:$ev:c0_wm.ping.0
+req a_xs.ack_configure u:$ev:a_xs.configure.0
+bind c0 c0_shm wl_shm 2
+req c0_shm.create_pool new:a_buf_pool h:shm:480000:80 i:480000
+req a_buf_pool.create_buffer new:a_buf i:0 i:400 i:300 i:1600 u:1
+req a.attach o:a_buf i:0 i:0
+req a.damage_buffer i:0 i:0 i:400 i:300
+req a.commit
+roundtrip c0
+req a_xs.ack_configure u:$ev:a_xs.configure.0
+req a.commit
+req c0_comp.create_surface new:b
+req c0_wm.get_xdg_surface new:b_xs o:b
+req b_xs.get_toplevel new:b_t
+req b_t.set_title s:"wlfz b"
+req b_t.set_app_id s:"wlfz.b"
+req b_t.set_parent o:a_t
+req b.commit
+roundtrip c0
+req b_xs.ack_configure u:$ev:b_xs.configure.0
+req c0_shm.create_pool new:b_buf_pool h:shm:240000:80 i:240000
+req b_buf_pool.create_buffer new:b_buf i:0 i:300 i:200 i:1200 u:1
+req b.attach o:b_buf i:0 i:0
+req b.damage_buffer i:0 i:0 i:300 i:200
+req b.commit
+roundtrip c0
+req b_xs.ack_configure u:$ev:b_xs.configure.0
+req b.commit
+req c0_comp.create_surface new:c
+req c0_wm.get_xdg_surface new:c_xs o:c
+req c_xs.get_toplevel new:c_t
+req c_t.set_title s:"wlfz c"
+req c_t.set_app_id s:"wlfz.c"
+req c_t.set_parent o:b_t
+req c.commit
+roundtrip c0
+req c_xs.ack_configure u:$ev:c_xs.configure.0
+req c0_shm.create_pool new:c_buf_pool h:shm:80000:80 i:80000
+req c_buf_pool.create_buffer new:c_buf i:0 i:200 i:100 i:800 u:1
+req c.attach o:c_buf i:0 i:0
+req c.damage_buffer i:0 i:0 i:200 i:100
+req c.commit
+roundtrip c0
+req c_xs.ack_configure u:$ev:c_xs.configure.0
+req c.commit
+req c0_comp.create_surface new:d
+req c0_wm.get_xdg_surface new:d_xs o:d
+req d_xs.get_toplevel new:d_t
+req d_t.set_title s:"wlfz d"
+req d_t.set_app_id s:"wlfz.d"
+req d.commit
+roundtrip c0
+req d_xs.ack_configure u:$ev:d_xs.configure.0
+req c0_shm.create_pool new:d_buf_pool h:shm:80000:80 i:80000
+req d_buf_pool.create_buffer new:d_buf i:0 i:200 i:100 i:800 u:1
+req d.attach o:d_buf i:0 i:0
+req d.damage_buffer i:0 i:0 i:200 i:100
+req d.commit
+roundtrip c0
+req d_xs.ack_configure u:$ev:d_xs.configure.0
+req d.commit
+req d_t.set_parent o:c_t
+req c_t.set_parent o:a_t
+req b_t.set_parent o:null
+req b_t.set_parent o:d_t
+req a.commit
+roundtrip c0
+# destroy root of chain before its children
+req a_t.destroy
+req a_xs.destroy
+req a.destroy
+roundtrip c0
+req c_t.set_parent o:null
+req d.attach o:null i:0 i:0
+req d.commit
+roundtrip c0
+req b_t.destroy
+roundtrip c0
+ctl "floating toggle"
+roundtrip c0

@@ -1,0 +1,76 @@
+diff --git a/sway/desktop/xdg_shell.c b/sway/desktop/xdg_shell.c
+index 7217e136..bd914ec2 100644
+--- a/sway/desktop/xdg_shell.c
++++ b/sway/desktop/xdg_shell.c
+@@ -1,6 +1,7 @@
+ #include <float.h>
+ #include <stdbool.h>
+ #include <stdlib.h>
++#include <string.h>
+ #include <wayland-server-core.h>
+ #include <wlr/types/wlr_xdg_shell.h>
+ #include <wlr/types/wlr_xdg_toplevel_tag_v1.h>
+@@ -19,6 +20,37 @@
+ #include "sway/tree/workspace.h"
+ #include "sway/xdg_decoration.h"
+ 
++/*
++ * WLFZ PLANTED BUGS -- wl-fuzzer pipeline validation only. NEVER UPSTREAM.
++ * P1: toplevel title exactly "WLFZ_PLANTED_P1" -> heap-buffer-overflow.
++ * P2: commit on an xdg_toplevel surface with buffer scale 7 -> NULL deref.
++ */
++struct wlfz_planted_box {
++	int x, y, width, height;
++};
++
++static __attribute__((noinline)) void wlfz_planted_p1(const char *title) {
++	if (title == NULL || strcmp(title, "WLFZ_PLANTED_P1") != 0) {
++		return;
++	}
++	size_t len = strlen(title);
++	char *copy = malloc(len); // P1: missing +1 for the NUL terminator
++	if (copy == NULL) {
++		return;
++	}
++	memcpy(copy, title, len + 1); // heap-buffer-overflow (1 byte write)
++	sway_log(SWAY_ERROR, "WLFZ planted P1 survived: %s", copy);
++	free(copy);
++}
++
++static __attribute__((noinline)) void wlfz_planted_p2(struct wlr_surface *surface) {
++	if (surface->current.scale != 7) {
++		return;
++	}
++	struct wlfz_planted_box *volatile box = NULL; // P2: NULL deref
++	box->width = surface->current.scale;
++}
++
+ static struct sway_xdg_popup *popup_create(
+ 	struct wlr_xdg_popup *wlr_popup, struct sway_view *view,
+ 	struct wlr_scene_tree *parent, struct wlr_scene_tree *image_capture_parent);
+@@ -294,6 +326,8 @@ static void handle_commit(struct wl_listener *listener, void *data) {
+ 	struct sway_view *view = &xdg_shell_view->view;
+ 	struct wlr_xdg_surface *xdg_surface = view->wlr_xdg_toplevel->base;
+ 
++	wlfz_planted_p2(xdg_surface->surface); // WLFZ PLANTED P2
++
+ 	if (xdg_surface->initial_commit) {
+ 		if (view->xdg_decoration != NULL) {
+ 			set_xdg_decoration_mode(view->xdg_decoration);
+@@ -352,6 +386,7 @@ static void handle_set_title(struct wl_listener *listener, void *data) {
+ 	struct sway_xdg_shell_view *xdg_shell_view =
+ 		wl_container_of(listener, xdg_shell_view, set_title);
+ 	struct sway_view *view = &xdg_shell_view->view;
++	wlfz_planted_p1(view->wlr_xdg_toplevel->title); // WLFZ PLANTED P1
+ 	view_update_title(view, false);
+ 	view_execute_criteria(view);
+ 	transaction_commit_dirty();
+@@ -478,6 +513,8 @@ static void handle_map(struct wl_listener *listener, void *data) {
+ 	struct sway_view *view = &xdg_shell_view->view;
+ 	struct wlr_xdg_toplevel *toplevel = view->wlr_xdg_toplevel;
+ 
++	wlfz_planted_p1(toplevel->title); // WLFZ PLANTED P1 (title set before map)
++
+ 	view->natural_width = toplevel->base->geometry.width;
+ 	view->natural_height = toplevel->base->geometry.height;
+ 
