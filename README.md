@@ -12,3 +12,150 @@ fuzzer how to boot one, how to recognize its own frames in a crash, and how
 to act on it out of band (`ctl`). `targets/sway` is the one target so far;
 any compositor can also be run with no target package, through
 `--compositor CMD`.
+
+## The language
+
+One operation per line. `#` starts a comment.
+
+| Operation | Meaning |
+|---|---|
+| `connect c0` | open client connection `c0` |
+| `bind c0 comp wl_compositor 6` | bind a global as object `comp`; the version is clamped to the advertised one |
+| `bind! c0 x wl_seat 99` | bind with exactly the requested version, even if it is too high |
+| `req obj.method args...` | send a request |
+| `roundtrip c0` | sync: wait until the compositor has processed everything sent so far |
+| `dispatch c0` | read and dispatch pending events |
+| `wait 20` | sleep 20 ms |
+| `disconnect c0` | close the connection |
+| `ctl "COMMAND"` | hand COMMAND to the target, e.g. a sway IPC command; skipped when the target has none or its policy denies it |
+
+Arguments are typed by a prefix:
+
+| Form | Meaning |
+|---|---|
+| `i:5`, `u:5` | signed / unsigned integer |
+| `s:"text"` | string (C-style escapes such as `\xc3\xa9`) |
+| `o:name`, `o:null` | a previously created object, or null |
+| `new:name` | create a new object and name it |
+| `h:shm:SIZE:...` | a file descriptor, here a shared memory file of SIZE bytes |
+| `$ev:obj.event.N` | the N-th argument of the last `event` received on `obj` |
+| `$ev!:obj.event.N` | like `$ev`, but each received value can be used only once |
+| `$serial` | the last serial sent by the compositor |
+
+A request that does not type-check is not sent. It is recorded as a skip with
+a reason (`skip:argc`, `skip:argtype`, `skip:null`, `skip:no_request`, and so
+on), so a program can be mostly valid and still run to the end. The `$ev!`
+form exists so that a duplicated acknowledgement is recorded as `skip:stale`
+rather than as a second protocol error.
+
+## Examples
+
+A correct toplevel: create a surface, wait for the configure, acknowledge it
+with a shared memory buffer, and check that a repeated acknowledgement is
+skipped rather than sent.
+
+```
+# wlfz v1
+connect c0
+bind c0 comp wl_compositor 6
+bind c0 shm wl_shm 1
+bind c0 wm xdg_wm_base 5
+req comp.create_surface new:surf
+req wm.get_xdg_surface new:xs o:surf
+req xs.get_toplevel new:top
+req top.set_title s:"wlfz example"
+req surf.commit
+roundtrip c0
+req xs.ack_configure u:$ev:xs.configure.0
+req shm.create_pool new:pool h:shm:65536:80 i:65536
+req pool.create_buffer new:buf i:0 i:128 i:128 i:512 u:0
+req surf.attach o:buf i:0 i:0
+req surf.damage_buffer i:0 i:0 i:128 i:128
+req surf.frame new:cb
+req surf.commit
+roundtrip c0
+req xs.ack_configure u:$ev!:xs.configure.0
+req xs.ack_configure u:$ev!:xs.configure.0
+roundtrip c0
+```
+
+Invalid requests are not errors in the program itself. Here the arguments are
+missing or have the wrong type, so each line is skipped; then a request with a
+serial that was never sent is sent, and the compositor should answer with a
+protocol error, not crash:
+
+```
+# wlfz v1
+connect c0
+bind c0 comp wl_compositor 6
+bind c0 wm xdg_wm_base 5
+req comp.create_surface new:surf
+req wm.get_xdg_surface new:xs o:surf
+req xs.get_toplevel new:top
+req top.set_title
+req top.set_title i:5
+req top.no_such_request
+roundtrip c0
+req xs.ack_configure u:123456
+roundtrip c0
+```
+
+Binding a global at a version above what it advertises is clamped with
+`bind`; `bind!` sends the version as written, which is how version violations
+are tested:
+
+```
+# wlfz v1
+connect c0
+bind c0 seat_ok wl_seat 99
+roundtrip c0
+bind! c0 seat_bad wl_seat 99
+roundtrip c0
+```
+
+More programs are in [`client/examples/`](client/examples/).
+
+## Build and run
+
+```sh
+make -C client TARGET=sway     # or no TARGET: ctl ops are then skipped
+```
+
+Run a program against a running compositor by setting `WAYLAND_DISPLAY`:
+
+```sh
+WAYLAND_DISPLAY=wayland-1 client/build/wlfz-client --result out.json program.wlfz
+```
+
+`--result` writes a JSON summary: the operations executed, the skipped
+operations with their reasons, protocol errors, and events received. `--trace`
+prints each operation as it runs.
+
+## Fuzzing
+
+```sh
+make -C coverage
+targets/sway/build.sh asan ~/src/sway
+engine/fuzz.py run --target sway --build asan --workers 4 --out out/run1
+```
+
+Crashes land in `out/run1/crashes/<bucket>/`: the minimized programs
+(`programs/*.wlfz`), `report.txt` with the sanitizer report, and a `run.sh`
+that replays them through `harness/repro.py`.
+`repro_c/wlfz2c.py` turns a program into a standalone C reproducer that needs
+only libwayland-client.
+
+| directory | contents |
+|---|---|
+| `client/` | `wlfz-client`, the program interpreter ([README](client/README.md)) |
+| `engine/` | mutator, scheduler, bucketing, minimizer |
+| `harness/` | compositor instances, crash classification, `repro.py`, `launch.py` ([README](harness/README.md)) |
+| `coverage/` | the coverage shim linked into instrumented compositors |
+| `seeds/` | hand-written valid and invalid programs, and their generators |
+| `repro_c/` | C reproducer generator and verifier |
+| `protocols/` | wlroots protocol XMLs, vendored because wayland-protocols does not ship them |
+| `targets/` | per-compositor code: [`sway`](targets/sway/README.md), `none` |
+
+To support another compositor, add `targets/<name>/` (see "Writing a target"
+in [harness/README.md](harness/README.md)) and rebuild the client with
+`TARGET=<name>`.
