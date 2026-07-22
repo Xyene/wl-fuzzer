@@ -145,6 +145,8 @@ class Instance:
         self._env = {}
         self._status = None
         self._hang = False
+        self._hang_text = ""
+        self._hang_info = {}
         self._stopping = False
         self._log_f = None
         self.start_time = None
@@ -352,25 +354,97 @@ class Instance:
                     pass
         return "\n".join(out)
 
+    # hang capture: samples of the stuck process before it is killed
+    HANG_SAMPLES = 3          # gdb stack samples
+    HANG_GAP = 0.3            # seconds the process runs between samples
+    HANG_TIMEOUT = 30.0       # bound on the whole gdb capture
+    HANG_STACKS = "hang-stacks.txt"
+
+    def _proc_sample(self, pid):
+        """/proc/PID/stat -> (state letter, utime+stime ticks) or (None, None)."""
+        try:
+            with open("/proc/%d/stat" % pid) as f:
+                fields = f.read().rsplit(")", 1)[1].split()
+            return fields[0], int(fields[11]) + int(fields[12])
+        except (OSError, IndexError, ValueError):
+            return None, None
+
+    def hang_capture(self, samples=None, gap=None, timeout=None):
+        """Sample the main thread's stack of the live, unresponsive compositor
+        with gdb (non-destructive: attach, bt, detach, let it run `gap`
+        seconds, re-attach; symbols are loaded once). Returns
+        (text, info): text is the raw gdb output, one classify.SAMPLE_MARK
+        line before each sample ("" if gdb is missing or failed); info has
+        the process state and CPU use measured from /proc, without ptrace."""
+        samples = samples or self.HANG_SAMPLES
+        gap = self.HANG_GAP if gap is None else gap
+        timeout = timeout or self.HANG_TIMEOUT
+        pid = self.proc.pid
+        info = {}
+        st0, t0 = self._proc_sample(pid)
+        time.sleep(0.25)
+        st1, t1 = self._proc_sample(pid)
+        if st1 is not None:
+            hz = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
+            info["proc_state"] = st1
+            info["cpu"] = round((t1 - t0) / hz / 0.25, 2)
+        gdb = shutil.which("gdb")
+        if not gdb:
+            info["gdb"] = "missing"
+            return "", info
+        cmd = [gdb, "-q", "-nx", "-batch", "-iex", "set debuginfod enabled off",
+               "-ex", "set pagination off", "-ex", "set width 0",
+               "-ex", "set print frame-arguments none", "-ex", "set print entry-values no",
+               "-p", str(pid)]
+        for i in range(samples):
+            if i:
+                cmd += ["-ex", "detach", "-ex", "shell sleep %g" % gap,
+                        "-ex", "attach %d" % pid]
+            cmd += ["-ex", "echo %s %d\\n" % (classify.SAMPLE_MARK, i),
+                    "-ex", "thread apply all bt 64"]
+        t = time.monotonic()
+        try:
+            p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE, start_new_session=True)
+        except OSError as e:
+            info["gdb"] = "error: %s" % e
+            return "", info
+        try:
+            out, err = p.communicate(timeout=timeout)
+            info["gdb"] = "ok" if p.returncode == 0 else "exit %d" % p.returncode
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            out, err = p.communicate()
+            info["gdb"] = "timeout"
+        info["gdb_s"] = round(time.monotonic() - t, 2)
+        text = out.decode("utf-8", "replace")
+        if classify.SAMPLE_MARK not in text:
+            info["gdb_error"] = err.decode("utf-8", "replace")[-500:]
+            return "", info
+        return text, info
+
     def _hang_probe(self):
-        """Kill a hung compositor, capturing a stack if possible."""
+        """Kill a hung compositor, capturing where it is stuck: gdb stack
+        samples first (hang_capture); if that gave nothing and the build is
+        sanitized, SIGABRT the main thread so ASan prints its stack
+        (handle_abort=1). Then SIGKILL."""
+        self._hang_info = {}
         if self.proc.poll() is not None:
             return
-        if self.sanitized:
-            # handle_abort=1 -> ASan prints a stack of the hung main thread.
+        text, self._hang_info = self.hang_capture()
+        self._hang_text = text
+        if text:
+            with open(os.path.join(self.dir, self.HANG_STACKS), "w") as f:
+                f.write(text)
+        if not classify.parse_hang_samples(text, self.proc.pid) and self.sanitized \
+                and self.proc.poll() is None:
             try:
                 _tgkill(self.proc.pid, self.proc.pid, signal.SIGABRT)
                 self.proc.wait(8)
             except (ProcessLookupError, subprocess.TimeoutExpired):
-                pass
-        elif shutil.which("gdb"):
-            try:
-                r = subprocess.run(["gdb", "-q", "-batch", "-p", str(self.proc.pid),
-                                    "-ex", "bt 30"], capture_output=True, text=True,
-                                   timeout=20)
-                with open(os.path.join(self.dir, "asan.gdb-hang"), "w") as f:
-                    f.write(r.stdout)
-            except (OSError, subprocess.TimeoutExpired):
                 pass
         if self.proc.poll() is None:
             os.killpg(self.proc.pid, signal.SIGKILL)
@@ -384,11 +458,15 @@ class Instance:
         if self._hang:
             self._hang_probe()
             rc = self.proc.returncode
+            text = self._hang_text
             st = classify.classify(self._read_reports(), self._read_log_tail(4 << 20), None,
                                    None, hang=True, ubsan_fatal=self.ubsan_halt,
-                                   rules=self.rules)
+                                   rules=self.rules,
+                                   hang_samples=classify.parse_hang_samples(text, self.proc.pid),
+                                   hang_info=self._hang_info)
             st["exit_code"] = rc if rc is not None and rc >= 0 else None
             st["signal"] = -rc if rc is not None and rc < 0 else None
+            st["hang_stacks"] = text[-65536:]
             self._status = st
             return st
         rc = self.proc.poll()
