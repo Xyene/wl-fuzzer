@@ -1,0 +1,102 @@
+[New LWP 1034587]
+[New LWP 1034581]
+[Thread debugging using libthread_db enabled]
+Using host libthread_db library "/lib/x86_64-linux-gnu/libthread_db.so.1".
+0x00007f0c4514e72e in ?? () from /lib/x86_64-linux-gnu/libc.so.6
+@@wlfz-hang-sample 0
+
+Thread 3 (Thread 0x7f0c415ff6c0 (LWP 1034581) "sway"):
+#0  0x00007f0c484cb5bf in __sanitizer::internal_usleep (useconds=...) at ../../../../src/libsanitizer/sanitizer_common/sanitizer_linux.cpp:519
+#1  0x00007f0c484c3bca in __sanitizer::BackgroundThread (arg=...) at ../../../../src/libsanitizer/sanitizer_common/sanitizer_common_libcdep.cpp:37
+#2  0x00007f0c451468bb in ??? () at /lib/x86_64-linux-gnu/libc.so.6
+#3  0x00007f0c451c45b0 in clone () at /lib/x86_64-linux-gnu/libc.so.6
+
+Thread 2 (Thread 0x7f0c40dfe6c0 (LWP 1034587) "[pango] fontcon"):
+#0  0x00007f0c451c26b9 in syscall () at /lib/x86_64-linux-gnu/libc.so.6
+#1  0x00007f0c45a24484 in g_cond_wait () at /lib/x86_64-linux-gnu/libglib-2.0.so.0
+#2  0x00007f0c459ba77b in ??? () at /lib/x86_64-linux-gnu/libglib-2.0.so.0
+#3  0x00007f0c459bac2b in g_async_queue_pop () at /lib/x86_64-linux-gnu/libglib-2.0.so.0
+#4  0x00007f0c447672a7 in ??? () at /lib/x86_64-linux-gnu/libpangoft2-1.0.so.0
+#5  0x00007f0c45a24b83 in ??? () at /lib/x86_64-linux-gnu/libglib-2.0.so.0
+#6  0x00007f0c484161d6 in asan_thread_start (arg=...) at ../../../../src/libsanitizer/asan/asan_interceptors.cpp:234
+#7  0x00007f0c451468bb in ??? () at /lib/x86_64-linux-gnu/libc.so.6
+#8  0x00007f0c451c45b0 in clone () at /lib/x86_64-linux-gnu/libc.so.6
+
+Thread 1 (Thread 0x7f0c44148b80 (LWP 1034575) "sway"):
+#0  0x00007f0c4514e72e in ??? () at /lib/x86_64-linux-gnu/libc.so.6
+#1  0x00007f0c45143388 in ??? () at /lib/x86_64-linux-gnu/libc.so.6
+#2  0x00007f0c451433cd in ??? () at /lib/x86_64-linux-gnu/libc.so.6
+#3  0x00007f0c451c4a2d in epoll_wait () at /lib/x86_64-linux-gnu/libc.so.6
+#4  0x00007f0c48249cba in wl_event_loop_dispatch (loop=..., timeout=...) at ../sway-src/subprojects/wayland/src/event-loop.c:1017
+#5  0x00007f0c4823d9cc in wl_display_run (display=...) at ../sway-src/subprojects/wayland/src/wayland-server.c:1741
+#6  0x00005557972c2300 in server_run (server=...) at ../sway-src/sway/server.c:828
+#7  0x000055579727aa37 in main (argc=..., argv=...) at ../sway-src/sway/main.c:395
+[Inferior 1 (process 1034575) detached]
+[New LWP 1034587]
+[New LWP 1034581]
+[Thread debugging using libthread_db enabled]
+Using host libthread_db library "/lib/x86_64-linux-gnu/libthread_db.so.1".
+0x00007f0c4514e72e in ?? () from /lib/x86_64-linux-gnu/libc.so.6
+@@wlfz-hang-sample 1
+
+Thread 3 (Thread 0x7f0c415ff6c0 (LWP 1034581) "sway"):
+#0  0x00007f0c484cb5bf in __sanitizer::internal_usleep (useconds=...) at ../../../../src/libsanitizer/sanitizer_common/sanitizer_linux.cpp:519
+#1  0x00007f0c484c3bca in __sanitizer::BackgroundThread (arg=...) at ../../../../src/libsanitizer/sanitizer_common/sanitizer_common_libcdep.cpp:37
+#2  0x00007f0c451468bb in ??? () at /lib/x86_64-linux-gnu/libc.so.6
+#3  0x00007f0c451c45b0 in clone () at /lib/x86_64-linux-gnu/libc.so.6
+
+Thread 2 (Thread 0x7f0c40dfe6c0 (LWP 1034587) "[pango] fontcon"):
+#0  0x00007f0c451c26b9 in syscall () at /lib/x86_64-linux-gnu/libc.so.6
+#1  0x00007f0c45a24484 in g_cond_wait () at /lib/x86_64-linux-gnu/libglib-2.0.so.0
+#2  0x00007f0c459ba77b in ??? () at /lib/x86_64-linux-gnu/libglib-2.0.so.0
+#3  0x00007f0c459bac2b in g_async_queue_pop () at /lib/x86_64-linux-gnu/libglib-2.0.so.0
+#4  0x00007f0c447672a7 in ??? () at /lib/x86_64-linux-gnu/libpangoft2-1.0.so.0
+#5  0x00007f0c45a24b83 in ??? () at /lib/x86_64-linux-gnu/libglib-2.0.so.0
+#6  0x00007f0c484161d6 in asan_thread_start (arg=...) at ../../../../src/libsanitizer/asan/asan_interceptors.cpp:234
+#7  0x00007f0c451468bb in ??? () at /lib/x86_64-linux-gnu/libc.so.6
+#8  0x00007f0c451c45b0 in clone () at /lib/x86_64-linux-gnu/libc.so.6
+
+Thread 1 (Thread 0x7f0c44148b80 (LWP 1034575) "sway"):
+#0  0x00007f0c4514e72e in ??? () at /lib/x86_64-linux-gnu/libc.so.6
+#1  0x00007f0c45143388 in ??? () at /lib/x86_64-linux-gnu/libc.so.6
+#2  0x00007f0c451433cd in ??? () at /lib/x86_64-linux-gnu/libc.so.6
+#3  0x00007f0c451c4a2d in epoll_wait () at /lib/x86_64-linux-gnu/libc.so.6
+#4  0x00007f0c48249cba in wl_event_loop_dispatch (loop=..., timeout=...) at ../sway-src/subprojects/wayland/src/event-loop.c:1017
+#5  0x00007f0c4823d9cc in wl_display_run (display=...) at ../sway-src/subprojects/wayland/src/wayland-server.c:1741
+#6  0x00005557972c2300 in server_run (server=...) at ../sway-src/sway/server.c:828
+#7  0x000055579727aa37 in main (argc=..., argv=...) at ../sway-src/sway/main.c:395
+[Inferior 1 (process 1034575) detached]
+[New LWP 1034587]
+[New LWP 1034581]
+[Thread debugging using libthread_db enabled]
+Using host libthread_db library "/lib/x86_64-linux-gnu/libthread_db.so.1".
+0x00007f0c4514e72e in ?? () from /lib/x86_64-linux-gnu/libc.so.6
+@@wlfz-hang-sample 2
+
+Thread 3 (Thread 0x7f0c415ff6c0 (LWP 1034581) "sway"):
+#0  0x00007f0c484cb5bf in __sanitizer::internal_usleep (useconds=...) at ../../../../src/libsanitizer/sanitizer_common/sanitizer_linux.cpp:519
+#1  0x00007f0c484c3bca in __sanitizer::BackgroundThread (arg=...) at ../../../../src/libsanitizer/sanitizer_common/sanitizer_common_libcdep.cpp:37
+#2  0x00007f0c451468bb in ??? () at /lib/x86_64-linux-gnu/libc.so.6
+#3  0x00007f0c451c45b0 in clone () at /lib/x86_64-linux-gnu/libc.so.6
+
+Thread 2 (Thread 0x7f0c40dfe6c0 (LWP 1034587) "[pango] fontcon"):
+#0  0x00007f0c451c26b9 in syscall () at /lib/x86_64-linux-gnu/libc.so.6
+#1  0x00007f0c45a24484 in g_cond_wait () at /lib/x86_64-linux-gnu/libglib-2.0.so.0
+#2  0x00007f0c459ba77b in ??? () at /lib/x86_64-linux-gnu/libglib-2.0.so.0
+#3  0x00007f0c459bac2b in g_async_queue_pop () at /lib/x86_64-linux-gnu/libglib-2.0.so.0
+#4  0x00007f0c447672a7 in ??? () at /lib/x86_64-linux-gnu/libpangoft2-1.0.so.0
+#5  0x00007f0c45a24b83 in ??? () at /lib/x86_64-linux-gnu/libglib-2.0.so.0
+#6  0x00007f0c484161d6 in asan_thread_start (arg=...) at ../../../../src/libsanitizer/asan/asan_interceptors.cpp:234
+#7  0x00007f0c451468bb in ??? () at /lib/x86_64-linux-gnu/libc.so.6
+#8  0x00007f0c451c45b0 in clone () at /lib/x86_64-linux-gnu/libc.so.6
+
+Thread 1 (Thread 0x7f0c44148b80 (LWP 1034575) "sway"):
+#0  0x00007f0c4514e72e in ??? () at /lib/x86_64-linux-gnu/libc.so.6
+#1  0x00007f0c45143388 in ??? () at /lib/x86_64-linux-gnu/libc.so.6
+#2  0x00007f0c451433cd in ??? () at /lib/x86_64-linux-gnu/libc.so.6
+#3  0x00007f0c451c4a2d in epoll_wait () at /lib/x86_64-linux-gnu/libc.so.6
+#4  0x00007f0c48249cba in wl_event_loop_dispatch (loop=..., timeout=...) at ../sway-src/subprojects/wayland/src/event-loop.c:1017
+#5  0x00007f0c4823d9cc in wl_display_run (display=...) at ../sway-src/subprojects/wayland/src/wayland-server.c:1741
+#6  0x00005557972c2300 in server_run (server=...) at ../sway-src/sway/server.c:828
+#7  0x000055579727aa37 in main (argc=..., argv=...) at ../sway-src/sway/main.c:395
+[Inferior 1 (process 1034575) detached]

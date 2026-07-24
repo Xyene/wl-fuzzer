@@ -1,0 +1,31 @@
+=================================================================
+==1034815==ERROR: AddressSanitizer: ABRT on unknown address 0x03e8000fc93a (pc 0x7fea7c2a83b5 bp 0x7ffc7b49a280 sp 0x7ffc7b49a040 T0)
+    #0 0x7fea7c2a83b5 in wl_resource_post_event ../sway-src/subprojects/wayland/src/wayland-server.c:269
+    #1 0x7fea7ab26ff6 in xdg_popup_send_popup_done subprojects/wlroots/protocol/xdg-shell-protocol.h:2373
+    #2 0x7fea7ab26ff6 in xdg_popup_grab_end ../sway-src/subprojects/wlroots/types/xdg_shell/wlr_xdg_popup.c:44
+    #3 0x7fea7ab27cd1 in xdg_pointer_grab_button ../sway-src/subprojects/wlroots/types/xdg_shell/wlr_xdg_popup.c:78
+    #4 0x7fea7ab27cd1 in xdg_pointer_grab_button ../sway-src/subprojects/wlroots/types/xdg_shell/wlr_xdg_popup.c:71
+    #5 0x7fea7ab044b1 in wlr_seat_pointer_notify_button ../sway-src/subprojects/wlroots/types/seat/wlr_seat_pointer.c:513
+    #6 0x558c31f34886 in seat_pointer_notify_button ../sway-src/sway/input/seat.c:1533
+    #7 0x558c31f4871c in handle_button ../sway-src/sway/input/seatop_down.c:151
+    #8 0x558c31f3525f in seatop_button ../sway-src/sway/input/seat.c:1571
+    #9 0x7fea7c2ae71a in wl_signal_emit_mutable ../sway-src/subprojects/wayland/src/wayland-server.c:2576
+    #10 0x7fea7c2ae71a in wl_signal_emit_mutable ../sway-src/subprojects/wayland/src/wayland-server.c:2576
+    #11 0x7fea7abe15f3 in wlr_pointer_finish ../sway-src/subprojects/wlroots/types/wlr_pointer.c:49
+    #12 0x7fea7ac0b05b in virtual_pointer_destroy_resource ../sway-src/subprojects/wlroots/types/wlr_virtual_pointer_v1.c:197
+    #13 0x7fea7c2b0b16 in remove_and_destroy_resource ../sway-src/subprojects/wayland/src/wayland-server.c:811
+    #14 0x7fea7c2d2f2f in for_each_helper ../sway-src/subprojects/wayland/src/wayland-util.c:435
+    #15 0x7fea7c2d4500 in wl_map_for_each ../sway-src/subprojects/wayland/src/wayland-util.c:449
+    #16 0x7fea7c2b1191 in wl_client_destroy ../sway-src/subprojects/wayland/src/wayland-server.c:1029
+    #17 0x7fea7c2b24f7 in destroy_client_with_error ../sway-src/subprojects/wayland/src/wayland-server.c:362
+    #18 0x7fea7c2b24f7 in wl_client_connection_data ../sway-src/subprojects/wayland/src/wayland-server.c:514
+    #19 0x7fea7c2be75e in wl_event_loop_dispatch ../sway-src/subprojects/wayland/src/event-loop.c:1059
+    #20 0x7fea7c2b19cb in wl_display_run ../sway-src/subprojects/wayland/src/wayland-server.c:1741
+    #21 0x558c31e75a36 in main ../sway-src/sway/main.c:395
+    #22 0x7fea79108ca7  (/lib/x86_64-linux-gnu/libc.so.6+0x29ca7) (BuildId: 93f70d1a8ae34f8e63c223f1500327fbd717f871)
+    #23 0x7fea79108d64 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x29d64) (BuildId: 93f70d1a8ae34f8e63c223f1500327fbd717f871)
+    #24 0x558c31e78c40 in _start (/opt/sway/bin/sway+0x355c40) (BuildId: 2d95c4399cc200e62f2140dc89f235d1d7a2acbf)
+
+AddressSanitizer can not provide additional info.
+SUMMARY: AddressSanitizer: ABRT ../sway-src/subprojects/wayland/src/wayland-server.c:269 in wl_resource_post_event
+==1034815==ABORTING
