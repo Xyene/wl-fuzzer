@@ -44,6 +44,7 @@ import backend as backend_mod
 from reqstats import ReqStats, merge as rq_merge, atomic_json
 import targets
 from harness.targetspec import TargetSpec
+from harness.classify import hang_stack_sig
 
 PROTOCOLS = os.path.join(REPO, "client", "build", "protocols.json")
 REPRO_PY = os.path.join(REPO, "harness", "repro.py")
@@ -153,11 +154,25 @@ def sig_hash_of(stack_sig, summary=None):
     return hashlib.sha1(key.encode()).hexdigest()[:12]
 
 
+def hang_key(stack_sig):
+    """Hang bucket id for a hang with a stack (record_hang and --known).
+    Prefixed with the kind, so a hang and a crash in the same frames never
+    share an entry in seen_sigs / hits."""
+    return hashlib.sha1(("hang|" + stack_sig).encode()).hexdigest()[:12]
+
+
+def prog_sha(prog):
+    """Bucket id of a hang without a usable stack: the program itself."""
+    return hashlib.sha1(prog.serialize().encode()).hexdigest()[:12]
+
+
 def load_known(dirs):
-    """--known DIR...: DIR is a crashes/ dir (*/repro.json) or a ubsan/ dir
-    (*/site.json) from earlier runs. Returns (crash_hashes, ubsan_keys, info).
-    Only confirmed crash buckets are preloaded. Unreadable / half-written
-    entries are skipped (a live campaign may be writing them)."""
+    """--known DIR...: DIR is a crashes/ or hangs/ dir (*/repro.json) or a
+    ubsan/ dir (*/site.json) from earlier runs. Returns (bucket_keys,
+    ubsan_keys, info). Only confirmed crash buckets and confirmed hang
+    buckets with a stack_sig are preloaded (a hang keyed by its program
+    cannot match another program). Unreadable / half-written entries are
+    skipped (a live campaign may be writing them)."""
     crash, ub = set(), set()
     info = {"dirs": list(dirs or []), "confirmed": 0, "unconfirmed_skipped": 0,
             "unreadable": 0, "name_mismatch": [], "ubsan_sites": 0}
@@ -178,7 +193,14 @@ def load_known(dirs):
                 if r.get("confirmed") is not True:
                     info["unconfirmed_skipped"] += 1
                     continue
-                h = sig_hash_of(r.get("stack_sig") or "", r.get("summary"))
+                if r.get("kind") == "hang":
+                    hs = hang_stack_sig(r)
+                    if not hs:
+                        info["hang_nosig_skipped"] = info.get("hang_nosig_skipped", 0) + 1
+                        continue
+                    h = hang_key(hs)
+                else:
+                    h = sig_hash_of(r.get("stack_sig") or "", r.get("summary"))
                 if h != name:
                     info["name_mismatch"].append([name, h])
                     crash.add(name)          # be generous: dir name is a bucket too
@@ -619,37 +641,92 @@ class Worker:
     def handle_finding(self, prog, rc, state, status):
         is_hang = (state == "hang") or (rc == 5) or (status and status.get("kind") == "hang")
         if is_hang and not (status and status.get("kind") not in ("hang", None)):
-            self.record_hang(prog)
+            self.record_hang(prog, status)
             return
         if not status:
             return
         self.record_crash(prog, status)
 
-    def record_hang(self, prog):
+    def record_hang(self, prog, status=None):
+        """A hang is bucketed by where the compositor is stuck: its status
+        stack_sig (harness hang capture), deduped like crashes. Without a
+        usable stack (client timeout with the compositor still answering,
+        no gdb, a busy compositor) the bucket is the program's sha1."""
         os.makedirs(self.hang_dir, exist_ok=True)
-        h = hashlib.sha1(prog.serialize().encode()).hexdigest()[:12]
-        d = os.path.join(self.hang_dir, h)
-        if os.path.exists(d):
-            return
-        self.sh.bump(hangs=1)
-        os.makedirs(os.path.join(d, "programs"), exist_ok=True)
-        # persist the program + context immediately; then confirm with one cold
-        # re-run (case alone) the same way crashes are confirmed.
-        confirmed = self.hangs_alone(prog)
-        progs = [prog] if confirmed else (self.history[-self.last_k:] or [prog])
-        for i, p in enumerate(progs):
-            with open(os.path.join(d, "programs", "%03d.wlfz" % i), "w") as f:
-                f.write(p.serialize())
-        with open(os.path.join(d, "repro.json"), "w") as f:
-            json.dump({"kind": "hang", "build": self.build, "confirmed": confirmed,
-                       "target_spec": json.loads(current_spec().to_json()),
-                       "ubsan_nonfatal": bool(self.ubsan_nonfatal),
-                       "programs": ["programs/%03d.wlfz" % i for i in range(len(progs))]},
-                      f, indent=2)
-        self._write_run_sh(d, len(progs))
+        sig = hang_stack_sig(status)
+        psha = prog_sha(prog)
+        if sig:
+            key = hang_key(sig)
+            with self.sh.vlock:
+                self.sh.hits[key] = self.sh.hits.get(key, 0) + 1
+                st = self.sh.seen_sigs.get(key)
+                if st == "confirmed":
+                    return
+                attempts = (st or 0)
+                if attempts >= 3:
+                    return
+                self.sh.seen_sigs[key] = attempts + 1
+                first_time = (attempts == 0)
+            if first_time:
+                self.sh.bump(hangs=1)
+        else:
+            key = psha
+            try:
+                os.makedirs(os.path.join(self.hang_dir, key))
+            except FileExistsError:
+                return
+            self.sh.bump(hangs=1)
+        d = os.path.join(self.hang_dir, key)
+        history = list(self.history)
+        status = status or {}
+
+        def write_meta(progs, confirmed, confirm_status=None):
+            self._write_programs(d, progs)
+            repro = {"kind": "hang", "build": self.build, "confirmed": confirmed,
+                     "target_spec": json.loads(current_spec().to_json()),
+                     "ubsan_nonfatal": bool(self.ubsan_nonfatal),
+                     "programs": ["programs/%03d.wlfz" % i for i in range(len(progs))],
+                     "stack_sig": sig or "", "bucket_key": "stack" if sig else "program",
+                     "program_sha": psha,
+                     "summary": status.get("summary") or
+                     "client timed out; compositor still answering",
+                     "hang": status.get("hang")}
+            if confirm_status is not None:
+                repro["confirm_stack_sig"] = confirm_status.get("stack_sig")
+            with open(os.path.join(d, "repro.json"), "w") as f:
+                json.dump(repro, f, indent=2)
+            stacks = status.get("hang_stacks") or ""
+            if stacks:
+                with open(os.path.join(d, "hang-stacks.txt"), "w") as f:
+                    f.write(stacks)
+            hang = status.get("hang") or {}
+            with open(os.path.join(d, "report.txt"), "w") as f:
+                f.write("stack_sig: %s\nkind: hang\nconfirmed: %s\nhang type: %s  "
+                        "cpu: %s  samples: %s  source: %s\n\n--- hot path ---\n%s\n"
+                        "\n--- stacks ---\n%s\n\n%s\n--- log tail ---\n%s\n" % (
+                            sig or "(none: bucketed by program %s)" % psha, confirmed,
+                            hang.get("type"), hang.get("cpu"), hang.get("samples"),
+                            hang.get("source"), "\n".join(hang.get("frames") or []),
+                            stacks, status.get("report", ""), status.get("log_tail", "")))
+            self._write_run_sh(d, len(progs))
+
+        # persist the context immediately; then confirm with one cold re-run
+        # of the case alone, the same way crashes are confirmed.
+        write_meta(history[-self.last_k:] or [prog], False)
+        confirmed, st2 = self.hangs_alone(prog)
+        if sig and confirmed:
+            confirmed = hang_stack_sig(st2) == sig
+        if sig and confirmed:
+            with self.sh.vlock:
+                self.sh.seen_sigs[key] = "confirmed"
+        if confirmed:
+            write_meta([prog], True, st2)
+        elif st2 is not None:
+            write_meta(history[-self.last_k:] or [prog], False, st2)
 
     def hangs_alone(self, prog):
-        """Cold-boot re-run: does this program alone hang/timeout again?"""
+        """Cold-boot re-run: does this program alone hang/timeout again?
+        Returns (hung, status of the re-run or None)."""
         try:
             self.boot(calibrate=False)
             pp = os.path.join(self.work, "hang.wlfz")
@@ -657,9 +734,10 @@ class Worker:
                 f.write(prog.serialize())
             rc, _ = self.bk.run_client([pp], os.path.join(self.work, "hang.jsonl"), timeout=12)
             state = self.bk.settle()
+            status = self.bk.status() if state != "ok" else None
         except Exception:
-            return False
-        return state == "hang" or rc == 5
+            return False, None
+        return state == "hang" or rc == 5, status
 
     def record_crash(self, prog, status):
         sig = status.get("stack_sig") or ""
@@ -914,12 +992,15 @@ def cmd_run(args):
             p.join(timeout=5)
         write_stats(stats_path, shared, workers, args, final=True)
         write_periodic(out, shared, workers)
-        # stamp final occurrence counts into each crash dir's repro.json
-        cdir = os.path.join(out, "crashes")
-        if os.path.isdir(cdir):
+        # stamp final occurrence counts into each crash dir's (and each
+        # stack-keyed hang dir's) repro.json
+        for sub in ("crashes", "hangs"):
+            cdir = os.path.join(out, sub)
+            if not os.path.isdir(cdir):
+                continue
             for name in os.listdir(cdir):
                 rj = os.path.join(cdir, name, "repro.json")
-                if os.path.exists(rj):
+                if os.path.exists(rj) and (sub == "crashes" or name in shared.hits):
                     try:
                         r = json.load(open(rj))
                         r["hits"] = shared.hits.get(name, 1)
@@ -934,7 +1015,8 @@ def cmd_run(args):
                       "ubsan_sites": c.get("ubsan_sites", 0),
                       "known_hits": sum(v for k, v in dict(shared.hits).items()
                                         if shared.seen_sigs.get(k) == "confirmed"
-                                        and not os.path.isdir(os.path.join(out, "crashes", k))),
+                                        and not os.path.isdir(os.path.join(out, "crashes", k))
+                                        and not os.path.isdir(os.path.join(out, "hangs", k))),
                       "rng_seed": args.rng_seed}, indent=2))
     if died:
         sys.stderr.write("[engine] %d worker(s) died with an exception\n" % died)
@@ -1390,7 +1472,7 @@ def main():
     r.add_argument("--rng-seed", dest="rng_seed", type=int, default=None,
                    help="worker w uses Random(seed + w); default from os.urandom")
     r.add_argument("--known", action="append", default=[], metavar="DIR",
-                   help="crashes/ (or ubsan/) dir of an earlier run; its confirmed "
+                   help="crashes/, hangs/ or ubsan/ dir of an earlier run; its confirmed "
                         "buckets are counted in hits.json but never re-recorded (repeatable)")
     r.add_argument("--ubsan-nonfatal", dest="ubsan_nonfatal", action="store_true",
                    help="UBSan halt_on_error=0; record UBSan sites under <out>/ubsan/")
