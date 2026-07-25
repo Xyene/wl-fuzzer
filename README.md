@@ -141,7 +141,20 @@ engine/fuzz.py run --target sway --build asan --workers 4 --out out/run1
 
 Crashes land in `out/run1/crashes/<bucket>/`: the minimized programs
 (`programs/*.wlfz`), `report.txt` with the sanitizer report, and a `run.sh`
-that replays them through `harness/repro.py`.
+that replays them through `harness/repro.py`. A crash bucket is the sha1 of
+its `stack_sig` (the top frames of the compositor's own code).
+
+Hangs land in `out/run1/hangs/<bucket>/`. When the compositor stops
+answering, the harness samples its stack with gdb before killing it
+([harness/README.md](harness/README.md#hangs)), and the bucket is the
+sha1 of `"hang|" + stack_sig`, so programs stuck in the same place share
+one bucket, counted in `hits` like crashes. `repro.json` keeps the
+`stack_sig`, the hang `type` (loop, blocked, idle, ...), the program's
+own sha1 (`program_sha`) and the re-run's sig (`confirm_stack_sig`);
+`hang-stacks.txt` and `report.txt` have the raw samples. A hang without
+a usable stack (the client timed out but the compositor still answers,
+no gdb, or a compositor busy with no common stuck point) is bucketed by
+the program's sha1 instead (`"bucket_key": "program"`).
 `repro_c/wlfz2c.py` turns a program into a standalone C reproducer that needs
 only libwayland-client.
 

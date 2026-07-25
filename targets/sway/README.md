@@ -100,6 +100,16 @@ shim still receives every callback.
 
 - `tests/test_classify.py`: classification with sway's rules on recorded
   reports (no compositor).
+- `tests/test_hang_classify.py`: hang stack signatures on gdb and ASan
+  hang captures recorded from the campaign fix build (no compositor).
+- `tests/test_hang_live.py [--build B | --root P] [--loop-root P] [--engine]`:
+  a SIGSTOPped sway (the `client/test.sh` "hung compositor -> exit 5"
+  case) gets `stack_sig` `server_run|main`, type `stopped`; with a wlroots
+  b79e7f2 build as `--loop-root`, `tests/data/hang_popup_double_grab.wlfz`
+  spins in `xdg_popup_grab_end` and `repro.py` reports
+  `xdg_popup_send_popup_done|xdg_popup_grab_end|xdg_pointer_grab_button`,
+  type `loop`; `--engine` checks that two programs with that hang make one
+  engine hang bucket.
 - `tests/selftest.py ubsan|classify|kinds|seeds|coverage|perf|repro [--build B]`:
   harness checks against real builds.
 - `tests/test_ubsan_live.py CRASHES_DIR`: non-fatal UBSan on the asan build,

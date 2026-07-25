@@ -63,15 +63,59 @@ UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1:log_path=<dir>/asan:abort_on_er
 stderr. Precedence: `hang` (settle timed out) > `asan` (any
 `ERROR: AddressSanitizer` except ABRT; incl. SEGV, rss-limit) > `ubsan`
 (`runtime error:`) > `assert` (ASan ABRT report, `Assertion ... failed`, a
-target abort pattern, or SIGABRT) > `signal` > `exit`. For a hang the harness
-sends SIGABRT to the main thread (tgkill) so ASan prints where it is stuck
-(unsanitized: `gdb -batch -p PID -ex bt`), then SIGKILLs it.
+target abort pattern, or SIGABRT) > `signal` > `exit`. A hang is captured
+before the compositor is killed (see "Hangs" below).
 
 `stack_sig` = the first 3 frames of the first stack that are the compositor's
 own code, with `.isra/.constprop/.part/.cold` suffixes stripped; fallback:
 top 3 non-sanitizer frames, else `"<kind>:<summary prefix>"`. "Own code" is
 the target's `Rules.ours` regex over frame locations (default: any location
 not in libc, the sanitizers, libwayland, libxkbcommon, libdrm or pixman).
+
+### Hangs
+
+`settle()` says `hang` when the liveness probe gets no answer in time and
+the process does not exit within 3 s more. The first `status()` call then
+captures where the compositor is stuck, and SIGKILLs it:
+
+1. `/proc/PID/stat` twice, 0.25 s apart: the process state and its CPU use
+   (no ptrace needed).
+2. If `gdb` is on `PATH`: one `gdb -batch` session takes 3 samples of
+   `thread apply all bt` (attach, bt, detach, 0.3 s running, re-attach;
+   symbols load once), bounded by 30 s. About 1.5-4 s on the sway asan
+   build. The raw output, one `@@wlfz-hang-sample N` line per sample, is
+   the status's `hang_stacks` and `<dir>/hang-stacks.txt`.
+3. Only if gdb is missing or gave no stack, and the build is sanitized:
+   SIGABRT to the main thread (tgkill), so ASan (`handle_abort=1`) prints
+   one stack.
+
+`stack_sig` of a hang comes only from that capture, never from an earlier
+report in the log, and uses the crash rule above on the **hot path**: the
+main thread's frames (LWP == pid) shared by at least 60% of the samples,
+followed from `main` inwards. A loop spends its time in different callees
+from sample to sample; the hot path ends in the loop (and in a callee only
+if most samples are in it), so one stuck place gives one sig. Requiring
+all samples instead splits the `xdg_popup_grab_end` loop of the sway
+campaign into two sigs; any single sample does too (see
+`targets/sway/tests/test_hang_classify.py`).
+
+`status()["hang"]`: `source` (`gdb`, `sigabrt` or null), `samples`,
+`frames` (the hot path), `proc_state`, `cpu` (CPU seconds per second),
+`gdb`, `gdb_s`, `shallow` (no frame of the compositor's own code inside
+the innermost `Rules.idle_funcs` frame, default `wl_event_loop_dispatch`
+and `wl_display_run`), and `type`:
+
+| type | meaning | stack_sig |
+|---|---|---|
+| `loop` | CPU busy, same code in the samples | hot path |
+| `blocked` | no CPU, same code (deadlock, blocking call) | hot path |
+| `stopped` | process state T (SIGSTOP, a tracer) | hot path, e.g. `server_run\|main` |
+| `idle` | in the event loop, no CPU, not answering | hot path, e.g. `server_run\|main` |
+| `busy` | CPU busy, samples share only the event loop: slow, not stuck | `hang:<summary>` |
+| `unknown` | no stack | `hang:<summary>` |
+
+`classify.hang_stack_sig(status)` returns the sig of a hang that has a
+stack, else None (the `hang:` fallback).
 
 ### Non-fatal UBSan (`ubsan_halt=False`; engine `--ubsan-nonfatal`)
 
