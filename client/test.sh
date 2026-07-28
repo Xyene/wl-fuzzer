@@ -43,6 +43,11 @@ printf 'connect c0\nfrobnicate c0\n' > $OUT/bad.wlfz
 $BIN --result $OUT/bad.jsonl $OUT/bad.wlfz examples/xdg_toplevel_shm.wlfz 2>/dev/null; rc=$?
 step $([ $rc = 2 ] && [ $(wc -l < $OUT/bad.jsonl) = 2 ] && grep -q '"parse_error": "line 2' $OUT/bad.jsonl && echo 0 || echo 1) "parse error -> exit 2 (got $rc)"
 
+# 3b. "ipc" (old name of ctl) parses: no parse error, the connect fails
+printf 'connect c0\nipc "nop wlfz"\n' > $OUT/ipc.wlfz
+WAYLAND_DISPLAY=wayland-nonexistent $BIN --result $OUT/ipc.jsonl $OUT/ipc.wlfz 2>/dev/null; rc=$?
+step $([ $rc = 3 ] && grep -q '"connect_failed": true' $OUT/ipc.jsonl && ! grep -q '"parse_error": "' $OUT/ipc.jsonl && echo 0 || echo 1) "ipc alias parses (got $rc)"
+
 # 4. compositor gone -> exit 3
 WAYLAND_DISPLAY=wayland-nonexistent $BIN --result $OUT/nc.jsonl examples/xdg_toplevel_shm.wlfz 2>/dev/null; rc=$?
 step $([ $rc = 3 ] && grep -q '"connect_failed": true' $OUT/nc.jsonl && echo 0 || echo 1) "connect failure -> exit 3 (got $rc)"

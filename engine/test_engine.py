@@ -40,6 +40,12 @@ for i, s in enumerate(SAMPLES):
     p = Program.parse(s)
     check("roundtrip[%d]" % i, p.serialize() == s)
 
+# old op name "ipc" (earlier campaigns) parses as ctl, text kept
+p = Program.parse('connect c0\nipc "workspace 2"\n')
+check("ipc_alias_kind", p.lines[1].kind == "ctl" and p.lines[1].fields == ['"workspace 2"'])
+check("ipc_alias_roundtrip", p.serialize() == 'connect c0\nipc "workspace 2"\n')
+check("ipc_alias_strict", Program.parse('ipc "kill"\n', strict=True).lines[0].kind == "ctl")
+
 # tokenizer keeps quoted spaces
 check("tok_quoted", tokenize('req x.set_title s:"a b c"') == ['req', 'x.set_title', 's:"a b c"'])
 check("quote_unquote", unquote(quote('a"b\nc')) == 'a"b\nc')
