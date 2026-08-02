@@ -1,0 +1,2259 @@
+diff -ruN a/include/sway/commands.h b/include/sway/commands.h
+--- a/include/sway/commands.h	2026-12-02 01:32:18
++++ b/include/sway/commands.h	2026-12-02 01:32:18
+@@ -185,6 +185,7 @@
+ sway_cmd cmd_swaybg_command;
+ sway_cmd cmd_swaynag_command;
+ sway_cmd cmd_swap;
++sway_cmd cmd_synth;
+ sway_cmd cmd_tiling_drag;
+ sway_cmd cmd_tiling_drag_threshold;
+ sway_cmd cmd_title_align;
+diff -ruN a/sway/commands/synth.c b/sway/commands/synth.c
+--- a/sway/commands/synth.c	1969-12-31 19:00:00
++++ b/sway/commands/synth.c	2026-12-02 01:53:52
+@@ -0,0 +1,2222 @@
++/*
++ * synth: synthetic input devices, for fuzzing only (wl-fuzzer).
++ *
++ * `synth ...` creates real (non-virtual) wlroots input devices, announces
++ * them on the backend's new_input signal like a backend does, and drives
++ * them with the event sequences a libinput device produces: keyboard,
++ * pointer (motion, buttons, axis, swipe/pinch/hold gestures), touch, tablet
++ * tool + pad, and lid / tablet-mode switches.
++ *
++ * Each command is checked against the device state (no release of an
++ * unpressed key, no second touch down on an active id, one tablet tool in
++ * proximity at a time, ...) and its target positions are resolved against
++ * the tree when the command runs. Nothing is emitted from inside command
++ * execution: the resulting events are queued and emitted from an idle
++ * callback, i.e. from the event loop, like real input. A failing command
++ * queues nothing.
++ *
++ * Positions: "X Y" in layout coordinates, or one of
++ *   @cursor
++ *   @focused[:R]  @view:N[:R]  @con:N[:R]  @tab:N[:R]
++ *   @ws[:B]  @output:N[:B]
++ * with R = center | content | title | border:left|right|top|bottom |
++ * corner:tl|tr|bl|br (container, default center; @tab defaults to title)
++ * and B = center | tl | tr | bl | br | left | right | top | bottom (a box).
++ * N is taken modulo the number of candidates (views / containers on the
++ * visible workspaces in tree order, siblings of the nearest tabbed or
++ * stacked ancestor of the focused container, outputs). Container geometry is
++ * the pending state, which is what sway's own edge and title tests use. The
++ * second position of a drag may be "by DX DY", relative to the first.
++ */
++#include <limits.h>
++#include <math.h>
++#include <stdarg.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++#include <libevdev/libevdev.h>
++#include <linux/input-event-codes.h>
++#include <wayland-server-core.h>
++#include <wlr/interfaces/wlr_keyboard.h>
++#include <wlr/interfaces/wlr_pointer.h>
++#include <wlr/interfaces/wlr_switch.h>
++#include <wlr/interfaces/wlr_tablet_pad.h>
++#include <wlr/interfaces/wlr_tablet_tool.h>
++#include <wlr/interfaces/wlr_touch.h>
++#include <wlr/types/wlr_cursor.h>
++#include <wlr/types/wlr_output_layout.h>
++#include "log.h"
++#include "sway/commands.h"
++#include "sway/config.h"
++#include "sway/input/cursor.h"
++#include "sway/input/input-manager.h"
++#include "sway/input/seat.h"
++#include "sway/output.h"
++#include "sway/server.h"
++#include "sway/tree/container.h"
++#include "sway/tree/root.h"
++#include "sway/tree/workspace.h"
++
++enum sy_kind {
++	SY_KBD, SY_PTR, SY_TOUCH, SY_TABLET, SY_PAD, SY_LID, SY_TMODE, SY_KIND_N,
++};
++
++#define SY_SLOTS 2
++#define SY_MAX_KEYS 16
++#define SY_MAX_BTNS 8
++#define SY_TOUCH_IDS 10
++#define SY_TOOLS 8
++#define SY_PAD_BUTTONS 4
++#define SY_PAD_MODES 2
++#define SY_STEPS 6
++
++static const struct {
++	const char *name;
++	int slots;
++} sy_kinds[SY_KIND_N] = {
++	[SY_KBD] = { "kbd", 2 },
++	[SY_PTR] = { "ptr", 2 },
++	[SY_TOUCH] = { "touch", 2 },
++	[SY_TABLET] = { "tablet", 1 },
++	[SY_PAD] = { "pad", 1 },
++	[SY_LID] = { "lid", 1 },
++	[SY_TMODE] = { "tabletmode", 1 },
++};
++
++/* tool index = enum wlr_tablet_tool_type - 1 */
++static const char *const sy_tool_names[SY_TOOLS] = {
++	"pen", "eraser", "brush", "pencil", "airbrush", "mouse", "lens", "totem",
++};
++/* tools without a serial: libinput forgets (destroys) them on proximity out */
++static const bool sy_tool_nonunique[SY_TOOLS] = {
++	false, true, false, false, false, true, false, true,
++};
++static const uint32_t sy_tool_buttons[] = { BTN_STYLUS, BTN_STYLUS2, BTN_STYLUS3 };
++
++enum sy_gesture { G_NONE, G_SWIPE, G_PINCH, G_HOLD };
++
++/* ---- state as of the end of the queue (plain data, copied per command) */
++
++struct sy_tool_state {
++	bool exists, in, down;
++	uint32_t buttons; // bit i: sy_tool_buttons[i]
++};
++
++struct sy_dev_state {
++	bool exists;
++	uint32_t keys[SY_MAX_KEYS];
++	int nkeys;
++	uint32_t btns[SY_MAX_BTNS];
++	int nbtns;
++	enum sy_gesture gesture;
++	uint32_t fingers;
++	bool touch[SY_TOUCH_IDS];
++	struct sy_tool_state tools[SY_TOOLS];
++	uint32_t pad_btns;
++	unsigned int pad_mode;
++	bool on;
++};
++
++struct sy_state {
++	struct sy_dev_state dev[SY_KIND_N][SY_SLOTS];
++};
++
++/* ---- queued events */
++
++enum sy_op {
++	OP_ADD, OP_FINISH,
++	OP_KEY,
++	OP_PTR_TO, OP_PTR_ABS, OP_PTR_REL, OP_PTR_BUTTON, OP_PTR_AXIS,
++	OP_SWIPE_BEGIN, OP_SWIPE_UPDATE, OP_SWIPE_END,
++	OP_PINCH_BEGIN, OP_PINCH_UPDATE, OP_PINCH_END,
++	OP_HOLD_BEGIN, OP_HOLD_END,
++	OP_TOUCH_DOWN, OP_TOUCH_MOTION, OP_TOUCH_UP, OP_TOUCH_CANCEL, OP_TOUCH_FRAME,
++	OP_TOOL_PROX, OP_TOOL_AXIS, OP_TOOL_TIP, OP_TOOL_BUTTON, OP_TOOL_DESTROY,
++	OP_PAD_BUTTON, OP_PAD_RING, OP_PAD_STRIP,
++	OP_SWITCH,
++};
++
++struct sy_action {
++	struct wl_list link;
++	enum sy_op op;
++	enum sy_kind kind;
++	int slot;
++	int tool;
++	uint32_t code;
++	int32_t id;
++	bool flag;
++	double x, y; // layout coordinates or deltas
++	double v[4];
++	uint32_t mask;
++	char *output_name;
++};
++
++/* ---- live devices (exist between OP_ADD and OP_FINISH) */
++
++struct sy_live {
++	enum sy_kind kind;
++	int slot;
++	union {
++		struct wlr_keyboard kbd;
++		struct wlr_pointer ptr;
++		struct wlr_touch touch;
++		struct wlr_tablet tablet;
++		struct wlr_tablet_pad pad;
++		struct wlr_switch sw;
++	} u;
++	struct wlr_tablet_tool *tools[SY_TOOLS];
++	double tool_x[SY_TOOLS], tool_y[SY_TOOLS]; // last normalized position
++	struct wlr_tablet_pad_group *group;
++};
++
++static struct sy_state sy_state;
++static struct sy_live *sy_live[SY_KIND_N][SY_SLOTS];
++static struct wl_list sy_queue;
++static struct wl_event_source *sy_idle;
++static struct wl_listener sy_backend_destroy;
++static bool sy_inited;
++static uint32_t sy_last_msec;
++
++static const struct wlr_keyboard_impl sy_kbd_impl = { .name = "wlfz-synth-keyboard" };
++static const struct wlr_pointer_impl sy_ptr_impl = { .name = "wlfz-synth-pointer" };
++static const struct wlr_touch_impl sy_touch_impl = { .name = "wlfz-synth-touch" };
++static const struct wlr_tablet_impl sy_tablet_impl = { .name = "wlfz-synth-tablet" };
++static const struct wlr_tablet_pad_impl sy_pad_impl = { .name = "wlfz-synth-pad" };
++static const struct wlr_switch_impl sy_switch_impl = { .name = "wlfz-synth-switch" };
++
++/* ======================================================================
++ * emission (idle callback)
++ * ==================================================================== */
++
++static uint32_t sy_time(void) {
++	struct timespec ts;
++	clock_gettime(CLOCK_MONOTONIC, &ts);
++	uint32_t now = (uint32_t)(ts.tv_sec * 1000 + ts.tv_nsec / 1000000);
++	// strictly increasing, a few ms apart, like a real event stream
++	if ((int32_t)(now - sy_last_msec) < 8) {
++		now = sy_last_msec + 8;
++	}
++	sy_last_msec = now;
++	return now;
++}
++
++static struct wlr_input_device *sy_base(struct sy_live *l) {
++	switch (l->kind) {
++	case SY_KBD:
++		return &l->u.kbd.base;
++	case SY_PTR:
++		return &l->u.ptr.base;
++	case SY_TOUCH:
++		return &l->u.touch.base;
++	case SY_TABLET:
++		return &l->u.tablet.base;
++	case SY_PAD:
++		return &l->u.pad.base;
++	case SY_LID:
++	case SY_TMODE:
++	case SY_KIND_N:
++		break;
++	}
++	return &l->u.sw.base;
++}
++
++static struct wlr_cursor *sy_cursor_for(struct wlr_input_device *dev) {
++	struct sway_seat *seat;
++	wl_list_for_each(seat, &server.input->seats, link) {
++		struct sway_seat_device *sd;
++		wl_list_for_each(sd, &seat->devices, link) {
++			if (sd->input_device->wlr_device == dev) {
++				return seat->cursor->cursor;
++			}
++		}
++	}
++	return NULL;
++}
++
++static double sy_clamp01(double v) {
++	if (!isfinite(v)) {
++		return 0.5;
++	}
++	return v < 0 ? 0 : v > 1 ? 1 : v;
++}
++
++/* Layout coordinates -> the device's 0..1 range, through the mapping the
++ * seat's cursor applies to this device (output / region / whole layout). */
++static void sy_to_abs(struct wlr_input_device *dev, double lx, double ly,
++		double *nx, double *ny) {
++	*nx = *ny = 0.5;
++	struct wlr_cursor *cur = sy_cursor_for(dev);
++	if (!cur) {
++		return;
++	}
++	double x0, y0, x1, y1;
++	wlr_cursor_absolute_to_layout_coords(cur, dev, 0, 0, &x0, &y0);
++	wlr_cursor_absolute_to_layout_coords(cur, dev, 1, 1, &x1, &y1);
++	if (x1 - x0 > 0) {
++		*nx = sy_clamp01((lx - x0) / (x1 - x0));
++	}
++	if (y1 - y0 > 0) {
++		*ny = sy_clamp01((ly - y0) / (y1 - y0));
++	}
++}
++
++static void sy_delta_to(struct wlr_input_device *dev, double lx, double ly,
++		double *dx, double *dy) {
++	*dx = *dy = 0;
++	struct wlr_cursor *cur = sy_cursor_for(dev);
++	if (cur) {
++		*dx = lx - cur->x;
++		*dy = ly - cur->y;
++	}
++}
++
++static void sy_live_create(struct sy_action *a) {
++	if (sy_live[a->kind][a->slot]) {
++		return;
++	}
++	struct sy_live *l = calloc(1, sizeof(*l));
++	if (!l) {
++		return;
++	}
++	l->kind = a->kind;
++	l->slot = a->slot;
++	char name[64];
++	snprintf(name, sizeof(name), "wlfz synth %s %d", sy_kinds[a->kind].name, a->slot);
++	char **path;
++	switch (a->kind) {
++	case SY_KBD:
++		wlr_keyboard_init(&l->u.kbd, &sy_kbd_impl, name);
++		break;
++	case SY_PTR:
++		wlr_pointer_init(&l->u.ptr, &sy_ptr_impl, name);
++		l->u.ptr.output_name = a->output_name;
++		a->output_name = NULL;
++		break;
++	case SY_TOUCH:
++		wlr_touch_init(&l->u.touch, &sy_touch_impl, name);
++		l->u.touch.output_name = a->output_name;
++		a->output_name = NULL;
++		l->u.touch.width_mm = 290;
++		l->u.touch.height_mm = 180;
++		break;
++	case SY_TABLET:
++		wlr_tablet_init(&l->u.tablet, &sy_tablet_impl, name);
++		l->u.tablet.usb_vendor_id = 0x056a;
++		l->u.tablet.usb_product_id = 0x0357;
++		l->u.tablet.width_mm = 224;
++		l->u.tablet.height_mm = 148;
++		path = wl_array_add(&l->u.tablet.paths, sizeof(*path));
++		if (path) {
++			*path = strdup("/sys/devices/virtual/wlfz-synth/tablet0");
++		}
++		break;
++	case SY_PAD:;
++		struct wlr_tablet_pad *pad = &l->u.pad;
++		wlr_tablet_pad_init(pad, &sy_pad_impl, name);
++		pad->button_count = SY_PAD_BUTTONS;
++		pad->ring_count = 1;
++		pad->strip_count = 1;
++		path = wl_array_add(&pad->paths, sizeof(*path));
++		if (path) {
++			*path = strdup("/sys/devices/virtual/wlfz-synth/tablet0");
++		}
++		// one mode group holding every button, the ring and the strip
++		struct wlr_tablet_pad_group *g = calloc(1, sizeof(*g));
++		if (g) {
++			g->buttons = calloc(SY_PAD_BUTTONS, sizeof(*g->buttons));
++			g->rings = calloc(1, sizeof(*g->rings));
++			g->strips = calloc(1, sizeof(*g->strips));
++			if (g->buttons && g->rings && g->strips) {
++				g->button_count = SY_PAD_BUTTONS;
++				for (unsigned int i = 0; i < SY_PAD_BUTTONS; i++) {
++					g->buttons[i] = i;
++				}
++				g->ring_count = 1;
++				g->strip_count = 1;
++				g->mode_count = SY_PAD_MODES;
++				wl_list_insert(&pad->groups, &g->link);
++				l->group = g;
++			} else {
++				free(g->buttons);
++				free(g->rings);
++				free(g->strips);
++				free(g);
++				// no group: a pad without rings/strips/buttons
++				pad->button_count = pad->ring_count = pad->strip_count = 0;
++			}
++		} else {
++			pad->button_count = pad->ring_count = pad->strip_count = 0;
++		}
++		break;
++	case SY_LID:
++	case SY_TMODE:
++		wlr_switch_init(&l->u.sw, &sy_switch_impl, name);
++		break;
++	case SY_KIND_N:
++		free(l);
++		return;
++	}
++	sy_live[a->kind][a->slot] = l;
++	sway_log(SWAY_DEBUG, "synth: adding %s", name);
++	wl_signal_emit_mutable(&server.backend->events.new_input, sy_base(l));
++}
++
++static void sy_tool_destroy(struct sy_live *l, int t) {
++	struct wlr_tablet_tool *tool = l->tools[t];
++	if (!tool) {
++		return;
++	}
++	l->tools[t] = NULL;
++	wl_signal_emit_mutable(&tool->events.destroy, tool);
++	free(tool);
++}
++
++static void sy_live_destroy(struct sy_live *l) {
++	sy_live[l->kind][l->slot] = NULL;
++	switch (l->kind) {
++	case SY_KBD:
++		wlr_keyboard_finish(&l->u.kbd);
++		break;
++	case SY_PTR:
++		wlr_pointer_finish(&l->u.ptr);
++		break;
++	case SY_TOUCH:
++		wlr_touch_finish(&l->u.touch);
++		break;
++	case SY_TABLET:
++		for (int t = 0; t < SY_TOOLS; t++) {
++			sy_tool_destroy(l, t);
++		}
++		wlr_tablet_finish(&l->u.tablet);
++		break;
++	case SY_PAD:
++		// like the libinput backend: the groups go before the pad
++		if (l->group) {
++			wl_list_remove(&l->group->link);
++			free(l->group->buttons);
++			free(l->group->rings);
++			free(l->group->strips);
++			free(l->group);
++			l->group = NULL;
++		}
++		wlr_tablet_pad_finish(&l->u.pad);
++		break;
++	case SY_LID:
++	case SY_TMODE:
++		wlr_switch_finish(&l->u.sw);
++		break;
++	case SY_KIND_N:
++		break;
++	}
++	free(l);
++}
++
++static struct wlr_tablet_tool *sy_tool_get(struct sy_live *l, int t) {
++	if (l->tools[t]) {
++		return l->tools[t];
++	}
++	struct wlr_tablet_tool *tool = calloc(1, sizeof(*tool));
++	if (!tool) {
++		return NULL;
++	}
++	tool->type = (enum wlr_tablet_tool_type)(t + 1);
++	tool->hardware_serial = sy_tool_nonunique[t] ? 0 : 0x1000 + t;
++	tool->hardware_wacom = 0x800 + t;
++	tool->pressure = t != 5 && t != 6;
++	tool->distance = true;
++	tool->tilt = t < 5;
++	tool->rotation = t == 6 || t == 7;
++	tool->slider = t == 4;
++	tool->wheel = t == 4 || t == 5;
++	wl_signal_init(&tool->events.destroy);
++	l->tools[t] = tool;
++	return tool;
++}
++
++static void sy_ptr_frame(struct wlr_pointer *p) {
++	wl_signal_emit_mutable(&p->events.frame, p);
++}
++
++static void sy_exec(struct sy_action *a) {
++	if (a->op == OP_ADD) {
++		sy_live_create(a);
++		return;
++	}
++	struct sy_live *l = sy_live[a->kind][a->slot];
++	if (!l) {
++		return;
++	}
++	if (a->op == OP_FINISH) {
++		sy_live_destroy(l);
++		return;
++	}
++	struct wlr_input_device *base = sy_base(l);
++	uint32_t t = sy_time();
++	double nx = 0.5, ny = 0.5, dx = 0, dy = 0;
++
++	switch (a->op) {
++	case OP_KEY:;
++		struct wlr_keyboard_key_event key = {
++			.time_msec = t,
++			.keycode = a->code,
++			.update_state = true,
++			.state = a->flag ? WL_KEYBOARD_KEY_STATE_PRESSED :
++				WL_KEYBOARD_KEY_STATE_RELEASED,
++		};
++		wlr_keyboard_notify_key(&l->u.kbd, &key);
++		break;
++	case OP_PTR_TO:
++	case OP_PTR_REL:
++		if (a->op == OP_PTR_TO) {
++			sy_delta_to(base, a->x, a->y, &dx, &dy);
++		} else {
++			dx = a->x;
++			dy = a->y;
++		}
++		struct wlr_pointer_motion_event motion = {
++			.pointer = &l->u.ptr,
++			.time_msec = t,
++			.delta_x = dx, .delta_y = dy,
++			.unaccel_dx = dx, .unaccel_dy = dy,
++		};
++		wl_signal_emit_mutable(&l->u.ptr.events.motion, &motion);
++		sy_ptr_frame(&l->u.ptr);
++		break;
++	case OP_PTR_ABS:
++		sy_to_abs(base, a->x, a->y, &nx, &ny);
++		struct wlr_pointer_motion_absolute_event abs = {
++			.pointer = &l->u.ptr,
++			.time_msec = t,
++			.x = nx, .y = ny,
++		};
++		wl_signal_emit_mutable(&l->u.ptr.events.motion_absolute, &abs);
++		sy_ptr_frame(&l->u.ptr);
++		break;
++	case OP_PTR_BUTTON:;
++		struct wlr_pointer_button_event button = {
++			.pointer = &l->u.ptr,
++			.time_msec = t,
++			.button = a->code,
++			.state = a->flag ? WL_POINTER_BUTTON_STATE_PRESSED :
++				WL_POINTER_BUTTON_STATE_RELEASED,
++		};
++		wlr_pointer_notify_button(&l->u.ptr, &button);
++		sy_ptr_frame(&l->u.ptr);
++		break;
++	case OP_PTR_AXIS:;
++		struct wlr_pointer_axis_event axis = {
++			.pointer = &l->u.ptr,
++			.time_msec = t,
++			.source = (enum wl_pointer_axis_source)a->code,
++			.orientation = a->flag ? WL_POINTER_AXIS_HORIZONTAL_SCROLL :
++				WL_POINTER_AXIS_VERTICAL_SCROLL,
++			.relative_direction = WL_POINTER_AXIS_RELATIVE_DIRECTION_IDENTICAL,
++			.delta = a->v[0],
++			.delta_discrete = (int32_t)a->v[1],
++		};
++		wl_signal_emit_mutable(&l->u.ptr.events.axis, &axis);
++		sy_ptr_frame(&l->u.ptr);
++		break;
++	case OP_SWIPE_BEGIN:;
++		struct wlr_pointer_swipe_begin_event swb = {
++			.pointer = &l->u.ptr, .time_msec = t, .fingers = a->code,
++		};
++		wl_signal_emit_mutable(&l->u.ptr.events.swipe_begin, &swb);
++		break;
++	case OP_SWIPE_UPDATE:;
++		struct wlr_pointer_swipe_update_event swu = {
++			.pointer = &l->u.ptr, .time_msec = t, .fingers = a->code,
++			.dx = a->x, .dy = a->y,
++		};
++		wl_signal_emit_mutable(&l->u.ptr.events.swipe_update, &swu);
++		break;
++	case OP_SWIPE_END:;
++		struct wlr_pointer_swipe_end_event swe = {
++			.pointer = &l->u.ptr, .time_msec = t, .cancelled = a->flag,
++		};
++		wl_signal_emit_mutable(&l->u.ptr.events.swipe_end, &swe);
++		break;
++	case OP_PINCH_BEGIN:;
++		struct wlr_pointer_pinch_begin_event pib = {
++			.pointer = &l->u.ptr, .time_msec = t, .fingers = a->code,
++		};
++		wl_signal_emit_mutable(&l->u.ptr.events.pinch_begin, &pib);
++		break;
++	case OP_PINCH_UPDATE:;
++		struct wlr_pointer_pinch_update_event piu = {
++			.pointer = &l->u.ptr, .time_msec = t, .fingers = a->code,
++			.dx = a->x, .dy = a->y, .scale = a->v[0], .rotation = a->v[1],
++		};
++		wl_signal_emit_mutable(&l->u.ptr.events.pinch_update, &piu);
++		break;
++	case OP_PINCH_END:;
++		struct wlr_pointer_pinch_end_event pie = {
++			.pointer = &l->u.ptr, .time_msec = t, .cancelled = a->flag,
++		};
++		wl_signal_emit_mutable(&l->u.ptr.events.pinch_end, &pie);
++		break;
++	case OP_HOLD_BEGIN:;
++		struct wlr_pointer_hold_begin_event hob = {
++			.pointer = &l->u.ptr, .time_msec = t, .fingers = a->code,
++		};
++		wl_signal_emit_mutable(&l->u.ptr.events.hold_begin, &hob);
++		break;
++	case OP_HOLD_END:;
++		struct wlr_pointer_hold_end_event hoe = {
++			.pointer = &l->u.ptr, .time_msec = t, .cancelled = a->flag,
++		};
++		wl_signal_emit_mutable(&l->u.ptr.events.hold_end, &hoe);
++		break;
++	case OP_TOUCH_DOWN:
++		sy_to_abs(base, a->x, a->y, &nx, &ny);
++		struct wlr_touch_down_event tdown = {
++			.touch = &l->u.touch, .time_msec = t, .touch_id = a->id,
++			.x = nx, .y = ny,
++		};
++		wl_signal_emit_mutable(&l->u.touch.events.down, &tdown);
++		break;
++	case OP_TOUCH_MOTION:
++		sy_to_abs(base, a->x, a->y, &nx, &ny);
++		struct wlr_touch_motion_event tmotion = {
++			.touch = &l->u.touch, .time_msec = t, .touch_id = a->id,
++			.x = nx, .y = ny,
++		};
++		wl_signal_emit_mutable(&l->u.touch.events.motion, &tmotion);
++		break;
++	case OP_TOUCH_UP:;
++		struct wlr_touch_up_event tup = {
++			.touch = &l->u.touch, .time_msec = t, .touch_id = a->id,
++		};
++		wl_signal_emit_mutable(&l->u.touch.events.up, &tup);
++		break;
++	case OP_TOUCH_CANCEL:;
++		struct wlr_touch_cancel_event tcancel = {
++			.touch = &l->u.touch, .time_msec = t, .touch_id = a->id,
++		};
++		wl_signal_emit_mutable(&l->u.touch.events.cancel, &tcancel);
++		break;
++	case OP_TOUCH_FRAME:
++		wl_signal_emit_mutable(&l->u.touch.events.frame, NULL);
++		break;
++	case OP_TOOL_PROX:;
++		struct wlr_tablet_tool *ptool = sy_tool_get(l, a->tool);
++		if (!ptool) {
++			break;
++		}
++		if (a->flag) {
++			sy_to_abs(base, a->x, a->y, &nx, &ny);
++			l->tool_x[a->tool] = nx;
++			l->tool_y[a->tool] = ny;
++		}
++		struct wlr_tablet_tool_proximity_event prox = {
++			.tablet = &l->u.tablet, .tool = ptool, .time_msec = t,
++			.x = l->tool_x[a->tool], .y = l->tool_y[a->tool],
++			.state = a->flag ? WLR_TABLET_TOOL_PROXIMITY_IN :
++				WLR_TABLET_TOOL_PROXIMITY_OUT,
++		};
++		wl_signal_emit_mutable(&l->u.tablet.events.proximity, &prox);
++		if (!a->flag || sy_live[a->kind][a->slot] != l) {
++			break;
++		}
++		// libinput follows proximity in with the axes
++		struct wlr_tablet_tool_axis_event paxis = {
++			.tablet = &l->u.tablet, .tool = ptool, .time_msec = t,
++			.updated_axes = WLR_TABLET_TOOL_AXIS_X | WLR_TABLET_TOOL_AXIS_Y,
++			.x = nx, .y = ny,
++		};
++		wl_signal_emit_mutable(&l->u.tablet.events.axis, &paxis);
++		// a pad on the same tablet learns about the tool (as the wayland
++		// backend does on pad enter; libinput pairs them by device group)
++		struct sy_live *pad = sy_live[SY_PAD][0];
++		if (pad && l->tools[a->tool] == ptool) {
++			wl_signal_emit_mutable(&pad->u.pad.events.attach_tablet, ptool);
++		}
++		break;
++	case OP_TOOL_AXIS:;
++		struct wlr_tablet_tool *atool = l->tools[a->tool];
++		if (!atool) {
++			break;
++		}
++		struct wlr_tablet_tool_axis_event taxis = {
++			.tablet = &l->u.tablet, .tool = atool, .time_msec = t,
++			.updated_axes = a->mask,
++		};
++		if (a->mask & (WLR_TABLET_TOOL_AXIS_X | WLR_TABLET_TOOL_AXIS_Y)) {
++			sy_to_abs(base, a->x, a->y, &nx, &ny);
++			sy_delta_to(base, a->x, a->y, &dx, &dy);
++			l->tool_x[a->tool] = taxis.x = nx;
++			l->tool_y[a->tool] = taxis.y = ny;
++			taxis.dx = dx;
++			taxis.dy = dy;
++		}
++		taxis.pressure = a->v[0];
++		taxis.distance = a->v[0];
++		taxis.tilt_x = a->v[0];
++		taxis.tilt_y = a->v[1];
++		taxis.rotation = a->v[0];
++		taxis.slider = a->v[0];
++		taxis.wheel_delta = a->v[0];
++		wl_signal_emit_mutable(&l->u.tablet.events.axis, &taxis);
++		break;
++	case OP_TOOL_TIP:;
++		struct wlr_tablet_tool *ttool = l->tools[a->tool];
++		if (!ttool) {
++			break;
++		}
++		struct wlr_tablet_tool_tip_event tip = {
++			.tablet = &l->u.tablet, .tool = ttool, .time_msec = t,
++			.x = l->tool_x[a->tool], .y = l->tool_y[a->tool],
++			.state = a->flag ? WLR_TABLET_TOOL_TIP_DOWN : WLR_TABLET_TOOL_TIP_UP,
++		};
++		wl_signal_emit_mutable(&l->u.tablet.events.tip, &tip);
++		break;
++	case OP_TOOL_BUTTON:;
++		struct wlr_tablet_tool *btool = l->tools[a->tool];
++		if (!btool) {
++			break;
++		}
++		struct wlr_tablet_tool_button_event tbutton = {
++			.tablet = &l->u.tablet, .tool = btool, .time_msec = t,
++			.button = a->code,
++			.state = a->flag ? WLR_BUTTON_PRESSED : WLR_BUTTON_RELEASED,
++		};
++		wl_signal_emit_mutable(&l->u.tablet.events.button, &tbutton);
++		break;
++	case OP_TOOL_DESTROY:
++		sy_tool_destroy(l, a->tool);
++		break;
++	case OP_PAD_BUTTON:;
++		struct wlr_tablet_pad_button_event pbutton = {
++			.time_msec = t, .button = a->code,
++			.state = a->flag ? WLR_BUTTON_PRESSED : WLR_BUTTON_RELEASED,
++			.mode = (unsigned int)a->id, .group = 0,
++		};
++		wl_signal_emit_mutable(&l->u.pad.events.button, &pbutton);
++		break;
++	case OP_PAD_RING:;
++		struct wlr_tablet_pad_ring_event ring = {
++			.time_msec = t, .source = WLR_TABLET_PAD_RING_SOURCE_FINGER,
++			.ring = a->code, .position = a->v[0], .mode = (unsigned int)a->id,
++		};
++		wl_signal_emit_mutable(&l->u.pad.events.ring, &ring);
++		break;
++	case OP_PAD_STRIP:;
++		struct wlr_tablet_pad_strip_event strip = {
++			.time_msec = t, .source = WLR_TABLET_PAD_STRIP_SOURCE_FINGER,
++			.strip = a->code, .position = a->v[0], .mode = (unsigned int)a->id,
++		};
++		wl_signal_emit_mutable(&l->u.pad.events.strip, &strip);
++		break;
++	case OP_SWITCH:;
++		struct wlr_switch_toggle_event toggle = {
++			.time_msec = t,
++			.switch_type = a->kind == SY_LID ? WLR_SWITCH_TYPE_LID :
++				WLR_SWITCH_TYPE_TABLET_MODE,
++			.switch_state = a->flag ? WLR_SWITCH_STATE_ON : WLR_SWITCH_STATE_OFF,
++		};
++		wl_signal_emit_mutable(&l->u.sw.events.toggle, &toggle);
++		break;
++	case OP_ADD:
++	case OP_FINISH:
++		break;
++	}
++}
++
++static void sy_action_free(struct sy_action *a) {
++	free(a->output_name);
++	free(a);
++}
++
++static void sy_flush(void *data) {
++	sy_idle = NULL;
++	while (!wl_list_empty(&sy_queue)) {
++		struct sy_action *a = wl_container_of(sy_queue.next, a, link);
++		wl_list_remove(&a->link);
++		sy_exec(a);
++		sy_action_free(a);
++	}
++}
++
++/* The backend going away takes its devices with it (as the libinput
++ * backend's do on shutdown). */
++static void sy_handle_backend_destroy(struct wl_listener *listener, void *data) {
++	wl_list_remove(&sy_backend_destroy.link);
++	if (sy_idle) {
++		wl_event_source_remove(sy_idle);
++		sy_idle = NULL;
++	}
++	struct sy_action *a, *tmp;
++	wl_list_for_each_safe(a, tmp, &sy_queue, link) {
++		wl_list_remove(&a->link);
++		sy_action_free(a);
++	}
++	for (int k = 0; k < SY_KIND_N; k++) {
++		for (int s = 0; s < SY_SLOTS; s++) {
++			if (sy_live[k][s]) {
++				sy_live_destroy(sy_live[k][s]);
++			}
++		}
++	}
++	memset(&sy_state, 0, sizeof(sy_state));
++	sy_inited = false;
++}
++
++/* ======================================================================
++ * command side: parse, check against the queued state, resolve targets
++ * ==================================================================== */
++
++struct sy_ctx {
++	struct sy_state st; // state with this command's actions applied
++	struct wl_list actions;
++	struct sway_seat *seat;
++	bool invalid;
++	char err[256];
++};
++
++static struct sy_ctx sy_ctx;
++
++static bool sy_fail(struct sy_ctx *c, bool invalid, const char *fmt, ...)
++		_SWAY_ATTRIB_PRINTF(3, 4);
++
++static bool sy_fail(struct sy_ctx *c, bool invalid, const char *fmt, ...) {
++	if (c->err[0]) {
++		return false; // keep the first error
++	}
++	va_list args;
++	va_start(args, fmt);
++	vsnprintf(c->err, sizeof(c->err), fmt, args);
++	va_end(args);
++	c->invalid = invalid;
++	return false;
++}
++
++#define INVALID(...) sy_fail(c, true, __VA_ARGS__)
++#define FAIL(...) sy_fail(c, false, __VA_ARGS__)
++
++static struct sy_action *sy_push(struct sy_ctx *c, enum sy_op op,
++		enum sy_kind kind, int slot) {
++	struct sy_action *a = calloc(1, sizeof(*a));
++	if (!a) {
++		FAIL("out of memory");
++		return NULL;
++	}
++	a->op = op;
++	a->kind = kind;
++	a->slot = slot;
++	wl_list_insert(c->actions.prev, &a->link);
++	return a;
++}
++
++/* most pushes carry no payload beyond what the caller sets right after;
++ * an allocation failure leaves c->err set and the command is dropped */
++#define PUSH(op) sy_push(c, (op), kind, slot)
++
++static struct sy_dev_state *sy_dev(struct sy_ctx *c, enum sy_kind kind, int slot) {
++	return &c->st.dev[kind][slot];
++}
++
++static void sy_ensure(struct sy_ctx *c, enum sy_kind kind, int slot) {
++	struct sy_dev_state *d = sy_dev(c, kind, slot);
++	if (d->exists) {
++		return;
++	}
++	memset(d, 0, sizeof(*d));
++	d->exists = true;
++	PUSH(OP_ADD);
++}
++
++static bool sy_parse_long(const char *s, long lo, long hi, long *out) {
++	if (!s || !*s) {
++		return false;
++	}
++	char *end;
++	long v = strtol(s, &end, 10);
++	if (*end || v < lo || v > hi) {
++		return false;
++	}
++	*out = v;
++	return true;
++}
++
++static bool sy_parse_double(const char *s, double lo, double hi, double *out) {
++	if (!s || !*s) {
++		return false;
++	}
++	char *end;
++	double v = strtod(s, &end);
++	if (*end || !isfinite(v) || v < lo || v > hi) {
++		return false;
++	}
++	*out = v;
++	return true;
++}
++
++/* ---- target resolution */
++
++static bool sy_box_point(struct sy_ctx *c, double x, double y, double w,
++		double h, const char *where, double *ox, double *oy) {
++	if (!(w > 0) || !(h > 0)) {
++		return FAIL("target box is empty");
++	}
++	double l = x + 1, r = x + w - 2, t = y + 1, b = y + h - 2;
++	if (w < 3) {
++		l = r = x + w / 2;
++	}
++	if (h < 3) {
++		t = b = y + h / 2;
++	}
++	*ox = x + w / 2;
++	*oy = y + h / 2;
++	if (!where || strcmp(where, "center") == 0) {
++		return true;
++	} else if (strcmp(where, "tl") == 0) {
++		*ox = l, *oy = t;
++	} else if (strcmp(where, "tr") == 0) {
++		*ox = r, *oy = t;
++	} else if (strcmp(where, "bl") == 0) {
++		*ox = l, *oy = b;
++	} else if (strcmp(where, "br") == 0) {
++		*ox = r, *oy = b;
++	} else if (strcmp(where, "left") == 0) {
++		*ox = l;
++	} else if (strcmp(where, "right") == 0) {
++		*ox = r;
++	} else if (strcmp(where, "top") == 0) {
++		*oy = t;
++	} else if (strcmp(where, "bottom") == 0) {
++		*oy = b;
++	} else {
++		return INVALID("unknown box region '%s'", where);
++	}
++	return true;
++}
++
++/* Title bar (or tab) of a container in layout coordinates: the rectangle
++ * ipc-json reports as deco_rect, made absolute, but computed from the
++ * pending state like the rest of the geometry (a container whose
++ * transaction has not been applied yet still has a stale current state). */
++static bool sy_title_box(struct sway_container *con, struct wlr_box *box) {
++	enum sway_container_layout parent_layout = container_parent_layout(con);
++	list_t *siblings = container_get_siblings(con);
++	bool tab_or_stack = (parent_layout == L_TABBED || parent_layout == L_STACKED)
++		&& ((siblings && siblings->length > 1) || !config->hide_lone_tab);
++	if (((!tab_or_stack || container_is_floating(con)) &&
++				con->pending.border != B_NORMAL) ||
++			con->pending.fullscreen_mode != FULLSCREEN_NONE ||
++			con->pending.workspace == NULL) {
++		return false;
++	}
++	double x = con->pending.x, y = con->pending.y;
++	double w = con->pending.width, h = container_titlebar_height();
++	if (!container_is_floating(con) && siblings && siblings->length > 0) {
++		int index = container_sibling_index(con);
++		if (parent_layout == L_TABBED) {
++			w = con->pending.parent ?
++				con->pending.parent->pending.width / siblings->length :
++				con->pending.workspace->width / siblings->length;
++			x += w * index;
++			if (!con->view) {
++				y -= h;
++			}
++		} else if (parent_layout == L_STACKED) {
++			if (!con->view) {
++				y -= h * siblings->length;
++			}
++			y += h * index;
++		}
++	}
++	box->x = (int)x;
++	box->y = (int)y;
++	box->width = (int)w;
++	box->height = (int)h;
++	return true;
++}
++
++static bool sy_con_point(struct sy_ctx *c, struct sway_container *con,
++		char **parts, int nparts, double *x, double *y) {
++	struct sway_container_state *s = &con->pending;
++	if (!s->workspace) {
++		return FAIL("target container is not on a workspace");
++	}
++	const char *r = nparts > 0 ? parts[0] : "center";
++	if (strcmp(r, "center") == 0 && nparts <= 1) {
++		return sy_box_point(c, s->x, s->y, s->width, s->height, NULL, x, y);
++	} else if (strcmp(r, "content") == 0 && nparts == 1) {
++		return sy_box_point(c, s->content_x, s->content_y,
++			s->content_width, s->content_height, NULL, x, y);
++	} else if (strcmp(r, "title") == 0 && nparts == 1) {
++		struct wlr_box box;
++		if (!sy_title_box(con, &box)) {
++			return FAIL("target has no title bar");
++		}
++		return sy_box_point(c, box.x, box.y, box.width, box.height, NULL, x, y);
++	} else if ((strcmp(r, "border") == 0 || strcmp(r, "corner") == 0) && nparts == 2) {
++		if (s->border == B_NONE || s->border == B_CSD || s->border_thickness <= 0) {
++			return FAIL("target has no border");
++		}
++		if (!(s->width > 0) || !(s->height > 0)) {
++			return FAIL("target box is empty");
++		}
++		double half = s->border_thickness / 2.0;
++		double l = s->x + half, rr = s->x + s->width - half;
++		double t = s->y + half, b = s->y + s->height - half;
++		double cx = s->x + s->width / 2, cy = s->y + s->height / 2;
++		const char *w = parts[1];
++		if (r[0] == 'b') {
++			if (strcmp(w, "left") == 0) {
++				*x = l, *y = cy;
++			} else if (strcmp(w, "right") == 0) {
++				*x = rr, *y = cy;
++			} else if (strcmp(w, "top") == 0) {
++				*x = cx, *y = t;
++			} else if (strcmp(w, "bottom") == 0) {
++				*x = cx, *y = b;
++			} else {
++				return INVALID("unknown border '%s'", w);
++			}
++		} else {
++			if (strcmp(w, "tl") == 0) {
++				*x = l, *y = t;
++			} else if (strcmp(w, "tr") == 0) {
++				*x = rr, *y = t;
++			} else if (strcmp(w, "bl") == 0) {
++				*x = l, *y = b;
++			} else if (strcmp(w, "br") == 0) {
++				*x = rr, *y = b;
++			} else {
++				return INVALID("unknown corner '%s'", w);
++			}
++		}
++		return true;
++	}
++	return INVALID("unknown container region '%s'", r);
++}
++
++struct sy_collect {
++	bool views;
++	int want, n;
++	struct sway_container *pick;
++};
++
++static void sy_collect_iter(struct sway_container *con, void *data) {
++	struct sy_collect *col = data;
++	if (col->views && !con->view) {
++		return;
++	}
++	if (col->n == col->want) {
++		col->pick = con;
++	}
++	col->n++;
++}
++
++static void sy_collect_visible(struct sy_collect *col) {
++	for (int i = 0; i < root->outputs->length; i++) {
++		struct sway_output *output = root->outputs->items[i];
++		struct sway_workspace *ws = output_get_active_workspace(output);
++		if (ws) {
++			workspace_for_each_container(ws, sy_collect_iter, col);
++		}
++	}
++}
++
++/* Resolve "@..." into layout coordinates. */
++static bool sy_resolve(struct sy_ctx *c, const char *spec, double *x, double *y) {
++	char buf[96];
++	if (strlen(spec) >= sizeof(buf)) {
++		return INVALID("target too long");
++	}
++	strcpy(buf, spec);
++	char *parts[6];
++	int nparts = 0;
++	for (char *save = NULL, *tok = strtok_r(buf, ":", &save); tok;
++			tok = strtok_r(NULL, ":", &save)) {
++		if (nparts == 6) {
++			return INVALID("bad target '%s'", spec);
++		}
++		parts[nparts++] = tok;
++	}
++	if (nparts == 0) {
++		return INVALID("bad target '%s'", spec);
++	}
++	const char *kind = parts[0];
++	struct sway_seat *seat = c->seat;
++	long n = 0;
++
++	if (strcmp(kind, "@cursor") == 0 && nparts == 1) {
++		*x = seat->cursor->cursor->x;
++		*y = seat->cursor->cursor->y;
++		return true;
++	}
++	if (strcmp(kind, "@ws") == 0 && nparts <= 2) {
++		struct sway_workspace *ws = seat_get_focused_workspace(seat);
++		if (!ws) {
++			return FAIL("no focused workspace");
++		}
++		return sy_box_point(c, ws->x, ws->y, ws->width, ws->height,
++			nparts > 1 ? parts[1] : NULL, x, y);
++	}
++	if (strcmp(kind, "@output") == 0 && (nparts == 2 || nparts == 3)) {
++		if (!sy_parse_long(parts[1], 0, 999, &n)) {
++			return INVALID("bad output index '%s'", parts[1]);
++		}
++		if (root->outputs->length == 0) {
++			return FAIL("no outputs");
++		}
++		struct sway_output *output = root->outputs->items[n % root->outputs->length];
++		return sy_box_point(c, output->lx, output->ly, output->width,
++			output->height, nparts > 2 ? parts[2] : NULL, x, y);
++	}
++	if (strcmp(kind, "@focused") == 0) {
++		struct sway_node *focus = seat_get_focus(seat);
++		if (focus && focus->type == N_CONTAINER) {
++			return sy_con_point(c, focus->sway_container, parts + 1, nparts - 1, x, y);
++		}
++		if (focus && focus->type == N_WORKSPACE && nparts <= 3) {
++			struct sway_workspace *ws = focus->sway_workspace;
++			const char *r = nparts > 1 ? parts[1] : NULL;
++			if (r && (strcmp(r, "title") == 0 || strcmp(r, "border") == 0 ||
++					strcmp(r, "corner") == 0)) {
++				return FAIL("the focus is a workspace: it has no %s", r);
++			}
++			if (nparts > 2) {
++				return INVALID("unknown box region '%s:%s'", r, parts[2]);
++			}
++			if (r && strcmp(r, "content") == 0) {
++				r = NULL;
++			}
++			return sy_box_point(c, ws->x, ws->y, ws->width, ws->height, r, x, y);
++		}
++		return FAIL("no focused container");
++	}
++	if ((strcmp(kind, "@view") == 0 || strcmp(kind, "@con") == 0) && nparts >= 2) {
++		if (!sy_parse_long(parts[1], 0, 999, &n)) {
++			return INVALID("bad index '%s'", parts[1]);
++		}
++		struct sy_collect col = { .views = kind[1] == 'v', .want = -1 };
++		sy_collect_visible(&col);
++		if (col.n == 0) {
++			return FAIL("no %s on the visible workspaces", kind[1] == 'v' ? "views" : "containers");
++		}
++		col.want = (int)(n % col.n);
++		col.n = 0;
++		sy_collect_visible(&col);
++		if (!col.pick) {
++			return FAIL("target vanished");
++		}
++		return sy_con_point(c, col.pick, parts + 2, nparts - 2, x, y);
++	}
++	if (strcmp(kind, "@tab") == 0 && nparts >= 2) {
++		if (!sy_parse_long(parts[1], 0, 999, &n)) {
++			return INVALID("bad tab index '%s'", parts[1]);
++		}
++		struct sway_container *con = seat_get_focused_container(seat);
++		while (con) {
++			enum sway_container_layout layout = container_parent_layout(con);
++			if (layout == L_TABBED || layout == L_STACKED) {
++				break;
++			}
++			con = con->pending.parent;
++		}
++		list_t *siblings = con ? container_get_siblings(con) : NULL;
++		if (!siblings || siblings->length == 0) {
++			return FAIL("no tabbed or stacked container around the focus");
++		}
++		struct sway_container *tab = siblings->items[n % siblings->length];
++		if (nparts == 2) {
++			char *title[] = { "title" };
++			return sy_con_point(c, tab, title, 1, x, y);
++		}
++		return sy_con_point(c, tab, parts + 2, nparts - 2, x, y);
++	}
++	return INVALID("unknown target '%s'", spec);
++}
++
++static bool sy_layout_nonempty(struct sy_ctx *c) {
++	struct wlr_box box;
++	wlr_output_layout_get_box(root->output_layout, NULL, &box);
++	if (wlr_box_empty(&box)) {
++		return FAIL("no outputs in the layout");
++	}
++	return true;
++}
++
++/* POS := X Y | @target. Returns the number of arguments used, 0 on error. */
++static int sy_pos(struct sy_ctx *c, int argc, char **argv, int i,
++		double *x, double *y) {
++	if (i >= argc) {
++		INVALID("missing position");
++		return 0;
++	}
++	if (!sy_layout_nonempty(c)) {
++		return 0;
++	}
++	if (argv[i][0] == '@') {
++		return sy_resolve(c, argv[i], x, y) ? 1 : 0;
++	}
++	long lx, ly;
++	if (i + 1 >= argc || !sy_parse_long(argv[i], -65536, 65536, &lx) ||
++			!sy_parse_long(argv[i + 1], -65536, 65536, &ly)) {
++		INVALID("bad position");
++		return 0;
++	}
++	*x = lx;
++	*y = ly;
++	return 2;
++}
++
++/* POS2 := POS | by DX DY (relative to fx, fy) */
++static int sy_pos2(struct sy_ctx *c, int argc, char **argv, int i,
++		double fx, double fy, double *x, double *y) {
++	if (i < argc && strcmp(argv[i], "by") == 0) {
++		long dx, dy;
++		if (i + 2 >= argc || !sy_parse_long(argv[i + 1], -65536, 65536, &dx) ||
++				!sy_parse_long(argv[i + 2], -65536, 65536, &dy)) {
++			INVALID("bad 'by DX DY'");
++			return 0;
++		}
++		*x = fx + dx;
++		*y = fy + dy;
++		return 3;
++	}
++	return sy_pos(c, argc, argv, i, x, y);
++}
++
++static bool sy_done(struct sy_ctx *c, int i, int argc) {
++	if (c->err[0]) {
++		return false;
++	}
++	if (i != argc) {
++		return INVALID("trailing arguments");
++	}
++	return true;
++}
++
++/* ---- device removal: what libinput sends before DEVICE_REMOVED */
++
++static void sy_tool_out(struct sy_ctx *c, enum sy_kind kind, int slot, int t);
++
++static void sy_neutralize(struct sy_ctx *c, enum sy_kind kind, int slot) {
++	struct sy_dev_state *d = sy_dev(c, kind, slot);
++	struct sy_action *a;
++	switch (kind) {
++	case SY_KBD:
++		while (d->nkeys > 0) {
++			if ((a = PUSH(OP_KEY))) {
++				a->code = d->keys[--d->nkeys];
++			} else {
++				return;
++			}
++		}
++		break;
++	case SY_PTR:
++		if (d->gesture != G_NONE) {
++			enum sy_op end = d->gesture == G_SWIPE ? OP_SWIPE_END :
++				d->gesture == G_PINCH ? OP_PINCH_END : OP_HOLD_END;
++			if ((a = PUSH(end))) {
++				a->flag = true; // cancelled
++			}
++			d->gesture = G_NONE;
++		}
++		while (d->nbtns > 0) {
++			if ((a = PUSH(OP_PTR_BUTTON))) {
++				a->code = d->btns[--d->nbtns];
++			} else {
++				return;
++			}
++		}
++		break;
++	case SY_TOUCH:;
++		bool any = false;
++		for (int id = 0; id < SY_TOUCH_IDS; id++) {
++			if (d->touch[id]) {
++				if ((a = PUSH(OP_TOUCH_UP))) {
++					a->id = id;
++				}
++				d->touch[id] = false;
++				any = true;
++			}
++		}
++		if (any) {
++			PUSH(OP_TOUCH_FRAME);
++		}
++		break;
++	case SY_TABLET:
++		for (int t = 0; t < SY_TOOLS; t++) {
++			if (d->tools[t].in) {
++				sy_tool_out(c, kind, slot, t);
++			}
++		}
++		for (int t = 0; t < SY_TOOLS; t++) {
++			if (d->tools[t].exists) {
++				if ((a = PUSH(OP_TOOL_DESTROY))) {
++					a->tool = t;
++				}
++				d->tools[t].exists = false;
++			}
++		}
++		break;
++	case SY_PAD:
++		for (uint32_t b = 0; b < SY_PAD_BUTTONS; b++) {
++			if (d->pad_btns & (1u << b)) {
++				if ((a = PUSH(OP_PAD_BUTTON))) {
++					a->code = b;
++					a->id = (int32_t)d->pad_mode;
++				}
++			}
++		}
++		d->pad_btns = 0;
++		break;
++	case SY_LID:
++	case SY_TMODE:
++	case SY_KIND_N:
++		break;
++	}
++}
++
++static void sy_remove(struct sy_ctx *c, enum sy_kind kind, int slot, bool neutral) {
++	struct sy_dev_state *d = sy_dev(c, kind, slot);
++	if (!d->exists) {
++		return;
++	}
++	if (neutral) {
++		sy_neutralize(c, kind, slot);
++	}
++	PUSH(OP_FINISH);
++	memset(d, 0, sizeof(*d));
++}
++
++static bool sy_parse_dev(const char *s, enum sy_kind *kind, int *slot) {
++	for (int k = 0; k < SY_KIND_N; k++) {
++		size_t len = strlen(sy_kinds[k].name);
++		if (strncmp(s, sy_kinds[k].name, len) != 0) {
++			continue;
++		}
++		if (s[len] == '\0') {
++			*kind = k;
++			*slot = 0;
++			return true;
++		}
++		if (sy_kinds[k].slots > 1 && s[len] == '2' && s[len + 1] == '\0') {
++			*kind = k;
++			*slot = 1;
++			return true;
++		}
++	}
++	return false;
++}
++
++static bool sy_cmd_add(struct sy_ctx *c, int argc, char **argv) {
++	enum sy_kind kind;
++	int slot;
++	if (argc < 2 || !sy_parse_dev(argv[1], &kind, &slot)) {
++		return INVALID("usage: synth add DEVICE [map OUTPUT]");
++	}
++	char *map = NULL;
++	if (argc == 4 && strcmp(argv[2], "map") == 0 &&
++			(kind == SY_PTR || kind == SY_TOUCH)) {
++		map = argv[3];
++	} else if (argc != 2) {
++		return INVALID("usage: synth add DEVICE [map OUTPUT]");
++	}
++	struct sy_dev_state *d = sy_dev(c, kind, slot);
++	if (d->exists) {
++		return FAIL("%s exists", argv[1]);
++	}
++	memset(d, 0, sizeof(*d));
++	d->exists = true;
++	struct sy_action *a = PUSH(OP_ADD);
++	if (a && map) {
++		a->output_name = strdup(map);
++	}
++	return true;
++}
++
++static bool sy_cmd_remove(struct sy_ctx *c, int argc, char **argv, bool neutral) {
++	if (argc != 2) {
++		return INVALID("usage: synth remove|unplug DEVICE|all");
++	}
++	if (strcmp(argv[1], "all") == 0) {
++		for (int k = 0; k < SY_KIND_N; k++) {
++			for (int s = 0; s < sy_kinds[k].slots; s++) {
++				sy_remove(c, k, s, neutral);
++			}
++		}
++		return true;
++	}
++	enum sy_kind kind;
++	int slot;
++	if (!sy_parse_dev(argv[1], &kind, &slot)) {
++		return INVALID("unknown device '%s'", argv[1]);
++	}
++	if (!sy_dev(c, kind, slot)->exists) {
++		return FAIL("%s does not exist", argv[1]);
++	}
++	sy_remove(c, kind, slot, neutral);
++	return true;
++}
++
++/* ---- keyboard */
++
++static bool sy_key_code(struct sy_ctx *c, const char *name, uint32_t *code) {
++	if (strncmp(name, "KEY_", 4) != 0) {
++		return INVALID("keys are named KEY_*");
++	}
++	int v = libevdev_event_code_from_name(EV_KEY, name);
++	if (v <= 0 || v >= BTN_MISC) {
++		return INVALID("unknown key '%s'", name);
++	}
++	*code = (uint32_t)v;
++	return true;
++}
++
++static int sy_find(const uint32_t *set, int n, uint32_t v) {
++	for (int i = 0; i < n; i++) {
++		if (set[i] == v) {
++			return i;
++		}
++	}
++	return -1;
++}
++
++static void sy_set_del(uint32_t *set, int *n, int i) {
++	memmove(&set[i], &set[i + 1], (*n - i - 1) * sizeof(*set));
++	(*n)--;
++}
++
++static bool sy_cmd_kbd(struct sy_ctx *c, enum sy_kind kind, int slot,
++		int argc, char **argv) {
++	if (argc < 3 || argc > 8) {
++		return INVALID("usage: synth kbd press|release|tap KEY...");
++	}
++	const char *verb = argv[1];
++	bool press = strcmp(verb, "press") == 0;
++	bool release = strcmp(verb, "release") == 0;
++	bool tap = strcmp(verb, "tap") == 0;
++	if (!press && !release && !tap) {
++		return INVALID("usage: synth kbd press|release|tap KEY...");
++	}
++	sy_ensure(c, kind, slot);
++	struct sy_dev_state *d = sy_dev(c, kind, slot);
++	uint32_t codes[6];
++	int n = argc - 2;
++	for (int i = 0; i < n; i++) {
++		if (!sy_key_code(c, argv[2 + i], &codes[i])) {
++			return false;
++		}
++	}
++	struct sy_action *a;
++	for (int i = 0; i < n && (press || tap); i++) {
++		if (sy_find(d->keys, d->nkeys, codes[i]) >= 0) {
++			return FAIL("%s is already pressed", argv[2 + i]);
++		}
++		if (d->nkeys == SY_MAX_KEYS) {
++			return FAIL("too many keys pressed");
++		}
++		d->keys[d->nkeys++] = codes[i];
++		if ((a = PUSH(OP_KEY))) {
++			a->code = codes[i];
++			a->flag = true;
++		}
++	}
++	for (int j = n - 1; j >= 0 && (release || tap); j--) {
++		int i = release ? n - 1 - j : j; // release in the given order, tap in reverse
++		int at = sy_find(d->keys, d->nkeys, codes[i]);
++		if (at < 0) {
++			return FAIL("%s is not pressed", argv[2 + i]);
++		}
++		sy_set_del(d->keys, &d->nkeys, at);
++		if ((a = PUSH(OP_KEY))) {
++			a->code = codes[i];
++		}
++	}
++	return true;
++}
++
++/* ---- pointer */
++
++static bool sy_btn_code(struct sy_ctx *c, const char *name, uint32_t *code) {
++	if (strncmp(name, "BTN_", 4) != 0) {
++		return INVALID("buttons are named BTN_*");
++	}
++	int v = libevdev_event_code_from_name(EV_KEY, name);
++	if (v < BTN_LEFT || v > BTN_TASK) {
++		return INVALID("unknown pointer button '%s'", name);
++	}
++	*code = (uint32_t)v;
++	return true;
++}
++
++static bool sy_ptr_button(struct sy_ctx *c, enum sy_kind kind, int slot,
++		uint32_t code, bool press, const char *name) {
++	struct sy_dev_state *d = sy_dev(c, kind, slot);
++	int at = sy_find(d->btns, d->nbtns, code);
++	if (press) {
++		if (at >= 0) {
++			return FAIL("%s is already pressed", name);
++		}
++		if (d->nbtns == SY_MAX_BTNS) {
++			return FAIL("too many buttons pressed");
++		}
++		d->btns[d->nbtns++] = code;
++	} else {
++		if (at < 0) {
++			return FAIL("%s is not pressed", name);
++		}
++		sy_set_del(d->btns, &d->nbtns, at);
++	}
++	struct sy_action *a = PUSH(OP_PTR_BUTTON);
++	if (a) {
++		a->code = code;
++		a->flag = press;
++	}
++	return true;
++}
++
++static void sy_ptr_to(struct sy_ctx *c, enum sy_kind kind, int slot,
++		double x, double y) {
++	struct sy_action *a = PUSH(OP_PTR_TO);
++	if (a) {
++		a->x = x;
++		a->y = y;
++	}
++}
++
++
++static bool sy_cmd_gesture(struct sy_ctx *c, enum sy_kind kind, int slot,
++		int argc, char **argv) {
++	struct sy_dev_state *d = sy_dev(c, kind, slot);
++	const char *what = argv[1];
++	enum sy_gesture g = strcmp(what, "swipe") == 0 ? G_SWIPE :
++		strcmp(what, "pinch") == 0 ? G_PINCH : G_HOLD;
++	enum sy_op op_begin = g == G_SWIPE ? OP_SWIPE_BEGIN :
++		g == G_PINCH ? OP_PINCH_BEGIN : OP_HOLD_BEGIN;
++	enum sy_op op_end = g == G_SWIPE ? OP_SWIPE_END :
++		g == G_PINCH ? OP_PINCH_END : OP_HOLD_END;
++	enum sy_op op_update = g == G_SWIPE ? OP_SWIPE_UPDATE : OP_PINCH_UPDATE;
++	struct sy_action *a;
++	long fingers;
++	double v[4] = {0};
++	const char *verb = argc > 2 ? argv[2] : "";
++
++	if (strcmp(verb, "begin") == 0) {
++		if (argc != 4 || !sy_parse_long(argv[3], 1, 5, &fingers)) {
++			return INVALID("usage: synth ptr %s begin FINGERS", what);
++		}
++		if (d->gesture != G_NONE) {
++			return FAIL("a gesture is in progress");
++		}
++		d->gesture = g;
++		d->fingers = (uint32_t)fingers;
++		if ((a = PUSH(op_begin))) {
++			a->code = d->fingers;
++		}
++		return true;
++	}
++	if (strcmp(verb, "update") == 0 && g != G_HOLD) {
++		int need = g == G_SWIPE ? 2 : 4;
++		if (argc != 3 + need ||
++				!sy_parse_double(argv[3], -10000, 10000, &v[0]) ||
++				!sy_parse_double(argv[4], -10000, 10000, &v[1]) ||
++				(g == G_PINCH && (!sy_parse_double(argv[5], 0.01, 100, &v[2]) ||
++					!sy_parse_double(argv[6], -360, 360, &v[3])))) {
++			return INVALID("usage: synth ptr swipe update DX DY | "
++				"pinch update DX DY SCALE ROTATION");
++		}
++		if (d->gesture != g) {
++			return FAIL("no %s in progress", what);
++		}
++		if ((a = PUSH(op_update))) {
++			a->code = d->fingers;
++			a->x = v[0];
++			a->y = v[1];
++			a->v[0] = v[2];
++			a->v[1] = v[3];
++		}
++		return true;
++	}
++	if (strcmp(verb, "end") == 0) {
++		bool cancel = argc == 4 && strcmp(argv[3], "cancel") == 0;
++		if (argc != 3 && !cancel) {
++			return INVALID("usage: synth ptr %s end [cancel]", what);
++		}
++		if (d->gesture != g) {
++			return FAIL("no %s in progress", what);
++		}
++		d->gesture = G_NONE;
++		if ((a = PUSH(op_end))) {
++			a->flag = cancel;
++		}
++		return true;
++	}
++	/* composite: swipe F DX DY | pinch F SCALE ROTATION | hold F */
++	int need = g == G_HOLD ? 1 : 3;
++	if (argc != 2 + need || !sy_parse_long(argv[2], 1, 5, &fingers) ||
++			(g == G_SWIPE && (!sy_parse_double(argv[3], -10000, 10000, &v[0]) ||
++				!sy_parse_double(argv[4], -10000, 10000, &v[1]))) ||
++			(g == G_PINCH && (!sy_parse_double(argv[3], 0.01, 100, &v[0]) ||
++				!sy_parse_double(argv[4], -360, 360, &v[1])))) {
++		return INVALID("usage: synth ptr swipe F DX DY | pinch F SCALE ROTATION "
++			"| hold F | swipe|pinch|hold begin|update|end ...");
++	}
++	if (d->gesture != G_NONE) {
++		return FAIL("a gesture is in progress");
++	}
++	if ((a = PUSH(op_begin))) {
++		a->code = (uint32_t)fingers;
++	}
++	for (int i = 1; i <= SY_STEPS && g != G_HOLD; i++) {
++		if (!(a = PUSH(op_update))) {
++			break;
++		}
++		a->code = (uint32_t)fingers;
++		if (g == G_SWIPE) {
++			a->x = v[0] / SY_STEPS;
++			a->y = v[1] / SY_STEPS;
++		} else {
++			a->v[0] = 1 + (v[0] - 1) * i / SY_STEPS; // absolute scale
++			a->v[1] = v[1] / SY_STEPS; // relative rotation
++		}
++	}
++	PUSH(op_end);
++	return true;
++}
++
++static bool sy_cmd_ptr(struct sy_ctx *c, enum sy_kind kind, int slot,
++		int argc, char **argv) {
++	if (argc < 2) {
++		return INVALID("usage: synth ptr move|warp|rel|press|release|click|drag|"
++			"scroll|swipe|pinch|hold ...");
++	}
++	const char *verb = argv[1];
++	if (strcmp(verb, "swipe") == 0 || strcmp(verb, "pinch") == 0 ||
++			strcmp(verb, "hold") == 0) {
++		sy_ensure(c, kind, slot);
++		return sy_cmd_gesture(c, kind, slot, argc, argv);
++	}
++	double x = 0, y = 0, x2 = 0, y2 = 0;
++	int n, m;
++	uint32_t code;
++	struct sy_action *a;
++	if (strcmp(verb, "move") == 0 || strcmp(verb, "warp") == 0) {
++		if (!(n = sy_pos(c, argc, argv, 2, &x, &y)) || !sy_done(c, 2 + n, argc)) {
++			return false;
++		}
++		sy_ensure(c, kind, slot);
++		if ((a = PUSH(verb[0] == 'm' ? OP_PTR_TO : OP_PTR_ABS))) {
++			a->x = x;
++			a->y = y;
++		}
++		return true;
++	}
++	if (strcmp(verb, "rel") == 0) {
++		long dx, dy;
++		if (argc != 4 || !sy_parse_long(argv[2], -10000, 10000, &dx) ||
++				!sy_parse_long(argv[3], -10000, 10000, &dy)) {
++			return INVALID("usage: synth ptr rel DX DY");
++		}
++		sy_ensure(c, kind, slot);
++		if ((a = PUSH(OP_PTR_REL))) {
++			a->x = dx;
++			a->y = dy;
++		}
++		return true;
++	}
++	if (strcmp(verb, "press") == 0 || strcmp(verb, "release") == 0) {
++		if (argc != 3 || !sy_btn_code(c, argv[2], &code)) {
++			return INVALID("usage: synth ptr press|release BTN_*");
++		}
++		sy_ensure(c, kind, slot);
++		return sy_ptr_button(c, kind, slot, code, verb[0] == 'p', argv[2]);
++	}
++	if (strcmp(verb, "click") == 0) {
++		if (argc < 3 || !sy_btn_code(c, argv[2], &code)) {
++			return INVALID("usage: synth ptr click BTN_* [POS]");
++		}
++		n = 0;
++		if (argc > 3 && (!(n = sy_pos(c, argc, argv, 3, &x, &y)))) {
++			return false;
++		}
++		if (!sy_done(c, 3 + n, argc)) {
++			return false;
++		}
++		sy_ensure(c, kind, slot);
++		if (n) {
++			sy_ptr_to(c, kind, slot, x, y);
++		}
++		return sy_ptr_button(c, kind, slot, code, true, argv[2]) &&
++			sy_ptr_button(c, kind, slot, code, false, argv[2]);
++	}
++	if (strcmp(verb, "drag") == 0) {
++		if (argc < 3 || !sy_btn_code(c, argv[2], &code)) {
++			return INVALID("usage: synth ptr drag BTN_* POS POS2");
++		}
++		if (!(n = sy_pos(c, argc, argv, 3, &x, &y)) ||
++				!(m = sy_pos2(c, argc, argv, 3 + n, x, y, &x2, &y2)) ||
++				!sy_done(c, 3 + n + m, argc)) {
++			return false;
++		}
++		sy_ensure(c, kind, slot);
++		sy_ptr_to(c, kind, slot, x, y);
++		if (!sy_ptr_button(c, kind, slot, code, true, argv[2])) {
++			return false;
++		}
++		for (int i = 1; i <= SY_STEPS; i++) {
++			sy_ptr_to(c, kind, slot, x + (x2 - x) * i / SY_STEPS,
++				y + (y2 - y) * i / SY_STEPS);
++		}
++		return sy_ptr_button(c, kind, slot, code, false, argv[2]);
++	}
++	if (strcmp(verb, "scroll") == 0) {
++		long amount;
++		if (argc < 4 || argc > 5 || (strcmp(argv[2], "v") != 0 && strcmp(argv[2], "h") != 0) ||
++				!sy_parse_long(argv[3], -20, 20, &amount) || amount == 0) {
++			return INVALID("usage: synth ptr scroll v|h N [wheel|finger|continuous|tilt]");
++		}
++		const char *src = argc == 5 ? argv[4] : "wheel";
++		enum wl_pointer_axis_source source;
++		if (strcmp(src, "wheel") == 0) {
++			source = WL_POINTER_AXIS_SOURCE_WHEEL;
++		} else if (strcmp(src, "finger") == 0) {
++			source = WL_POINTER_AXIS_SOURCE_FINGER;
++		} else if (strcmp(src, "continuous") == 0) {
++			source = WL_POINTER_AXIS_SOURCE_CONTINUOUS;
++		} else if (strcmp(src, "tilt") == 0) {
++			source = WL_POINTER_AXIS_SOURCE_WHEEL_TILT;
++		} else {
++			return INVALID("unknown axis source '%s'", src);
++		}
++		sy_ensure(c, kind, slot);
++		bool discrete = source == WL_POINTER_AXIS_SOURCE_WHEEL ||
++			source == WL_POINTER_AXIS_SOURCE_WHEEL_TILT;
++		if ((a = PUSH(OP_PTR_AXIS))) {
++			a->code = source;
++			a->flag = argv[2][0] == 'h';
++			a->v[0] = discrete ? 15.0 * amount : 10.0 * amount;
++			a->v[1] = discrete ? WLR_POINTER_AXIS_DISCRETE_STEP * amount : 0;
++		}
++		if (!discrete && (a = PUSH(OP_PTR_AXIS))) {
++			// scroll stop
++			a->code = source;
++			a->flag = argv[2][0] == 'h';
++		}
++		return true;
++	}
++	return INVALID("unknown pointer action '%s'", verb);
++}
++
++/* ---- touch */
++
++static bool sy_cmd_touch(struct sy_ctx *c, enum sy_kind kind, int slot,
++		int argc, char **argv) {
++	if (argc < 2) {
++		return INVALID("usage: synth touch down|motion|up|cancel|tap|drag|hold ...");
++	}
++	const char *verb = argv[1];
++	struct sy_dev_state *d = sy_dev(c, kind, slot);
++	double x = 0, y = 0, x2 = 0, y2 = 0;
++	long id = -1;
++	int n, m;
++	struct sy_action *a;
++
++	if (strcmp(verb, "up") == 0 || strcmp(verb, "cancel") == 0) {
++		bool all = argc == 3 && strcmp(argv[2], "all") == 0;
++		if (argc != 3 || (!all && !sy_parse_long(argv[2], 0, SY_TOUCH_IDS - 1, &id))) {
++			return INVALID("usage: synth touch up|cancel ID|all");
++		}
++		bool any = false;
++		for (int i = 0; i < SY_TOUCH_IDS; i++) {
++			if (!(all || i == id) || !d->touch[i]) {
++				continue;
++			}
++			d->touch[i] = false;
++			any = true;
++			if ((a = PUSH(verb[0] == 'u' ? OP_TOUCH_UP : OP_TOUCH_CANCEL))) {
++				a->id = i;
++			}
++		}
++		if (!any) {
++			return FAIL("no such touch point down");
++		}
++		PUSH(OP_TOUCH_FRAME);
++		return true;
++	}
++	if (strcmp(verb, "down") == 0 || strcmp(verb, "motion") == 0) {
++		if (argc < 3 || !sy_parse_long(argv[2], 0, SY_TOUCH_IDS - 1, &id)) {
++			return INVALID("usage: synth touch down|motion ID POS");
++		}
++		if (!(n = sy_pos(c, argc, argv, 3, &x, &y)) || !sy_done(c, 3 + n, argc)) {
++			return false;
++		}
++		bool down = verb[0] == 'd';
++		if (down == d->touch[id] && d->exists) {
++			return FAIL("touch point %ld is %s", id, down ? "already down" : "not down");
++		}
++		if (!down && !d->exists) {
++			return FAIL("touch point %ld is not down", id);
++		}
++		sy_ensure(c, kind, slot);
++		d->touch[id] = true;
++		if ((a = PUSH(down ? OP_TOUCH_DOWN : OP_TOUCH_MOTION))) {
++			a->id = (int32_t)id;
++			a->x = x;
++			a->y = y;
++		}
++		PUSH(OP_TOUCH_FRAME);
++		return true;
++	}
++	bool tap = strcmp(verb, "tap") == 0;
++	bool drag = strcmp(verb, "drag") == 0;
++	bool hold = strcmp(verb, "hold") == 0;
++	if (!tap && !drag && !hold) {
++		return INVALID("unknown touch action '%s'", verb);
++	}
++	if (!(n = sy_pos(c, argc, argv, 2, &x, &y))) {
++		return false;
++	}
++	m = 0;
++	if (drag && !(m = sy_pos2(c, argc, argv, 2 + n, x, y, &x2, &y2))) {
++		return false;
++	}
++	if (!sy_done(c, 2 + n + m, argc)) {
++		return false;
++	}
++	sy_ensure(c, kind, slot);
++	for (id = 0; id < SY_TOUCH_IDS && d->touch[id]; id++) {
++	}
++	if (id == SY_TOUCH_IDS) {
++		return FAIL("all touch points are down");
++	}
++	if ((a = PUSH(OP_TOUCH_DOWN))) {
++		a->id = (int32_t)id;
++		a->x = x;
++		a->y = y;
++	}
++	PUSH(OP_TOUCH_FRAME);
++	if (hold) {
++		d->touch[id] = true;
++		return true;
++	}
++	for (int i = 1; drag && i <= SY_STEPS; i++) {
++		if ((a = PUSH(OP_TOUCH_MOTION))) {
++			a->id = (int32_t)id;
++			a->x = x + (x2 - x) * i / SY_STEPS;
++			a->y = y + (y2 - y) * i / SY_STEPS;
++		}
++		PUSH(OP_TOUCH_FRAME);
++	}
++	if ((a = PUSH(OP_TOUCH_UP))) {
++		a->id = (int32_t)id;
++	}
++	PUSH(OP_TOUCH_FRAME);
++	return true;
++}
++
++/* ---- tablet tool */
++
++static void sy_tool_out(struct sy_ctx *c, enum sy_kind kind, int slot, int t) {
++	struct sy_tool_state *ts = &sy_dev(c, kind, slot)->tools[t];
++	struct sy_action *a;
++	if (ts->down && (a = PUSH(OP_TOOL_TIP))) {
++		a->tool = t;
++	}
++	ts->down = false;
++	for (int b = 0; b < 3; b++) {
++		if ((ts->buttons & (1u << b)) && (a = PUSH(OP_TOOL_BUTTON))) {
++			a->tool = t;
++			a->code = sy_tool_buttons[b];
++		}
++	}
++	ts->buttons = 0;
++	if ((a = PUSH(OP_TOOL_PROX))) {
++		a->tool = t;
++	}
++	ts->in = false;
++	if (sy_tool_nonunique[t]) {
++		if ((a = PUSH(OP_TOOL_DESTROY))) {
++			a->tool = t;
++		}
++		ts->exists = false;
++	}
++}
++
++/* bring tool t into proximity at x,y (another tool leaves first), or move
++ * it there if it is in already */
++static void sy_tool_at(struct sy_ctx *c, enum sy_kind kind, int slot, int t,
++		double x, double y) {
++	struct sy_dev_state *d = sy_dev(c, kind, slot);
++	struct sy_action *a;
++	if (d->tools[t].in) {
++		if ((a = PUSH(OP_TOOL_AXIS))) {
++			a->tool = t;
++			a->mask = WLR_TABLET_TOOL_AXIS_X | WLR_TABLET_TOOL_AXIS_Y;
++			a->x = x;
++			a->y = y;
++		}
++		return;
++	}
++	for (int o = 0; o < SY_TOOLS; o++) {
++		if (d->tools[o].in) {
++			sy_tool_out(c, kind, slot, o);
++		}
++	}
++	d->tools[t].in = d->tools[t].exists = true;
++	if ((a = PUSH(OP_TOOL_PROX))) {
++		a->tool = t;
++		a->flag = true;
++		a->x = x;
++		a->y = y;
++	}
++}
++
++static bool sy_cmd_tablet(struct sy_ctx *c, enum sy_kind kind, int slot,
++		int argc, char **argv) {
++	int t = -1;
++	for (int i = 0; argc > 1 && i < SY_TOOLS; i++) {
++		if (strcmp(argv[1], sy_tool_names[i]) == 0) {
++			t = i;
++		}
++	}
++	if (t < 0 || argc < 3) {
++		return INVALID("usage: synth tablet pen|eraser|brush|pencil|airbrush|"
++			"mouse|lens|totem ACTION ...");
++	}
++	const char *verb = argv[2];
++	struct sy_dev_state *d = sy_dev(c, kind, slot);
++	struct sy_tool_state *ts = &d->tools[t];
++	double x = 0, y = 0, x2 = 0, y2 = 0;
++	int n, m;
++	struct sy_action *a;
++
++	if (strcmp(verb, "in") == 0) {
++		if (!(n = sy_pos(c, argc, argv, 3, &x, &y)) || !sy_done(c, 3 + n, argc)) {
++			return false;
++		}
++		if (ts->in && d->exists) {
++			return FAIL("%s is in proximity", argv[1]);
++		}
++		sy_ensure(c, kind, slot);
++		sy_tool_at(c, kind, slot, t, x, y);
++		return true;
++	}
++	if (strcmp(verb, "out") == 0) {
++		if (argc != 3) {
++			return INVALID("usage: synth tablet TOOL out");
++		}
++		if (!d->exists || !ts->in) {
++			return FAIL("%s is not in proximity", argv[1]);
++		}
++		sy_tool_out(c, kind, slot, t);
++		return true;
++	}
++	if (strcmp(verb, "up") == 0) {
++		if (argc != 3) {
++			return INVALID("usage: synth tablet TOOL up");
++		}
++		if (!d->exists || !ts->down) {
++			return FAIL("%s is not down", argv[1]);
++		}
++		ts->down = false;
++		if ((a = PUSH(OP_TOOL_TIP))) {
++			a->tool = t;
++		}
++		return true;
++	}
++	if (strcmp(verb, "move") == 0 || strcmp(verb, "down") == 0 ||
++			strcmp(verb, "tap") == 0 || strcmp(verb, "drag") == 0) {
++		bool down = verb[0] == 'd' && verb[1] == 'o';
++		bool tap = verb[0] == 't';
++		bool drag = verb[0] == 'd' && verb[1] == 'r';
++		n = m = 0;
++		x = c->seat->cursor->cursor->x;
++		y = c->seat->cursor->cursor->y;
++		if (!down || argc > 3) {
++			if (!(n = sy_pos(c, argc, argv, 3, &x, &y))) {
++				return false;
++			}
++		}
++		if (drag && !(m = sy_pos2(c, argc, argv, 3 + n, x, y, &x2, &y2))) {
++			return false;
++		}
++		if (!sy_done(c, 3 + n + m, argc)) {
++			return false;
++		}
++		if (!down && !tap && !drag) { // move
++			if (!d->exists || !ts->in) {
++				return FAIL("%s is not in proximity", argv[1]);
++			}
++			sy_tool_at(c, kind, slot, t, x, y);
++			return true;
++		}
++		if (d->exists && ts->down) {
++			return FAIL("%s is already down", argv[1]);
++		}
++		sy_ensure(c, kind, slot);
++		sy_tool_at(c, kind, slot, t, x, y);
++		if ((a = PUSH(OP_TOOL_TIP))) {
++			a->tool = t;
++			a->flag = true;
++		}
++		ts->down = true;
++		if (down) {
++			return true;
++		}
++		for (int i = 1; drag && i <= SY_STEPS; i++) {
++			sy_tool_at(c, kind, slot, t, x + (x2 - x) * i / SY_STEPS,
++				y + (y2 - y) * i / SY_STEPS);
++		}
++		if ((a = PUSH(OP_TOOL_TIP))) {
++			a->tool = t;
++		}
++		ts->down = false;
++		return true;
++	}
++	if (strcmp(verb, "button") == 0) {
++		int b = -1;
++		for (int i = 0; argc == 5 && i < 3; i++) {
++			if (libevdev_event_code_from_name(EV_KEY, argv[3]) == (int)sy_tool_buttons[i]) {
++				b = i;
++			}
++		}
++		bool press = argc == 5 && strcmp(argv[4], "press") == 0;
++		bool release = argc == 5 && strcmp(argv[4], "release") == 0;
++		if (b < 0 || (!press && !release)) {
++			return INVALID("usage: synth tablet TOOL button BTN_STYLUS|BTN_STYLUS2|"
++				"BTN_STYLUS3 press|release");
++		}
++		if (press == !!(d->exists && (ts->buttons & (1u << b)))) {
++			return FAIL("%s is %s", argv[3], press ? "already pressed" : "not pressed");
++		}
++		sy_ensure(c, kind, slot);
++		if (!ts->in) {
++			sy_tool_at(c, kind, slot, t, c->seat->cursor->cursor->x,
++				c->seat->cursor->cursor->y);
++		}
++		ts->buttons ^= 1u << b;
++		if ((a = PUSH(OP_TOOL_BUTTON))) {
++			a->tool = t;
++			a->code = sy_tool_buttons[b];
++			a->flag = press;
++		}
++		return true;
++	}
++	/* axes */
++	static const struct {
++		const char *name;
++		uint32_t mask;
++		int nargs;
++		double lo, hi;
++	} axes[] = {
++		{ "pressure", WLR_TABLET_TOOL_AXIS_PRESSURE, 1, 0, 1 },
++		{ "distance", WLR_TABLET_TOOL_AXIS_DISTANCE, 1, 0, 1 },
++		{ "tilt", WLR_TABLET_TOOL_AXIS_TILT_X | WLR_TABLET_TOOL_AXIS_TILT_Y, 2, -90, 90 },
++		{ "rotation", WLR_TABLET_TOOL_AXIS_ROTATION, 1, 0, 360 },
++		{ "slider", WLR_TABLET_TOOL_AXIS_SLIDER, 1, -1, 1 },
++		{ "wheel", WLR_TABLET_TOOL_AXIS_WHEEL, 1, -360, 360 },
++	};
++	for (size_t i = 0; i < sizeof(axes) / sizeof(axes[0]); i++) {
++		if (strcmp(verb, axes[i].name) != 0) {
++			continue;
++		}
++		double v[2] = {0};
++		if (argc != 3 + axes[i].nargs) {
++			return INVALID("usage: synth tablet TOOL %s VALUE%s", verb,
++				axes[i].nargs > 1 ? " VALUE" : "");
++		}
++		for (int j = 0; j < axes[i].nargs; j++) {
++			if (!sy_parse_double(argv[3 + j], axes[i].lo, axes[i].hi, &v[j])) {
++				return INVALID("bad %s value '%s'", verb, argv[3 + j]);
++			}
++		}
++		sy_ensure(c, kind, slot);
++		if (!ts->in) {
++			sy_tool_at(c, kind, slot, t, c->seat->cursor->cursor->x,
++				c->seat->cursor->cursor->y);
++		}
++		if ((a = PUSH(OP_TOOL_AXIS))) {
++			a->tool = t;
++			a->mask = axes[i].mask;
++			a->v[0] = v[0];
++			a->v[1] = v[1];
++		}
++		return true;
++	}
++	return INVALID("unknown tablet action '%s'", verb);
++}
++
++/* ---- tablet pad */
++
++static bool sy_cmd_pad(struct sy_ctx *c, enum sy_kind kind, int slot,
++		int argc, char **argv) {
++	const char *verb = argc > 1 ? argv[1] : "";
++	struct sy_dev_state *d = sy_dev(c, kind, slot);
++	struct sy_action *a;
++	long n;
++	double pos;
++	if (strcmp(verb, "button") == 0) {
++		bool press = argc == 4 && strcmp(argv[3], "press") == 0;
++		bool release = argc == 4 && strcmp(argv[3], "release") == 0;
++		if ((!press && !release) || !sy_parse_long(argv[2], 0, SY_PAD_BUTTONS - 1, &n)) {
++			return INVALID("usage: synth pad button 0-%d press|release", SY_PAD_BUTTONS - 1);
++		}
++		if (press == !!(d->exists && (d->pad_btns & (1u << n)))) {
++			return FAIL("pad button %ld is %s", n, press ? "already pressed" : "not pressed");
++		}
++		sy_ensure(c, kind, slot);
++		d->pad_btns ^= 1u << n;
++		if ((a = PUSH(OP_PAD_BUTTON))) {
++			a->code = (uint32_t)n;
++			a->flag = press;
++			a->id = (int32_t)d->pad_mode;
++		}
++		return true;
++	}
++	if (strcmp(verb, "ring") == 0 || strcmp(verb, "strip") == 0) {
++		bool ring = verb[0] == 'r';
++		if (argc != 4 || !sy_parse_long(argv[2], 0, 0, &n) ||
++				!sy_parse_double(argv[3], -1, ring ? 360 : 1, &pos) ||
++				(pos < 0 && pos != -1)) {
++			return INVALID("usage: synth pad ring 0 ANGLE|-1 | strip 0 POS|-1");
++		}
++		sy_ensure(c, kind, slot);
++		if ((a = PUSH(ring ? OP_PAD_RING : OP_PAD_STRIP))) {
++			a->code = (uint32_t)n;
++			a->v[0] = pos;
++			a->id = (int32_t)d->pad_mode;
++		}
++		return true;
++	}
++	if (strcmp(verb, "mode") == 0) {
++		if (argc != 3 || !sy_parse_long(argv[2], 0, SY_PAD_MODES - 1, &n)) {
++			return INVALID("usage: synth pad mode 0-%d", SY_PAD_MODES - 1);
++		}
++		sy_ensure(c, kind, slot);
++		d->pad_mode = (unsigned int)n;
++		return true;
++	}
++	return INVALID("usage: synth pad button|ring|strip|mode ...");
++}
++
++/* ---- switches */
++
++static bool sy_cmd_switch(struct sy_ctx *c, enum sy_kind kind, int slot,
++		int argc, char **argv) {
++	const char *verb = argc == 2 ? argv[1] : "";
++	struct sy_dev_state *d = sy_dev(c, kind, slot);
++	bool on;
++	if (strcmp(verb, "on") == 0) {
++		on = true;
++	} else if (strcmp(verb, "off") == 0) {
++		on = false;
++	} else if (strcmp(verb, "toggle") == 0) {
++		on = !(d->exists && d->on);
++	} else {
++		return INVALID("usage: synth lid|tabletmode on|off|toggle");
++	}
++	if (d->exists && d->on == on) {
++		return FAIL("%s is already %s", argv[0], on ? "on" : "off");
++	}
++	if (!d->exists && !on) {
++		return FAIL("%s is already off", argv[0]);
++	}
++	sy_ensure(c, kind, slot);
++	d->on = on;
++	struct sy_action *a = PUSH(OP_SWITCH);
++	if (a) {
++		a->flag = on;
++	}
++	return true;
++}
++
++static const char sy_usage[] =
++	"usage: synth add DEV [map OUTPUT] | remove|unplug DEV|all | reset | "
++	"kbd|kbd2 ... | ptr|ptr2 ... | touch|touch2 ... | tablet TOOL ... | "
++	"pad ... | lid|tabletmode on|off|toggle";
++
++struct cmd_results *cmd_synth(int argc, char **argv) {
++	if (!config->active || config->reading || config->validating) {
++		return cmd_results_new(CMD_FAILURE, "synth can only be used at runtime");
++	}
++	if (argc < 1) {
++		return cmd_results_new(CMD_INVALID, "%s", sy_usage);
++	}
++	if (!sy_inited) {
++		wl_list_init(&sy_queue);
++		sy_backend_destroy.notify = sy_handle_backend_destroy;
++		wl_signal_add(&server.backend->events.destroy, &sy_backend_destroy);
++		sy_inited = true;
++	}
++
++	struct sy_ctx *c = &sy_ctx;
++	c->st = sy_state;
++	wl_list_init(&c->actions);
++	c->seat = config->handler_context.seat;
++	if (!c->seat) {
++		c->seat = input_manager_get_default_seat();
++	}
++	c->invalid = false;
++	c->err[0] = '\0';
++
++	bool ok;
++	enum sy_kind kind;
++	int slot;
++	if (!c->seat) {
++		ok = FAIL("no seat");
++	} else if (strcmp(argv[0], "add") == 0) {
++		ok = sy_cmd_add(c, argc, argv);
++	} else if (strcmp(argv[0], "remove") == 0) {
++		ok = sy_cmd_remove(c, argc, argv, true);
++	} else if (strcmp(argv[0], "unplug") == 0) {
++		ok = sy_cmd_remove(c, argc, argv, false);
++	} else if (strcmp(argv[0], "reset") == 0 && argc == 1) {
++		char *all[] = { "remove", "all" };
++		ok = sy_cmd_remove(c, 2, all, true);
++	} else if (sy_parse_dev(argv[0], &kind, &slot)) {
++		switch (kind) {
++		case SY_KBD:
++			ok = sy_cmd_kbd(c, kind, slot, argc, argv);
++			break;
++		case SY_PTR:
++			ok = sy_cmd_ptr(c, kind, slot, argc, argv);
++			break;
++		case SY_TOUCH:
++			ok = sy_cmd_touch(c, kind, slot, argc, argv);
++			break;
++		case SY_TABLET:
++			ok = sy_cmd_tablet(c, kind, slot, argc, argv);
++			break;
++		case SY_PAD:
++			ok = sy_cmd_pad(c, kind, slot, argc, argv);
++			break;
++		case SY_LID:
++		case SY_TMODE:
++			ok = sy_cmd_switch(c, kind, slot, argc, argv);
++			break;
++		case SY_KIND_N:
++		default:
++			ok = INVALID("%s", sy_usage);
++			break;
++		}
++	} else {
++		ok = INVALID("%s", sy_usage);
++	}
++
++	if (!ok || c->err[0]) {
++		struct sy_action *a, *tmp;
++		wl_list_for_each_safe(a, tmp, &c->actions, link) {
++			wl_list_remove(&a->link);
++			sy_action_free(a);
++		}
++		const char *err = c->err[0] ? c->err : "failed";
++		sway_log(SWAY_DEBUG, "synth: command failed: %s", err);
++		return cmd_results_new(c->invalid ? CMD_INVALID : CMD_FAILURE,
++			"synth: %s", err);
++	}
++
++	sy_state = c->st;
++	wl_list_insert_list(sy_queue.prev, &c->actions);
++	if (!wl_list_empty(&sy_queue) && !sy_idle) {
++		sy_idle = wl_event_loop_add_idle(server.wl_event_loop, sy_flush, NULL);
++	}
++	return cmd_results_new(CMD_SUCCESS, NULL);
++}
+diff -ruN a/sway/commands.c b/sway/commands.c
+--- a/sway/commands.c	2026-12-02 01:32:18
++++ b/sway/commands.c	2026-12-02 01:32:18
+@@ -137,6 +137,7 @@
+ 	{ "splitv", cmd_splitv },
+ 	{ "sticky", cmd_sticky },
+ 	{ "swap", cmd_swap },
++	{ "synth", cmd_synth },
+ 	{ "title_format", cmd_title_format },
+ 	{ "unmark", cmd_unmark },
+ 	{ "urgent", cmd_urgent },
+diff -ruN a/sway/meson.build b/sway/meson.build
+--- a/sway/meson.build	2026-12-02 01:32:18
++++ b/sway/meson.build	2026-12-02 01:32:18
+@@ -112,6 +112,7 @@
+ 	'commands/swaybg_command.c',
+ 	'commands/swaynag_command.c',
+ 	'commands/swap.c',
++	'commands/synth.c',
+ 	'commands/tiling_drag.c',
+ 	'commands/tiling_drag_threshold.c',
+ 	'commands/title_align.c',
