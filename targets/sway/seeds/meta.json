@@ -201,6 +201,120 @@
   ],
   "persistent": "creates a HEADLESS-N output (outputs accumulate)"
  },
+ "valid/synth_floating_move_resize.wlfz": {
+  "allow_errors": false,
+  "desc": "floating window: title drag (move_floating), border and corner drags (resize_floating), Super+drag move/resize, keys with modifiers and bindings",
+  "expect": [
+   "xdg_toplevel.configure"
+  ],
+  "experr": null,
+  "ifaces": [
+   "wl_compositor",
+   "wl_shm",
+   "xdg_wm_base",
+   "zxdg_decoration_manager_v1"
+  ],
+  "persistent": "synth devices are reset at the end; outputs made with create_output accumulate"
+ },
+ "valid/synth_gestures_switches.wlfz": {
+  "allow_errors": false,
+  "desc": "touchpad gestures to a pointer-gestures client, scroll sources, lid and tablet-mode switches, two keyboards with grouping on and off",
+  "expect": [
+   "zwp_pointer_gesture_swipe_v1.begin",
+   "zwp_pointer_gesture_pinch_v1.end"
+  ],
+  "experr": null,
+  "ifaces": [
+   "wl_compositor",
+   "wl_seat",
+   "wl_shm",
+   "xdg_wm_base",
+   "zwp_pointer_gestures_v1",
+   "zxdg_decoration_manager_v1"
+  ],
+  "persistent": "synth devices are reset at the end; outputs made with create_output accumulate"
+ },
+ "valid/synth_hotplug_mid_op.wlfz": {
+  "allow_errors": false,
+  "desc": "devices removed or unplugged while they hold seat state: touch on a title, button on a border, tool tip down, key and gesture held, then the windows close",
+  "expect": [
+   "xdg_toplevel.configure"
+  ],
+  "experr": null,
+  "ifaces": [
+   "wl_compositor",
+   "wl_shm",
+   "xdg_wm_base",
+   "zxdg_decoration_manager_v1"
+  ],
+  "persistent": "synth devices are reset at the end; outputs made with create_output accumulate"
+ },
+ "valid/synth_ptr_resize_tiling.wlfz": {
+  "allow_errors": false,
+  "desc": "real pointer drags tiled borders and corners (resize_tiling), titles (move_tiling) and scrolls",
+  "expect": [
+   "wl_pointer.enter"
+  ],
+  "experr": null,
+  "ifaces": [
+   "wl_compositor",
+   "wl_seat",
+   "wl_shm",
+   "xdg_wm_base",
+   "zxdg_decoration_manager_v1"
+  ],
+  "persistent": "synth devices are reset at the end; outputs made with create_output accumulate"
+ },
+ "valid/synth_tablet_client.wlfz": {
+  "allow_errors": false,
+  "desc": "tablet tool + pad on a tablet-v2 client: proximity, tip, motion, axes, buttons, tool switch, pad buttons/ring/strip; a tool tip on a title (move_tiling)",
+  "expect": [
+   "zwp_tablet_seat_v2.tablet_added",
+   "zwp_tablet_seat_v2.tool_added"
+  ],
+  "experr": null,
+  "ifaces": [
+   "wl_compositor",
+   "wl_seat",
+   "wl_shm",
+   "xdg_wm_base",
+   "zwp_tablet_manager_v2",
+   "zxdg_decoration_manager_v1"
+  ],
+  "persistent": "synth devices are reset at the end; outputs made with create_output accumulate"
+ },
+ "valid/synth_touch_client.wlfz": {
+  "allow_errors": false,
+  "desc": "client with wl_touch: down/motion/up/cancel on its surface (seatop_down), two fingers, a touchscreen mapped to an output that goes away mid-touch",
+  "expect": [
+   "wl_touch.down",
+   "wl_touch.frame"
+  ],
+  "experr": null,
+  "ifaces": [
+   "wl_compositor",
+   "wl_seat",
+   "wl_shm",
+   "xdg_wm_base",
+   "zxdg_decoration_manager_v1"
+  ],
+  "persistent": "synth devices are reset at the end; outputs made with create_output accumulate"
+ },
+ "valid/synth_touch_titlebar_drag.wlfz": {
+  "allow_errors": false,
+  "desc": "touchscreen: tap titles, drag a tiled title onto another view (move_tiling), hold a tab while the tree changes",
+  "expect": [
+   "xdg_toplevel.configure"
+  ],
+  "experr": null,
+  "ifaces": [
+   "wl_compositor",
+   "wl_shm",
+   "xdg_wm_base",
+   "zxdg_decoration_manager_v1"
+  ],
+  "persistent": "synth devices are reset at the end; outputs made with create_output accumulate"
+ },
  "valid/tearing_content_alpha.wlfz": {
   "allow_errors": false,
   "desc": "tearing-control hints, content-type values, alpha-modifier multipliers on a toplevel and subsurface",

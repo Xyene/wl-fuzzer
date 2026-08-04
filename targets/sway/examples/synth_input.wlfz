@@ -1,0 +1,52 @@
+# wlfz v1
+# Synthetic input devices through `ctl "synth ..."` (builds with
+# targets/sway/synth-input.patch, e.g. --build asan-input). On a build
+# without the patch every synth command lands in ctl_failed instead. (No
+# wl_pointer/wl_touch here: on such a build the seat may lack the
+# capability; targets/sway/seeds/valid/synth_* cover client delivery.)
+connect c0
+bind c0 comp wl_compositor 6
+bind c0 shm wl_shm 1
+bind c0 wm xdg_wm_base 5
+ctl "synth reset"
+ctl "synth add touch"
+ctl "synth add kbd"
+roundtrip c0
+req comp.create_surface new:surf
+req wm.get_xdg_surface new:xs o:surf
+req xs.get_toplevel new:top
+req top.set_app_id s:"wlfz.synth"
+req surf.commit
+roundtrip c0
+req xs.ack_configure u:$ev:xs.configure.0
+req shm.create_pool new:pool h:shm:4096000:80 i:4096000
+req pool.create_buffer new:buf i:0 i:1280 i:800 i:5120 u:1
+req surf.attach o:buf i:0 i:0
+req surf.commit
+roundtrip c0
+wait 20
+# pointer: created on first use; enter, buttons, axis
+ctl "synth ptr move @focused:content"
+ctl "synth ptr click BTN_LEFT"
+ctl "synth ptr scroll v 2"
+ctl "synth kbd tap KEY_LEFTSHIFT KEY_A"
+# touchscreen on the window, two fingers
+ctl "synth touch down 0 @focused:center"
+ctl "synth touch down 1 @ws:tl"
+ctl "synth touch motion 0 @focused:content"
+ctl "synth touch up all"
+# tablet tool and pad, switches
+ctl "synth tablet pen tap @focused:center"
+ctl "synth pad button 0 press"
+ctl "synth lid toggle"
+roundtrip c0
+# skip:ctl_denied: chaining, criteria, and the "input " keyword
+ctl "synth kbd tap KEY_A; exec foot"
+ctl "[app_id=\"wlfz.synth\"] synth reset"
+ctl "synth input kbd"
+# ctl_failed: no such key, a target that does not exist, bad syntax
+ctl "synth kbd tap KEY_NOSUCHKEY"
+ctl "synth ptr click BTN_LEFT @tab:0"
+ctl "synth touch up 7"
+ctl "synth reset"
+roundtrip c0

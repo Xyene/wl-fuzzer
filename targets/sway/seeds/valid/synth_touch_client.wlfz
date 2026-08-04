@@ -1,0 +1,107 @@
+# wlfz v1
+# valid/synth_touch_client: client with wl_touch: down/motion/up/cancel on its surface (seatop_down), two fingers, a touchscreen mapped to an output that goes away mid-touch
+# expect: wl_touch.down wl_touch.frame
+# PERSISTENT: synth devices are reset at the end; outputs made with create_output accumulate
+
+connect c0
+ctl "synth add touch"
+roundtrip c0
+bind c0 c0_seat wl_seat 9
+req c0_seat.get_touch new:c0_touch
+bind c0 c0_wm xdg_wm_base 5
+bind c0 c0_comp wl_compositor 6
+req c0_comp.create_surface new:w0
+req c0_wm.get_xdg_surface new:w0_xs o:w0
+req w0_xs.get_toplevel new:w0_t
+req w0_t.set_title s:"wlfz w0"
+req w0_t.set_app_id s:"wlfz.w0"
+bind c0 c0_deco zxdg_decoration_manager_v1 2
+req c0_deco.get_toplevel_decoration new:w0_deco o:w0_t
+req w0_deco.set_mode u:2
+req w0.commit
+roundtrip c0
+req c0_wm.pong u:$ev:c0_wm.ping.0
+req w0_xs.ack_configure u:$ev:w0_xs.configure.0
+bind c0 c0_shm wl_shm 2
+req c0_shm.create_pool new:w0_buf_pool h:shm:240000:80 i:240000
+req w0_buf_pool.create_buffer new:w0_buf i:0 i:300 i:200 i:1200 u:1
+req w0.attach o:w0_buf i:0 i:0
+req w0.damage_buffer i:0 i:0 i:300 i:200
+req w0.commit
+roundtrip c0
+req w0_xs.ack_configure u:$ev:w0_xs.configure.0
+req w0.commit
+req c0_comp.create_surface new:w1
+req c0_wm.get_xdg_surface new:w1_xs o:w1
+req w1_xs.get_toplevel new:w1_t
+req w1_t.set_title s:"wlfz w1"
+req w1_t.set_app_id s:"wlfz.w1"
+req c0_deco.get_toplevel_decoration new:w1_deco o:w1_t
+req w1_deco.set_mode u:2
+req w1.commit
+roundtrip c0
+req w1_xs.ack_configure u:$ev:w1_xs.configure.0
+req c0_shm.create_pool new:w1_buf_pool h:shm:240000:80 i:240000
+req w1_buf_pool.create_buffer new:w1_buf i:0 i:300 i:200 i:1200 u:1
+req w1.attach o:w1_buf i:0 i:0
+req w1.damage_buffer i:0 i:0 i:300 i:200
+req w1.commit
+roundtrip c0
+req w1_xs.ack_configure u:$ev:w1_xs.configure.0
+req w1.commit
+roundtrip c0
+req w0_xs.ack_configure u:$ev:w0_xs.configure.0
+req w0.commit
+roundtrip c0
+req w1.commit
+roundtrip c0
+roundtrip c0
+wait 10
+req c0_shm.create_pool new:w0_fpool h:shm:4096000:a0 i:4096000
+req w0_fpool.create_buffer new:w0_fb i:0 i:$ev:w0_t.configure.0 i:$ev:w0_t.configure.1 i:5120 u:1
+req w0.attach o:w0_fb i:0 i:0
+req w0.commit
+roundtrip c0
+req c0_shm.create_pool new:w1_fpool h:shm:4096000:a0 i:4096000
+req w1_fpool.create_buffer new:w1_fb i:0 i:$ev:w1_t.configure.0 i:$ev:w1_t.configure.1 i:5120 u:1
+req w1.attach o:w1_fb i:0 i:0
+req w1.commit
+roundtrip c0
+roundtrip c0
+req w0.commit
+roundtrip c0
+req w1.commit
+roundtrip c0
+roundtrip c0
+wait 10
+ctl "synth touch down 0 @view:0:content"
+ctl "synth touch down 1 @view:1:content"
+ctl "synth touch motion 0 @view:1:content"
+ctl "synth touch motion 1 @view:0:title"
+roundtrip c0
+ctl "synth touch up 1"
+ctl "synth touch cancel 0"
+roundtrip c0
+ctl "synth touch drag @view:1:content @view:0:content"
+ctl "synth touch hold @view:0:content"
+req w0.attach o:null i:0 i:0
+req w0.commit
+roundtrip c0
+ctl "synth touch motion 0 @view:0:content"
+ctl "synth touch up all"
+ctl "create_output"
+roundtrip c0
+ctl "synth add touch2 map HEADLESS-2"
+ctl "synth touch2 hold @output:1:center"
+ctl "synth touch2 hold @output:1:tl"
+ctl "output HEADLESS-2 disable"
+roundtrip c0
+ctl "synth touch2 motion 0 @ws:center"
+ctl "synth touch2 up all"
+ctl "output HEADLESS-2 enable"
+ctl "synth touch2 tap @output:1:center"
+ctl "synth touch hold @view:0:content"
+ctl "synth unplug touch"
+roundtrip c0
+ctl "synth reset"
+roundtrip c0
