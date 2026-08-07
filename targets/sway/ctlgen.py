@@ -6,6 +6,54 @@ WS = ["1", "2", "3", "x", "9", "0", "s1"]
 OUTS = ["HEADLESS-1", "HEADLESS-2", "HEADLESS-3", "HEADLESS-9"]
 DIRS = ["left", "right", "up", "down"]
 
+# Output modes and scales are limited to what real displays report and what
+# users set; ctl_allowlist.txt has the same lists. Modes are grouped by the
+# highest refresh rate real panels of that size offer. Sources: VESA DMT and
+# CTA-861 timings, plus panels sold with these modes (laptops, tablets, the
+# Steam Deck, small TFTs, 21:9/32:9 and 5K-8K monitors). See README.md.
+RATES_60 = ["23.976", "24", "25", "29.97", "30", "48", "50", "59.94", "60"]
+RATES_120 = RATES_60 + ["72", "75", "85", "90", "100", "119.88", "120"]
+RATES_240 = RATES_120 + ["144", "165", "170", "175", "180", "200", "240"]
+RATES_360 = RATES_240 + ["280", "300", "360"]
+MODES = [  # (modes, refresh rates)
+    (["320x240", "480x320", "640x480", "720x480", "720x576", "800x480", "800x600",
+      "1024x600", "1024x768", "1152x864", "1280x720", "1280x768", "1280x800",
+      "1280x1024", "1360x768", "1366x768", "1440x900", "1600x900", "1600x1200",
+      "1680x1050", "720x1440", "800x1280", "1080x1920", "1200x1920", "1600x2560",
+      "2160x1440", "2256x1504", "2880x1800", "2880x1920", "3000x2000", "3200x1800",
+      "3840x2400", "4096x2160"], RATES_120),
+    (["1920x1080", "2560x1440"], RATES_360),
+    (["1920x1200", "2560x1080", "2560x1600", "3440x1440", "3840x1080", "3840x1600",
+      "3840x2160", "5120x1440", "5120x2160", "7680x2160"], RATES_240),
+    (["5120x2880", "6016x3384", "7680x4320"], RATES_60),
+]
+# every output's buffers live in /dev/shm (an 8K one is ~127 MiB): keep
+# modes larger than 3840x2160 rare
+BIG_MODE_RATIO = 0.03
+SCALES = ["0.5", "0.75", "1", "1.25", "1.5", "1.75", "2", "2.25", "2.5", "2.75",
+          "3", "3.25", "3.5", "3.75", "4"]
+
+
+def _area(m):
+    w, h = m.split("x")
+    return int(w) * int(h)
+
+
+def _mode(r):
+    big = r.random() < BIG_MODE_RATIO
+    pool = [(m, rates) for ms, rates in MODES for m in ms
+            if (_area(m) > 3840 * 2160) == big]
+    m, rates = r.choice(pool)
+    k = r.random()
+    if k < 0.4:
+        return m
+    if k < 0.45:
+        return m + "@0Hz"
+    rate = r.choice(rates)
+    if "." not in rate and r.random() < 0.2:
+        rate += ".000"
+    return m + "@" + rate + "Hz"
+
 
 def _num(r, lo=0, hi=9999, edge=(0, 1, 9999)):
     return str(r.choice(edge)) if r.random() < 0.3 else str(r.randint(lo, hi))
@@ -118,11 +166,11 @@ def gen(r: random.Random) -> str:
     if t == 28:
         return o + "transform " + r.choice(["normal", "90", "180", "270", "flipped", "flipped-90", "flipped-180", "flipped-270"]) + r.choice(["", "", " clockwise", " anticlockwise"])
     if t == 29:
-        return o + "scale " + r.choice(["0", "0.001", "0.5", "1", "1.333", "2", "3.999", "4"])
+        return o + "scale " + r.choice(SCALES)
     if t == 30:
         return o + "position %s%s%s" % (r.choice(["", "-"]) + _num(r, 0, 99999, (0, 99999)), " ", r.choice(["", "-"]) + _num(r, 0, 99999, (0, 99999)))
     if t == 31:
-        return o + "mode %s%dx%d" % (r.choice(["", "--custom "]), r.choice([1, 7, 640, 1280, 3840]), r.choice([1, 9, 480, 720, 2160])) + r.choice(["", "@60Hz", "@1Hz", "@999.999Hz"])
+        return o + "%s %s%s" % (r.choice(["mode", "mode", "resolution", "res"]), r.choice(["", "--custom "]), _mode(r))
     if t == 32:
         return o + r.choice(["scale_filter " + r.choice(["linear", "nearest", "smart"]), "adaptive_sync " + r.choice(["on", "off", "toggle"]),
             "subpixel " + r.choice(["rgb", "bgr", "none"]), "render_bit_depth " + r.choice(["6", "8", "10"]),
