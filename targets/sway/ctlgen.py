@@ -208,6 +208,9 @@ BTNS = ["BTN_LEFT"] * 4 + ["BTN_RIGHT", "BTN_MIDDLE", "BTN_SIDE", "BTN_EXTRA"]
 # generated totem command would end the run in that one bucket
 TOOLS = ["pen"] * 3 + ["eraser", "brush", "pencil", "airbrush", "mouse", "lens"]
 DEVS = ["kbd", "kbd2", "ptr", "ptr2", "touch", "touch2", "tablet", "pad", "lid", "tabletmode"]
+# libinput: swipes take 3+ fingers, pinches 2+, holds 1+; touchpads count
+# up to 5
+MIN_FINGERS = {"swipe": 3, "pinch": 2, "hold": 1}
 BOX = ["center", "tl", "tr", "bl", "br", "left", "right", "top", "bottom"]
 SIDES = ["left", "right", "top", "bottom"]
 CORNERS = ["tl", "tr", "bl", "br"]
@@ -302,14 +305,14 @@ def gen_synth(r: random.Random) -> str:
     if t == 16:
         g = r.random()
         if g < 0.4:
-            return ptr + "swipe %d %d %d" % (r.choice([3, 3, 4, 2, 5]), r.choice([0, 200, -200, 40]), r.choice([0, 200, -200, 40]))
+            return ptr + "swipe %d %d %d" % (r.choice([3, 3, 4, 4, 5]), r.choice([0, 200, -200, 40]), r.choice([0, 200, -200, 40]))
         if g < 0.7:
-            return ptr + "pinch %d %s %s" % (r.choice([2, 2, 3, 4]), r.choice(["0.5", "2", "1", "0.01", "100"]),
-                                             r.choice(["0", "90", "-45", "360"]))
+            return ptr + "pinch %d %s %s" % (r.choice([2, 2, 3, 4]), r.choice(["0.5", "2", "1", "0.1", "10"]),
+                                             r.choice(["0", "90", "-45", "180"]))
         return ptr + "hold %d" % r.choice([1, 3, 3, 4])
     if t == 17:
         kind = r.choice(["swipe", "pinch", "hold"])
-        step = r.choice(["begin %d" % r.randint(1, 5), "end", "end cancel",
+        step = r.choice(["begin %d" % r.randint(MIN_FINGERS[kind], 5), "end", "end cancel",
                          "update %d %d" % (r.randint(-50, 50), r.randint(-50, 50))])
         if kind == "pinch" and step.startswith("update"):
             step += " %s %s" % (r.choice(["0.5", "1.5", "1"]), r.choice(["0", "15", "-30"]))
@@ -330,12 +333,12 @@ def gen_synth(r: random.Random) -> str:
         return tool + r.choice(["button %s %s" % (r.choice(["BTN_STYLUS", "BTN_STYLUS2", "BTN_STYLUS3"]),
                                                     r.choice(["press", "release"])),
                                 "pressure " + _f(r, 0, 1), "distance " + _f(r, 0, 1),
-                                "tilt %s %s" % (_f(r, -90, 90, 1), _f(r, -90, 90, 1)),
-                                "rotation " + _f(r, 0, 360, 1), "slider " + _f(r, -1, 1),
+                                "tilt %s %s" % (_f(r, -64, 64, 1), _f(r, -64, 64, 1)),
+                                "rotation " + _f(r, 0, 359.9, 1), "slider " + _f(r, -1, 1),
                                 "wheel " + _f(r, -30, 30, 1)])
     if t == 25:
         return "synth pad " + r.choice(["button %d %s" % (r.randint(0, 3), r.choice(["press", "release"])),
-                                        "ring 0 " + r.choice(["-1", _f(r, 0, 360, 1)]),
+                                        "ring 0 " + r.choice(["-1", _f(r, 0, 359.9, 1)]),
                                         "strip 0 " + r.choice(["-1", _f(r, 0, 1)]),
                                         "mode %d" % r.randint(0, 1)])
     if t == 26:
