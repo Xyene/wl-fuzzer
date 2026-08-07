@@ -28,7 +28,7 @@ MODES = [  # (modes, refresh rates)
     (["5120x2880", "6016x3384", "7680x4320"], RATES_60),
 ]
 # every output's buffers live in /dev/shm (an 8K one is ~127 MiB): keep
-# modes larger than 3840x2160 rare
+# modes larger than 3840x2160 rare and on one output, never on `output *`
 BIG_MODE_RATIO = 0.03
 SCALES = ["0.5", "0.75", "1", "1.25", "1.5", "1.75", "2", "2.25", "2.5", "2.75",
           "3", "3.25", "3.5", "3.75", "4"]
@@ -170,7 +170,10 @@ def gen(r: random.Random) -> str:
     if t == 30:
         return o + "position %s%s%s" % (r.choice(["", "-"]) + _num(r, 0, 99999, (0, 99999)), " ", r.choice(["", "-"]) + _num(r, 0, 99999, (0, 99999)))
     if t == 31:
-        return o + "%s %s%s" % (r.choice(["mode", "mode", "resolution", "res"]), r.choice(["", "--custom "]), _mode(r))
+        m = _mode(r)
+        if _area(m.split("@")[0]) > 3840 * 2160:
+            o = "output %s " % r.choice(OUTS)
+        return o + "%s %s%s" % (r.choice(["mode", "mode", "resolution", "res"]), r.choice(["", "--custom "]), m)
     if t == 32:
         return o + r.choice(["scale_filter " + r.choice(["linear", "nearest", "smart"]), "adaptive_sync " + r.choice(["on", "off", "toggle"]),
             "subpixel " + r.choice(["rgb", "bgr", "none"]), "render_bit_depth " + r.choice(["6", "8", "10"]),
