@@ -48,8 +48,8 @@ regexes in `ctl_allowlist.txt` (each wrapped as `^(RE)$`). These cover:
 - focus, move, layout, split, fullscreen, floating, sticky, kill,
   scratchpad, workspace, mark/unmark, swap, resize, border, opacity, gaps
   and inhibit_idle;
-- output enable/disable/dpms/power/transform, scale ≤ 4, position, and
-  mode/resolution up to 3840x2160;
+- output enable/disable/dpms/power/transform, scale, position, and
+  mode/resolution, limited to real values (see "Realistic hardware values");
 - create_output and seat cursor commands;
 - a `[criteria]` prefix.
 
@@ -60,6 +60,78 @@ persist across programs, and each costs a swapchain in /dev/shm. Without
 The engine inserts ctl ops with weight 4 from 45 fixed samples by default;
 `--ctl-weight 14 --ctl-gen-ratio 0.85` draws most of them from `ctlgen.py`
 instead, which found most of the tree-state bugs.
+
+### Realistic hardware values
+
+Only values a real device reports, or a user sets, are allowed and
+generated: a crash that needs a 1000 Hz display or a 1x1 mode is not worth
+chasing. Client protocol input is not limited this way (a client may send
+any `zwlr_output_configuration_head_v1.set_custom_mode`).
+`ctl_allowlist.txt` and `ctlgen.py` hold the same lists.
+
+| value | before | now |
+|---|---|---|
+| output mode (`mode`, `resolution`, `res`, with or without `--custom`) | any WxH from 1x1 to 3840x2160 | 48 real modes from 320x240 to 7680x4320 (below) |
+| refresh rate | 0-999.999 Hz | none, 0 (sway picks), or 23.976, 24, 25, 29.97, 30, 48, 50, 59.94, 60, 72, 75, 85, 90, 100, 119.88, 120, 144, 165, 170, 175, 180, 200, 240, 280, 300, 360 Hz, capped per mode group |
+| output scale | 0-4 in steps of 0.001 | 0.5-4 in steps of 0.25 |
+| gesture fingers | 1-5 for swipe, pinch and hold | swipe 3-5, pinch 2-5, hold 1-5 |
+| pinch scale / rotation | 0-999.999 / up to 999 degrees (sway: 0.01-100 / +-360) | 0.1-10 / up to 180 degrees (45 per update) |
+| swipe / pinch update deltas | up to 9999 | up to 999 |
+| scroll clicks | up to 99 | 1-20 |
+| tablet pressure, distance | -999.999-999.999 | 0-1 |
+| tablet tilt | -99.999-99.999 (sway: +-90) | +-64 degrees |
+| tablet rotation, pad ring | -999.999-999.999 / 0-999.999 | 0 to below 360 degrees |
+| tablet slider, pad strip | -999.999-999.999 / 0-999.999 | -1-1, 0-1 |
+| tablet wheel | -999.999-999.999 (sway: +-360) | up to 90 degrees |
+
+Unchanged because they are already real: the 8 transforms, `adaptive_sync`,
+`render_bit_depth 6|8|10`, `max_render_time` (a user setting), positions,
+10 touch slots, 4 pad buttons with 1 ring, 1 strip and 2 modes, and the
+synth devices' sizes (a 290x180 mm touchscreen; a 224x148 mm tablet with
+the USB id of a Wacom Intuos Pro M, `056a:0357`, which libwacom lists at
+229x152 mm). Absolute synth positions are clamped to the
+device. `create_output` stays at 4 per program; outputs accumulate across
+programs until the instance restarts (`--restart-n`, 200 programs by
+default), so an instance can hold more outputs than a real machine.
+
+Modes, grouped by the highest refresh rate real panels of that size offer:
+
+| refresh up to | modes |
+|---|---|
+| 120 Hz | 320x240, 480x320, 800x480 (small TFTs); 640x480, 800x600, 1024x768, 1152x864, 1280x768, 1280x800, 1280x1024, 1360x768, 1366x768, 1440x900, 1600x900, 1600x1200, 1680x1050 (VESA DMT); 720x480, 720x576, 1280x720 (CTA-861); 1024x600 (netbooks); 720x1440, 800x1280, 1080x1920, 1200x1920, 1600x2560 (portrait phone, handheld and tablet panels, e.g. the Steam Deck's 800x1280); 2160x1440, 2256x1504, 2880x1800, 2880x1920, 3000x2000, 3200x1800, 3840x2400 (laptops); 4096x2160 (DCI 4K) |
+| 360 Hz | 1920x1080, 2560x1440 |
+| 240 Hz | 1920x1200, 2560x1600, 2560x1080, 3440x1440, 3840x1600 (21:9), 3840x1080, 5120x1440, 7680x2160 (32:9), 3840x2160, 5120x2160 |
+| 60 Hz | 5120x2880 (5K), 6016x3384 (6K), 7680x4320 (8K, CTA-861) |
+
+Sources: the mode tables of the Linux kernel's EDID parser
+(`drivers/gpu/drm/drm_edid.c`): VESA DMT for 640x480 through 1680x1050,
+1920x1200, 2560x1600 and 4096x2160 at 60, 72, 75 and 85 Hz, and CTA-861
+for 720x480, 720x576, 1280x720, 1920x1080, 2560x1080, 3840x2160,
+4096x2160, 5120x2160 and 7680x4320 at 24, 25, 30, 48, 50, 60, 100, 120,
+200 and 240 Hz, plus their 1000/1001 variants (23.976, 29.97, 59.94,
+119.88). The other modes and rates are those of panels on sale: small
+TFTs, netbooks, laptops, tablets and handhelds (e.g. the Steam Deck's
+800x1280), 21:9 and 32:9, 5K, 6K and 8K monitors, and 1080p and 1440p
+monitors at up to 360 Hz. Monitors faster than 360 Hz (480-540 Hz) exist
+but are left out.
+
+For synth: libinput's documentation for the gesture finger counts (swipes
+3+, pinches 2+, holds 1+; the kernel reports at most 5 fingers on a
+touchpad, `BTN_TOOL_QUINTTAP`) and for the axis ranges: pressure and
+distance 0-1, the slider -1-1 and the pad strip 0-1 (-1 when the finger
+lifts); rotation and the pad ring are angles in degrees. The tilt range is
+the Wacom kernel driver's (`wacom_wac.c`: -64 to 63 degrees).
+
+Every output's buffers are shm files in /dev/shm (wlroots' shm allocator):
+a 3840x2160 buffer is 32 MiB, 5120x2880 56 MiB and 7680x4320 127 MiB.
+Measured on plain-input, one fresh instance per mode, with docker's
+default 64 MiB /dev/shm shared with other runs: after `output HEADLESS-1
+mode 3840x2160` sway mapped 31.6 MiB of shm; 5120x2880 with 32 MiB free
+and 7680x4320 with 44 MiB free killed sway with SIGBUS. So `ctlgen.gen`
+makes modes above 3840x2160 only 3% of its modes and sends them to one
+named output, never `output *`. Fuzzing with them needs a /dev/shm that
+holds every output's buffers (several GiB for many workers); a SIGBUS in a
+small /dev/shm is shm exhaustion, not a bug.
 
 The allowlist also has `floating_modifier (none|Mod1|Mod4|Shift|Control)
 [normal|inverse]`, the `synth` commands below, and `seat seat0|seat1
