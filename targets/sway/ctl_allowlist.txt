@@ -6,7 +6,7 @@
 # exec_always, exit, reload, bind*, include, swaybg_command,
 # swaynag_command. Hardware values are limited to what real devices report:
 # output modes and refresh rates from the lists below (up to 7680x4320,
-# 360 Hz), scales 0.5-4 in steps of 0.25, and synth values in the ranges
+# 540 Hz), scales 0.5-4 in steps of 0.25, and synth values in the ranges
 # libinput reports for real devices (see targets/sway/README.md).
 #
 # Optional criteria prefix (C): [key="value" ...] with a restricted charset.
@@ -70,7 +70,8 @@ output (\*|HEADLESS-[0-9]{1,2}) (position|pos) -?[0-9]{1,5}( |,)-?[0-9]{1,5}
 # Modes: real display modes only, each group with the refresh rates real
 # panels of those sizes offer (0 = let sway pick). See README.md for sources.
 output (\*|HEADLESS-[0-9]{1,2}) (mode|resolution|res)( --custom)? (320x240|480x320|640x480|720x480|720x576|800x480|800x600|1024x600|1024x768|1152x864|1280x720|1280x768|1280x800|1280x1024|1360x768|1366x768|1440x900|1600x900|1600x1200|1680x1050|720x1440|800x1280|1080x1920|1200x1920|1600x2560|2160x1440|2256x1504|2880x1800|2880x1920|3000x2000|3200x1800|3840x2400|4096x2160)(@((24|25|30|48|50|60|72|75|85|90|100|120|0)(\.0{1,3})?|23\.976|29\.970?|59\.940?|119\.880?)Hz)?
-output (\*|HEADLESS-[0-9]{1,2}) (mode|resolution|res)( --custom)? (1920x1080|2560x1440)(@((24|25|30|48|50|60|72|75|85|90|100|120|144|165|170|175|180|200|240|280|300|360|0)(\.0{1,3})?|23\.976|29\.970?|59\.940?|119\.880?)Hz)?
+output (\*|HEADLESS-[0-9]{1,2}) (mode|resolution|res)( --custom)? 1920x1080(@((24|25|30|48|50|60|72|75|85|90|100|120|144|165|170|175|180|200|240|280|300|360|480|500|540|0)(\.0{1,3})?|23\.976|29\.970?|59\.940?|119\.880?)Hz)?
+output (\*|HEADLESS-[0-9]{1,2}) (mode|resolution|res)( --custom)? 2560x1440(@((24|25|30|48|50|60|72|75|85|90|100|120|144|165|170|175|180|200|240|280|300|360|480|500|0)(\.0{1,3})?|23\.976|29\.970?|59\.940?|119\.880?)Hz)?
 output (\*|HEADLESS-[0-9]{1,2}) (mode|resolution|res)( --custom)? (1920x1200|2560x1080|2560x1600|3440x1440|3840x1080|3840x1600|3840x2160|5120x1440|5120x2160|7680x2160)(@((24|25|30|48|50|60|72|75|85|90|100|120|144|165|170|175|180|200|240|0)(\.0{1,3})?|23\.976|29\.970?|59\.940?|119\.880?)Hz)?
 output (\*|HEADLESS-[0-9]{1,2}) (mode|resolution|res)( --custom)? (5120x2880|6016x3384|7680x4320)(@((24|25|30|48|50|60|0)(\.0{1,3})?|23\.976|29\.970?|59\.940?)Hz)?
 output (\*|HEADLESS-[0-9]{1,2}) adaptive_sync (on|off|toggle)
