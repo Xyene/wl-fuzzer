@@ -215,9 +215,7 @@ child, and with fatal UBSan nearly every title drag ends the run
 `ctlgen.gen_synth` makes sensible sequences, e.g. drags on title, border and
 corner targets, touch on tabs, tablet tap and drag, and gestures. `ctl_gen`
 draws half of its commands from it, and `ctl_samples` adds 37 synth
-samples. The generator never picks the `totem` tool: its first
-proximity-in crashes sway (`wlr_tablet_tool_create` returns NULL for it
-and `sway_tablet_tool_configure` dereferences that). This happens only when the build has the patch: `--build *-input`,
+samples. This happens only when the build has the patch: `--build *-input`,
 or a root whose `build.json` says `synth_input`, or `WLFZ_SWAY_SYNTH=1`
 (`=0` turns it off).
 
