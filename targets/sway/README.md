@@ -71,8 +71,8 @@ any `zwlr_output_configuration_head_v1.set_custom_mode`).
 
 | value | before | now |
 |---|---|---|
-| output mode (`mode`, `resolution`, `res`, with or without `--custom`) | any WxH from 1x1 to 3840x2160 | 48 real modes from 320x240 to 7680x4320 (below) |
-| refresh rate | 0-999.999 Hz | none, 0 (sway picks), or 23.976, 24, 25, 29.97, 30, 48, 50, 59.94, 60, 72, 75, 85, 90, 100, 119.88, 120, 144, 165, 170, 175, 180, 200, 240, 280, 300, 360 Hz, capped per mode group |
+| output mode (`mode`, `resolution`, `res`, with or without `--custom`) | any WxH from 1x1 to 3840x2160 | 48 real modes from 320x240 to 7680x4320 (below); the generator leaves out the 7 larger than 3840x2160 |
+| refresh rate | 0-999.999 Hz | none, 0 (sway picks), or 23.976, 24, 25, 29.97, 30, 48, 50, 59.94, 60, 72, 75, 85, 90, 100, 119.88, 120, 144, 165, 170, 175, 180, 200, 240, 280, 300, 360, 480, 500, 540 Hz, capped per mode group |
 | output scale | 0-4 in steps of 0.001 | 0.5-4 in steps of 0.25 |
 | gesture fingers | 1-5 for swipe, pinch and hold | swipe 3-5, pinch 2-5, hold 1-5 |
 | pinch scale / rotation | 0-999.999 / up to 999 degrees (sway: 0.01-100 / +-360) | 0.1-10 / up to 180 degrees (45 per update) |
@@ -99,7 +99,8 @@ Modes, grouped by the highest refresh rate real panels of that size offer:
 | refresh up to | modes |
 |---|---|
 | 120 Hz | 320x240, 480x320, 800x480 (small TFTs); 640x480, 800x600, 1024x768, 1152x864, 1280x768, 1280x800, 1280x1024, 1360x768, 1366x768, 1440x900, 1600x900, 1600x1200, 1680x1050 (VESA DMT); 720x480, 720x576, 1280x720 (CTA-861); 1024x600 (netbooks); 720x1440, 800x1280, 1080x1920, 1200x1920, 1600x2560 (portrait phone, handheld and tablet panels, e.g. the Steam Deck's 800x1280); 2160x1440, 2256x1504, 2880x1800, 2880x1920, 3000x2000, 3200x1800, 3840x2400 (laptops); 4096x2160 (DCI 4K) |
-| 360 Hz | 1920x1080, 2560x1440 |
+| 540 Hz | 1920x1080 |
+| 500 Hz | 2560x1440 |
 | 240 Hz | 1920x1200, 2560x1600, 2560x1080, 3440x1440, 3840x1600 (21:9), 3840x1080, 5120x1440, 7680x2160 (32:9), 3840x2160, 5120x2160 |
 | 60 Hz | 5120x2880 (5K), 6016x3384 (6K), 7680x4320 (8K, CTA-861) |
 
@@ -112,8 +113,7 @@ for 720x480, 720x576, 1280x720, 1920x1080, 2560x1080, 3840x2160,
 119.88). The other modes and rates are those of panels on sale: small
 TFTs, netbooks, laptops, tablets and handhelds (e.g. the Steam Deck's
 800x1280), 21:9 and 32:9, 5K, 6K and 8K monitors, and 1080p and 1440p
-monitors at up to 360 Hz. Monitors faster than 360 Hz (480-540 Hz) exist
-but are left out.
+monitors at up to 540 and 500 Hz (esports panels).
 
 For synth: libinput's documentation for the gesture finger counts (swipes
 3+, pinches 2+, holds 1+; the kernel reports at most 5 fingers on a
@@ -127,11 +127,13 @@ a 3840x2160 buffer is 32 MiB, 5120x2880 56 MiB and 7680x4320 127 MiB.
 Measured on plain-input, one fresh instance per mode, with docker's
 default 64 MiB /dev/shm shared with other runs: after `output HEADLESS-1
 mode 3840x2160` sway mapped 31.6 MiB of shm; 5120x2880 with 32 MiB free
-and 7680x4320 with 44 MiB free killed sway with SIGBUS. So `ctlgen.gen`
-makes modes above 3840x2160 only 3% of its modes and sends them to one
-named output, never `output *`. Fuzzing with them needs a /dev/shm that
-holds every output's buffers (several GiB for many workers); a SIGBUS in a
-small /dev/shm is shm exhaustion, not a bug.
+and 7680x4320 with 44 MiB free killed sway with SIGBUS. Outputs accumulate,
+so a dozen workers with several such outputs each would spend gigabytes of
+shm for little new coverage: `ctlgen.gen` generates no mode larger than
+3840x2160 (by area, so 3840x2400 and 4096x2160 are left out too). The
+policy still allows them for hand-written programs, which need a /dev/shm
+that holds every output's buffers; a SIGBUS in a small /dev/shm is shm
+exhaustion, not a bug.
 
 The allowlist also has `floating_modifier (none|Mod1|Mod4|Shift|Control)
 [normal|inverse]`, the `synth` commands below, and `seat seat0|seat1
