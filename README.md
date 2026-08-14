@@ -144,6 +144,15 @@ Crashes land in `out/run1/crashes/<bucket>/`: the minimized programs
 that replays them through `harness/repro.py`. A crash bucket is the sha1 of
 its `stack_sig` (the top frames of the compositor's own code).
 
+`--config-variants` boots every instance with a random variant from the
+target (for sway, a set of config profiles: bindings, rules, input,
+outputs and more; see [targets/sway/README.md](targets/sway/README.md#config-variants)),
+drawn from `--rng-seed`. Confirmation and minimization re-run a finding on
+the variant it was found on, and the finding records it: `variant` and
+`target_spec.variant` in `repro.json`, `--variant V` in `run.sh`, and the
+config lines in `variant.txt`. `--variant V` fixes one variant for a run
+or a replay.
+
 Hangs land in `out/run1/hangs/<bucket>/`. When the compositor stops
 answering, the harness samples its stack with gdb before killing it
 ([harness/README.md](harness/README.md#hangs)), and the bucket is the

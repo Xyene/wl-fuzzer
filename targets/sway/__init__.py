@@ -4,12 +4,13 @@ import os
 
 from targets.sway.instance import SwayInstance as Instance, RULES, has_synth_input  # noqa: F401
 from targets.sway import ctlgen
+from targets.sway import variants
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CTL_POLICY = os.path.join(HERE, "ctl_allowlist.txt")
 # environment the ctl transport reads (named in C reproducers' run line)
 CTL_ENV = "SWAYSOCK"
-INSTANCE_ARGS = "build=asan|planted|plain[-input] (or root=PREFIX)"
+INSTANCE_ARGS = "build=asan|planted|plain[-input] (or root=PREFIX), variant=PROFILES"
 
 # share of generated ctl commands that are `synth` input when the build has it
 SYNTH_GEN_RATIO = 0.5
@@ -81,3 +82,13 @@ def ctl_samples():
         "nop test", "workspace prev", "workspace next",
     ]
     return base + (SYNTH_SAMPLES if synth_enabled() else [])
+
+
+def instance_variant(rng, ubsan_halt=True):
+    """A random config variant for --config-variants (variants.py)."""
+    return variants.pick(rng, ubsan_halt=ubsan_halt)
+
+
+def variant_text(variant):
+    """The config lines a variant adds (written next to crash repros)."""
+    return variants.render(variant)
