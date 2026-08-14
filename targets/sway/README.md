@@ -406,3 +406,8 @@ plain`):
 - **batch** (one sway, all seeds back to back): sway survives all of them;
   about 20 valid seeds then degrade (ack errors, missed pointer focus or
   missed expects), from state left by earlier seeds and from timing.
+
+## Sweeps
+
+`sweeps/` holds a layout-state x input-sequence sweep for `-input`
+builds; see `sweeps/README.md`.
