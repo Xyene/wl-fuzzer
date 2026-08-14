@@ -116,12 +116,13 @@ def backend_kind(build, mock):
     return "real"
 
 
-def make_backend(build, worker_id, coverage, mock=False, seed=0, ubsan_halt=True):
-    """Construct a backend for the kind backend_kind() chose. No silent mock."""
+def make_backend(build, worker_id, coverage, mock=False, seed=0, ubsan_halt=True, spec=None):
+    """Construct a backend for the kind backend_kind() chose. No silent mock.
+    `spec` (default current_spec()) may carry a per-instance variant."""
     kind = backend_kind(build, mock)
     if kind == "mock":
         return backend_mod.MockBackend(worker_id, build, coverage, seed=seed)
-    spec = current_spec()
+    spec = spec or current_spec()
     inst = spec.instance(worker_id=worker_id, coverage=coverage, ubsan_halt=ubsan_halt)
     return backend_mod.InstanceBackend(inst, spec.client, coverage=coverage,
                                        target=spec.target)
@@ -270,8 +271,10 @@ class Shared:
 
 class Worker:
     def __init__(self, wid, build, out, shared, seeds, coverage, restart_n,
-                 last_k, mock, run_until, rng_seed=1234, ubsan_nonfatal=False):
+                 last_k, mock, run_until, rng_seed=1234, ubsan_nonfatal=False,
+                 config_variants=False):
         self.wid = wid
+        self.config_variants = config_variants
         self.build = build
         self.out = out
         self.sh = shared
@@ -306,6 +309,13 @@ class Worker:
     def _init_extra(self):
         """State added for long runs; also called by _solo_worker()."""
         self.ubsan_nonfatal = getattr(self, "ubsan_nonfatal", False)
+        # instance variant: with --config-variants a new one is drawn (from
+        # its own rng) for every fuzzing boot; confirmation and minimization
+        # boots keep the variant of the instance that found the case.
+        # Otherwise the spec's (--variant, or the one in a repro.json).
+        self.config_variants = getattr(self, "config_variants", False)
+        self.variant = current_spec().variant
+        self.vrng = random.Random("variants:%d:%d" % (getattr(self, "rng_seed", 0), self.wid))
         self.ubsan_dir = os.path.join(self.out, "ubsan")
         self._ub_local_hits = {}       # site key -> hits not yet flushed
         self._ub_have = set()          # site keys already known/recorded
@@ -380,10 +390,11 @@ class Worker:
             "key": k, "loc": site.get("loc"), "type": site.get("type"),
             "summary": site.get("summary"), "stack_sig": site.get("stack_sig"),
             "first_seen_ts": time.time(), "hits": 1, "build": self.build,
-            "target_spec": json.loads(current_spec().to_json()),
+            "target_spec": json.loads(self.spec().to_json()), "variant": self.variant,
             "worker": self.wid, "history_len": len(self.history)}, indent=2)
         with open(os.path.join(d, "report.txt"), "w") as f:
             f.write(site.get("report", ""))
+        self._write_variant(d, self.variant)
 
     # --- corpus access (cached; only new files are parsed)
     def load_corpus(self):
@@ -425,12 +436,28 @@ class Worker:
         return fn
 
     # --- backend lifecycle
+    def spec(self):
+        """The target spec of the current instance (with its variant)."""
+        return current_spec().with_variant(self.variant)
+
+    def pick_variant(self):
+        t = current_spec().module()
+        self.variant = t.instance_variant(self.vrng, ubsan_halt=not self.ubsan_nonfatal)
+        try:
+            with open(os.path.join(self.work, "variants.log"), "a") as f:
+                f.write("%d %s\n" % (time.time(), self.variant))
+        except OSError:
+            pass
+
     def boot(self, calibrate=True):
         if self.bk is not None:
             self.bk.stop()
+        # calibrate=True is a fuzzing boot; the others re-run a finding
+        if calibrate and self.config_variants:
+            self.pick_variant()
         self.bk = make_backend(self.build, self.wid, self.coverage, self.mock,
                                seed=self.rng.randrange(1 << 30),
-                               ubsan_halt=not self.ubsan_nonfatal)
+                               ubsan_halt=not self.ubsan_nonfatal, spec=self.spec())
         self.bk.start()
         # coverage is only real if the backend actually provides it
         self.coverage = getattr(self.bk, "coverage", self.coverage)
@@ -679,11 +706,12 @@ class Worker:
         d = os.path.join(self.hang_dir, key)
         history = list(self.history)
         status = status or {}
+        spec = self.spec()      # the variant the hang happened on
 
         def write_meta(progs, confirmed, confirm_status=None):
             self._write_programs(d, progs)
             repro = {"kind": "hang", "build": self.build, "confirmed": confirmed,
-                     "target_spec": json.loads(current_spec().to_json()),
+                     "target_spec": json.loads(spec.to_json()), "variant": spec.variant,
                      "ubsan_nonfatal": bool(self.ubsan_nonfatal),
                      "programs": ["programs/%03d.wlfz" % i for i in range(len(progs))],
                      "stack_sig": sig or "", "bucket_key": "stack" if sig else "program",
@@ -708,7 +736,8 @@ class Worker:
                             hang.get("type"), hang.get("cpu"), hang.get("samples"),
                             hang.get("source"), "\n".join(hang.get("frames") or []),
                             stacks, status.get("report", ""), status.get("log_tail", "")))
-            self._write_run_sh(d, len(progs))
+            self._write_run_sh(d, len(progs), spec)
+            self._write_variant(d, spec.variant)
 
         # persist the context immediately; then confirm with one cold re-run
         # of the case alone, the same way crashes are confirmed.
@@ -766,12 +795,13 @@ class Worker:
         orig = history or [prog]
         self._write_programs(d, orig, sub="orig")
         orig_names = ["orig/%03d.wlfz" % i for i in range(len(orig))]
+        spec = self.spec()      # the variant the crash happened on
 
         def write_meta(progs, confirmed, minimized=False):
             self._write_programs(d, progs)
             repro = {
                 "kind": status.get("kind"), "build": self.build,
-                "target_spec": json.loads(current_spec().to_json()),
+                "target_spec": json.loads(spec.to_json()), "variant": spec.variant,
                 "stack_sig": sig, "summary": status.get("summary", ""),
                 "confirmed": confirmed, "minimized": minimized,
                 "programs": ["programs/%03d.wlfz" % i for i in range(len(progs))],
@@ -786,7 +816,8 @@ class Worker:
                         "\n--- log tail ---\n%s\n" % (
                             sig, status.get("kind"), confirmed, minimized,
                             status.get("report", ""), status.get("log_tail", "")))
-            self._write_run_sh(d, len(progs))
+            self._write_run_sh(d, len(progs), spec)
+            self._write_variant(d, spec.variant)
 
         # 1) Persist IMMEDIATELY on detection so a late/killed worker never
         #    loses the finding (full history since compositor start, in order).
@@ -819,13 +850,28 @@ class Worker:
             with open(os.path.join(pd, "%03d.wlfz" % i), "w") as f:
                 f.write(p.serialize())
 
-    def _write_run_sh(self, d, nprogs):
+    def _write_variant(self, d, variant):
+        """variant.txt: what the instance variant changed (target's text)."""
+        p = os.path.join(d, "variant.txt")
+        if not variant:
+            if os.path.exists(p):
+                os.remove(p)
+            return
+        fn = getattr(current_spec().module(), "variant_text", None)
+        try:
+            with open(p, "w") as f:
+                f.write(fn(variant) if fn else variant + "\n")
+        except Exception:
+            pass
+
+    def _write_run_sh(self, d, nprogs, spec=None):
+        spec = spec or self.spec()
         progs = " ".join("programs/%03d.wlfz" % i for i in range(nprogs))
         flag = " --ubsan-nonfatal" if getattr(self, "ubsan_nonfatal", False) else ""
         sh = ("#!/bin/bash\n# Reproduce via the harness. Run from this crash dir.\n"
               "cd \"$(dirname \"$0\")\"\n"
               "exec python3 %s %s%s --json repro_out.json %s\n" % (
-                  REPRO_PY, " ".join(shlex.quote(a) for a in current_spec().cli_args()),
+                  REPRO_PY, " ".join(shlex.quote(a) for a in spec.cli_args()),
                   flag, progs))
         p = os.path.join(d, "run.sh")
         with open(p, "w") as f:
@@ -934,6 +980,15 @@ def cmd_run(args):
         os.makedirs(os.path.join(out, "ubsan"), exist_ok=True)
     if args.rng_seed is None:
         args.rng_seed = int.from_bytes(os.urandom(4), "little") & 0x7fffffff
+    if args.config_variants:
+        if current_spec().variant:
+            sys.stderr.write("[engine] --config-variants and --variant exclude each other\n")
+            sys.exit(2)
+        if current_spec().compositor or \
+                not hasattr(current_spec().module(), "instance_variant"):
+            sys.stderr.write("[engine] target %r has no instance variants "
+                             "(instance_variant)\n" % current_spec().target)
+            sys.exit(2)
     shared = Shared(workers)
     # --known: count these buckets/sites but never re-confirm/minimize them
     kc, ku, kinfo = load_known(args.known)
@@ -950,17 +1005,19 @@ def cmd_run(args):
     args._known_info = kinfo
     args._known_n = len(kc)
     sys.stderr.write("[engine] rng_seed=%d known: %d crash buckets, %d ubsan sites%s "
-                     "ubsan_nonfatal=%s\n" % (
+                     "ubsan_nonfatal=%s config_variants=%s\n" % (
                          args.rng_seed, len(kc), len(ku),
                          (" (name mismatch: %s)" % kinfo["name_mismatch"])
-                         if kinfo["name_mismatch"] else "", args.ubsan_nonfatal))
+                         if kinfo["name_mismatch"] else "", args.ubsan_nonfatal,
+                         args.config_variants or current_spec().variant or False))
     run_until = time.time() + args.duration
 
     procs = []
     for wid in range(workers):
         w = Worker(wid, args.build, out, shared, args.seeds, not args.no_cov,
                    args.restart_n, args.last_k, args.mock, run_until,
-                   rng_seed=args.rng_seed, ubsan_nonfatal=args.ubsan_nonfatal)
+                   rng_seed=args.rng_seed, ubsan_nonfatal=args.ubsan_nonfatal,
+                   config_variants=args.config_variants)
         p = mp.Process(target=w.run, name="w%d" % wid)
         p.start()
         procs.append(p)
@@ -1046,6 +1103,8 @@ def write_stats(path, shared, workers, args, final=False):
         "ubsan_sites_known": sum(1 for v in shared.ubsan_sites.values() if v == "known"),
         "known_crash_buckets": getattr(args, "_known_n", 0),
         "rng_seed": getattr(args, "rng_seed", None),
+        "config_variants": bool(getattr(args, "config_variants", False)),
+        "variant": current_spec().variant,
         "workers_died": c.get("workers_died", 0),
         "workers": workers, "target": current_spec().label(), "build": args.build,
         "backend": BACKEND_KIND,
@@ -1246,8 +1305,11 @@ def _solo_worker(build, out, shared, ubsan_nonfatal=False):
     w._calib_ref = None
     w._per_boot = False
     w._local_virgin = None
-    w._init_extra()
-    w.bk = make_backend(build, 99, False, w.mock, ubsan_halt=not ubsan_nonfatal)
+    w.rng_seed = 0
+    w.config_variants = False
+    w._init_extra()          # w.variant: the spec's (from repro.json)
+    w.bk = make_backend(build, 99, False, w.mock, ubsan_halt=not ubsan_nonfatal,
+                        spec=w.spec())
     return w
 
 
@@ -1481,6 +1543,10 @@ def main():
     r.add_argument("--ctl-gen-ratio", dest="ctl_gen_ratio", type=float, default=0.0,
                    help="fraction of inserted ctl ops drawn from the target's "
                         "generator instead of its fixed samples")
+    r.add_argument("--config-variants", dest="config_variants", action="store_true",
+                   help="boot every instance with a random variant from the target "
+                        "(sway: config profiles), drawn from --rng-seed and recorded "
+                        "in each finding's repro.json and run.sh")
     r.set_defaults(func=cmd_run)
 
     t = sub.add_parser("triage")

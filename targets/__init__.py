@@ -9,6 +9,14 @@ A target package may define:
                     keeps inserted ctl commands inside its regexes
     ctl_samples()   ctl commands the mutator may insert
     ctl_gen(rng)    a random ctl command (used with --ctl-gen-ratio)
+    instance_variant(rng, ubsan_halt)
+                    a random instance variant (a string) for `fuzz.py run
+                    --config-variants`; Instance(variant=V) must boot it,
+                    and V alone must determine what it changes, so that a
+                    crash's recorded variant (TargetSpec.variant, --variant)
+                    replays the same instance
+    variant_text(V) what variant V changes, as text (copied into crash,
+                    hang and ubsan dirs as variant.txt)
 Everything is optional: the "none" target defines nothing.
 """
 import importlib
