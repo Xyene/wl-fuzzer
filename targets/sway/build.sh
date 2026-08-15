@@ -22,17 +22,26 @@
 #            (keyboard, pointer, touch, tablet tool + pad, switches). Programs
 #            that use `synth` replay only on an -input build.
 #
+#   any of the above + -xwl (asan-xwl, asan-input-xwl, planted-xwl, ...)
+#            Xwayland forced on in wlroots, and with it in sway (meson fails
+#            if libxcb or Xwayland is missing instead of leaving it out); instances of
+#            these builds run Xwayland (targets/sway/xwl.py). planted*-xwl
+#            also gets planted-xwl.patch (planted bug X1, an X11 title).
+#
 # Every install records what it was built from in
 # opt/sway/share/wlfz/build.json (variant, source, patches + sha256).
 set -euo pipefail
-USAGE="usage: build.sh asan|planted|plain[-input] SWAY_SRC"
+USAGE="usage: build.sh asan|planted|plain[-input][-xwl] SWAY_SRC"
 V=${1:?$USAGE}
 SRC=$(cd "${2:?$USAGE}" && pwd)
 HERE=$(cd "$(dirname "$0")" && pwd)
 REPO=$(cd "$HERE/../.." && pwd)
 OUT=${WLFZ_SWAY_BUILDS:-$HERE/build}
-case $V in asan|planted|plain|asan-input|planted-input|plain-input) ;; *) echo "$USAGE"; exit 2 ;; esac
-BASE=${V%-input}
+case ${V%-xwl} in asan|planted|plain|asan-input|planted-input|plain-input) ;; *) echo "$USAGE"; exit 2 ;; esac
+V0=${V%-xwl}
+XWL=0; [ "$V0" != "$V" ] && XWL=1
+INPUT=0; [ "${V0%-input}" != "$V0" ] && INPUT=1
+BASE=${V0%-input}
 mkdir -p "$OUT"
 B=$OUT/build-$V
 I=$OUT/inst-$V
@@ -41,7 +50,8 @@ ORIG_SRC=$SRC
 
 PATCHES=()
 [ $BASE = planted ] && PATCHES+=("$HERE/planted.patch")
-[ $V != $BASE ] && PATCHES+=("$HERE/synth-input.patch")
+[ $BASE = planted ] && [ $XWL = 1 ] && PATCHES+=("$HERE/planted-xwl.patch")
+[ $INPUT = 1 ] && PATCHES+=("$HERE/synth-input.patch")
 
 patch_stamp() {
   local p
@@ -86,6 +96,8 @@ COMMON=(--prefix=/opt/sway --buildtype=debugoptimized
   -Dman-pages=disabled -Dwerror=false -Dlibdrm:werror=false -Dpixman:werror=false
   -Dwlroots:werror=false -Dwayland:werror=false
   -Dwayland:tests=false -Dwayland:documentation=false)
+# sway has no option of its own: it builds Xwayland support when wlroots has it
+[ $XWL = 1 ] && COMMON+=(-Dwlroots:xwayland=enabled)
 
 if [ $BASE = plain ]; then
   [ -f "$B/build.ninja" ] || meson setup "$B" "$SRC" "${COMMON[@]}"
@@ -108,12 +120,13 @@ DESTDIR=$I.new meson install -C "$B" --no-rebuild >/dev/null
 # build metadata, read by targets/sway/instance.py
 REV=$(git -C "$ORIG_SRC" rev-parse HEAD 2>/dev/null || cat "$ORIG_SRC/.rev" 2>/dev/null || echo unknown)
 mkdir -p "$I.new/opt/sway/share/wlfz"
-python3 - "$I.new/opt/sway/share/wlfz/build.json" "$V" "$ORIG_SRC" "$REV" "$(patch_stamp)" <<'EOF'
+python3 - "$I.new/opt/sway/share/wlfz/build.json" "$V" "$ORIG_SRC" "$REV" "$(patch_stamp)" "$XWL" <<'EOF'
 import json, sys, time
-out, variant, src, rev, stamp = sys.argv[1:]
+out, variant, src, rev, stamp, xwl = sys.argv[1:]
 patches = [dict(zip(("name", "sha256"), l.split())) for l in stamp.splitlines() if l]
 json.dump({"variant": variant, "sway_src": src, "sway_rev": rev, "patches": patches,
            "synth_input": any(p["name"] == "synth-input.patch" for p in patches),
+           "xwayland": xwl == "1",
            "built": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())},
           open(out, "w"), indent=1, sort_keys=True)
 EOF

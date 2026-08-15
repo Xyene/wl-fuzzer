@@ -2,7 +2,8 @@
 import json
 import os
 
-from targets.sway.instance import SwayInstance as Instance, RULES, has_synth_input  # noqa: F401
+from targets.sway.instance import (SwayInstance as Instance, RULES,  # noqa: F401
+                                   has_synth_input, has_xwayland)
 from targets.sway import ctlgen
 from targets.sway import variants
 
@@ -10,7 +11,9 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 CTL_POLICY = os.path.join(HERE, "ctl_allowlist.txt")
 # environment the ctl transport reads (named in C reproducers' run line)
 CTL_ENV = "SWAYSOCK"
-INSTANCE_ARGS = "build=asan|planted|plain[-input] (or root=PREFIX), variant=PROFILES"
+INSTANCE_ARGS = "build=asan|planted|plain[-input][-xwl] (or root=PREFIX), variant=PROFILES"
+# programs with `x11` ops, loaded next to the other seeds when X11 is on
+X11_SEEDS = os.path.join(HERE, "seeds-xwl")
 
 # share of generated ctl commands that are `synth` input when the build has it
 SYNTH_GEN_RATIO = 0.5
@@ -33,6 +36,16 @@ def synth_enabled():
                 spec = {}
             _synth = has_synth_input(build=spec.get("build"), root=spec.get("root"))
     return _synth
+
+
+def x11_enabled():
+    """True when instances of the build being fuzzed run Xwayland (a *-xwl
+    build, or WLFZ_SWAY_XWAYLAND=1): the mutator then generates `x11` ops."""
+    try:
+        spec = json.loads(os.environ.get("WLFZ_SPEC") or "{}")
+    except ValueError:
+        spec = {}
+    return has_xwayland(build=spec.get("build"), root=spec.get("root"))
 
 
 def ctl_gen(rng):
