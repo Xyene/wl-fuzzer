@@ -28,6 +28,7 @@ One operation per line. `#` starts a comment.
 | `wait 20` | sleep 20 ms |
 | `disconnect c0` | close the connection |
 | `ctl "COMMAND"` | hand COMMAND to the target, e.g. a sway IPC command; skipped when the target has none or its policy denies it (`ipc "COMMAND"`, its old name in programs from earlier campaigns, is accepted too) |
+| `x11 SUBCOMMAND ...` | act as an X11 client of the compositor's X server (Xwayland), e.g. `x11 create x0 w0 root 0 0 640 480`; see [client/README.md](client/README.md#x11-ops) |
 
 Arguments are typed by a prefix:
 

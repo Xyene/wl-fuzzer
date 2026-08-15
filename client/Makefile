@@ -10,6 +10,9 @@
 # XML=... adds protocol sources ahead of the target's. After those come
 # ../protocols (vendored wlroots protocols, which many compositors
 # implement) and the system's wayland and wayland-protocols.
+#
+# X11=1 (the default when pkg-config finds xcb) links libxcb for the `x11`
+# ops (src/x11.c); with X11=0 they are skipped as x11_unsupported.
 TARGET ?= none
 include ../targets/$(TARGET)/target.mk
 
@@ -21,9 +24,14 @@ ASAN_CFLAGS = -O1 -g -Wall -fsanitize=address,undefined -fno-omit-frame-pointer 
 # client, but the client must always use the system libraries.
 LIBDIR ?= $(shell pkg-config --variable=libdir wayland-client)
 LIBS = -Wl,--disable-new-dtags,-rpath,$(LIBDIR) -lwayland-client -lxkbcommon -lm
+X11 ?= $(shell pkg-config --exists xcb && echo 1 || echo 0)
+ifeq ($(X11),1)
+X11_CFLAGS = -DWLFZ_X11 $(shell pkg-config --cflags xcb)
+LIBS += $(shell pkg-config --libs xcb)
+endif
 GEN = build/gen
-SRCS = src/main.c src/parse.c src/run.c src/json.c $(TARGET_SRCS)
-HDRS = src/wlfz.h src/wlfz_meta.h src/target.h
+SRCS = src/main.c src/parse.c src/run.c src/json.c src/x11.c $(TARGET_SRCS)
+HDRS = src/wlfz.h src/wlfz_meta.h src/target.h src/x11.h
 GEN_ARGS = $(foreach x,$(XML) $(TARGET_XML) ../protocols,--xml $(x)) \
 	$(if $(TARGET_GLOBALS),--globals $(TARGET_GLOBALS),)
 
@@ -47,13 +55,19 @@ build/gen.a: $(GEN)/stamp
 	done
 	ar rcs $@ build/gen-obj/*.o
 
-build/wlfz-client: $(SRCS) $(HDRS) build/gen.a build/target-$(TARGET)
-	$(CC) $(CFLAGS) -Isrc -o $@ $(SRCS) build/gen.a $(LIBS)
+# rebuild when X11 changes
+build/x11-$(X11):
+	mkdir -p build
+	rm -f build/x11-*
+	touch $@
+
+build/wlfz-client: $(SRCS) $(HDRS) build/gen.a build/target-$(TARGET) build/x11-$(X11)
+	$(CC) $(CFLAGS) $(X11_CFLAGS) -Isrc -o $@ $(SRCS) build/gen.a $(LIBS)
 
 asan: build/wlfz-client-asan
 
-build/wlfz-client-asan: $(SRCS) $(HDRS) build/gen.a build/target-$(TARGET)
-	$(CC) $(ASAN_CFLAGS) -Isrc -o $@ $(SRCS) build/gen.a $(LIBS)
+build/wlfz-client-asan: $(SRCS) $(HDRS) build/gen.a build/target-$(TARGET) build/x11-$(X11)
+	$(CC) $(ASAN_CFLAGS) $(X11_CFLAGS) -Isrc -o $@ $(SRCS) build/gen.a $(LIBS)
 
 test: build/wlfz-client
 	bash test.sh

@@ -1,0 +1,1286 @@
+/* The `x11` op of wlfz-client: a small X11 client (libxcb) that creates,
+ * maps, configures and destroys windows, sets and deletes properties,
+ * sends client messages and plays with selections, so that a program can
+ * drive an X window manager (wlroots' XWM in sway) through Xwayland.
+ * Syntax: client/README.md, "X11 ops". libc + libxcb only: wlfz2c.py
+ * inlines this file into C reproducers. Without WLFZ_X11 (no libxcb at
+ * build time) every op is skipped as x11_unsupported. */
+#define _GNU_SOURCE
+#include <ctype.h>
+#include <errno.h>
+#include <poll.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include "x11.h"
+
+#ifndef WLFZ_X11
+
+void x11_program_begin(void) {}
+void x11_program_end(int64_t deadline_ms) { (void)deadline_ms; }
+bool x11_used(void) { return false; }
+void x11_result_json(char *buf, size_t size) { if (size) snprintf(buf, size, "null"); }
+enum x11_result x11_exec(const char *cmd, size_t len, int64_t deadline_ms, const char **why)
+{
+	(void)cmd; (void)len; (void)deadline_ms;
+	*why = "x11_unsupported";
+	return X11_SKIPPED;
+}
+
+#else
+
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+#include <xcb/xcb.h>
+#include <xcb/xcbext.h>     /* xcb_poll_for_reply */
+
+#define X11_MAX_CONN 4
+#define X11_MAX_WIN 256
+#define X11_MAX_ATOMS 512
+#define X11_MAX_TOK 64
+#define X11_MAX_PROP (64u * 1024)
+#define X11_MAX_KEYS 64
+#define X11_MAX_READS 32
+#define X11_CONNECT_WM_MS 1000
+#define X11_NAME_MAX 32
+
+struct x11_conn {
+	xcb_connection_t *c;
+	xcb_window_t root;
+	bool used, dead;
+};
+
+struct x11_win {
+	char name[X11_NAME_MAX];
+	int conn;
+	xcb_window_t xid;
+};
+
+struct x11_atom {
+	char *name;
+	xcb_atom_t atom;
+};
+
+struct x11_key {
+	char name[96];
+	unsigned n;
+};
+
+/* what getprop / getgeom read, by "WIN.ATOM" / "WIN.geometry" */
+struct x11_read {
+	char key[80];
+	char val[200];
+};
+
+static struct {
+	bool used;
+	struct x11_conn conn[X11_MAX_CONN];
+	struct x11_win win[X11_MAX_WIN];
+	int nwin;
+	struct x11_atom atoms[X11_MAX_ATOMS];
+	int natoms;
+	struct x11_key keys[X11_MAX_KEYS];
+	int nkeys;
+	struct x11_read reads[X11_MAX_READS];
+	int nreads;
+	unsigned errors, events;
+	unsigned dead_mask, connected_mask, no_wm_mask;
+} x11g;
+
+static int64_t x11_now_ms(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+/* ---- results ---- */
+
+/* client and server data printed into the JSON result: only safe bytes */
+static void x11_safe(char *s)
+{
+	for (; *s; s++)
+		if (!isalnum((unsigned char)*s) && !strchr("_:#.,=+- ", *s))
+			*s = '?';
+}
+
+/* the n-th read of the same thing is recorded as KEY.n */
+static void x11_note_read(const char *key, const char *val)
+{
+	char k[sizeof x11g.reads[0].key];
+	for (int n = 1;; n++) {
+		if (n == 1)
+			snprintf(k, sizeof k, "%s", key);
+		else
+			snprintf(k, sizeof k, "%.70s.%d", key, n % 1000);
+		x11_safe(k);
+		int i;
+		for (i = 0; i < x11g.nreads; i++)
+			if (!strcmp(x11g.reads[i].key, k))
+				break;
+		if (i == x11g.nreads)
+			break;
+	}
+	if (x11g.nreads == X11_MAX_READS)
+		return;
+	int i = x11g.nreads++;
+	snprintf(x11g.reads[i].key, sizeof x11g.reads[i].key, "%s", k);
+	snprintf(x11g.reads[i].val, sizeof x11g.reads[i].val, "%s", val);
+	x11_safe(x11g.reads[i].val);
+}
+
+static void x11_count(const char *raw)
+{
+	char key[sizeof x11g.keys[0].name];
+	snprintf(key, sizeof key, "%s", raw);
+	for (char *d = key; *d; d++)
+		if (!isalnum((unsigned char)*d) && !strchr("_:#.-", *d))
+			*d = '?';
+	for (int i = 0; i < x11g.nkeys; i++)
+		if (!strcmp(x11g.keys[i].name, key)) {
+			x11g.keys[i].n++;
+			return;
+		}
+	if (x11g.nkeys == X11_MAX_KEYS)
+		return;
+	/* atom names are client data: the key is kept safe to print in JSON */
+	snprintf(x11g.keys[x11g.nkeys].name, sizeof x11g.keys[0].name, "%s", key);
+	x11g.keys[x11g.nkeys++].n = 1;
+}
+
+static const char *const x11_error_names[] = {
+	"Success", "BadRequest", "BadValue", "BadWindow", "BadPixmap", "BadAtom",
+	"BadCursor", "BadFont", "BadMatch", "BadDrawable", "BadAccess", "BadAlloc",
+	"BadColor", "BadGC", "BadIDChoice", "BadName", "BadLength", "BadImplementation",
+};
+
+static const char *const x11_event_names[] = {
+	[2] = "KeyPress", "KeyRelease", "ButtonPress", "ButtonRelease", "MotionNotify",
+	"EnterNotify", "LeaveNotify", "FocusIn", "FocusOut", "KeymapNotify", "Expose",
+	"GraphicsExposure", "NoExposure", "VisibilityNotify", "CreateNotify",
+	"DestroyNotify", "UnmapNotify", "MapNotify", "MapRequest", "ReparentNotify",
+	"ConfigureNotify", "ConfigureRequest", "GravityNotify", "ResizeRequest",
+	"CirculateNotify", "CirculateRequest", "PropertyNotify", "SelectionClear",
+	"SelectionRequest", "SelectionNotify", "ColormapNotify", "ClientMessage",
+	"MappingNotify",
+};
+
+static void x11_note_error(const xcb_generic_error_t *e)
+{
+	char k[96];
+	x11g.errors++;
+	if (e->error_code < sizeof x11_error_names / sizeof x11_error_names[0])
+		snprintf(k, sizeof k, "Error:%s", x11_error_names[e->error_code]);
+	else
+		snprintf(k, sizeof k, "Error:%u", e->error_code);
+	x11_count(k);
+}
+
+static void x11_mark_dead(int ci)
+{
+	struct x11_conn *c = &x11g.conn[ci];
+	if (!c->dead)
+		x11g.dead_mask |= 1u << ci;
+	c->dead = true;
+}
+
+/* ---- waiting ---- */
+
+/* 0: reply (or error) arrived, -1: connection died, -2: deadline
+ * (callers add -3: an X error came instead of the reply) */
+static int x11_wait_reply(int ci, unsigned int seq, int64_t deadline, void **reply)
+{
+	struct x11_conn *c = &x11g.conn[ci];
+	*reply = NULL;
+	xcb_flush(c->c);
+	for (;;) {
+		xcb_generic_error_t *err = NULL;
+		void *r = NULL;
+		if (xcb_poll_for_reply(c->c, seq, &r, &err)) {
+			if (err) {
+				x11_note_error(err);
+				free(err);
+			}
+			*reply = r;
+			return 0;
+		}
+		if (xcb_connection_has_error(c->c)) {
+			x11_mark_dead(ci);
+			return -1;
+		}
+		int64_t rem = deadline - x11_now_ms();
+		if (rem <= 0)
+			return -2;
+		struct pollfd pfd = {.fd = xcb_get_file_descriptor(c->c), .events = POLLIN};
+		poll(&pfd, 1, rem > 50 ? 50 : (int)rem);
+	}
+}
+
+static int x11_roundtrip(int ci, int64_t deadline)
+{
+	xcb_get_input_focus_cookie_t ck = xcb_get_input_focus(x11g.conn[ci].c);
+	void *r;
+	int rc = x11_wait_reply(ci, ck.sequence, deadline, &r);
+	free(r);
+	return rc;
+}
+
+/* ---- atoms ---- */
+
+static int x11_atom(int ci, const char *name, size_t len, int64_t deadline, xcb_atom_t *out)
+{
+	if (len == 4 && !memcmp(name, "None", 4)) {
+		*out = XCB_ATOM_NONE;
+		return 0;
+	}
+	for (int i = 0; i < x11g.natoms; i++)
+		if (strlen(x11g.atoms[i].name) == len && !memcmp(x11g.atoms[i].name, name, len)) {
+			*out = x11g.atoms[i].atom;
+			return 0;
+		}
+	xcb_intern_atom_cookie_t ck = xcb_intern_atom(x11g.conn[ci].c, 0, (uint16_t)len, name);
+	xcb_intern_atom_reply_t *r;
+	int rc = x11_wait_reply(ci, ck.sequence, deadline, (void **)&r);
+	if (rc)
+		return rc;
+	if (!r)
+		return -3;      /* an X error instead of a reply */
+	*out = r->atom;
+	free(r);
+	if (x11g.natoms < X11_MAX_ATOMS) {
+		x11g.atoms[x11g.natoms].name = strndup(name, len);
+		x11g.atoms[x11g.natoms++].atom = *out;
+	}
+	return 0;
+}
+
+static void x11_atom_name(int ci, xcb_atom_t a, int64_t deadline, char *out, size_t size)
+{
+	for (int i = 0; i < x11g.natoms; i++)
+		if (x11g.atoms[i].atom == a) {
+			snprintf(out, size, "%s", x11g.atoms[i].name);
+			return;
+		}
+	snprintf(out, size, "#%u", a);
+	if (a == XCB_ATOM_NONE)
+		return;
+	xcb_get_atom_name_cookie_t ck = xcb_get_atom_name(x11g.conn[ci].c, a);
+	xcb_get_atom_name_reply_t *r;
+	if (x11_wait_reply(ci, ck.sequence, deadline, (void **)&r) || !r)
+		return;
+	int n = xcb_get_atom_name_name_length(r);
+	char *name = strndup(xcb_get_atom_name_name(r), n);
+	free(r);
+	if (!name)
+		return;
+	snprintf(out, size, "%s", name);
+	if (x11g.natoms < X11_MAX_ATOMS) {
+		x11g.atoms[x11g.natoms].name = name;
+		x11g.atoms[x11g.natoms++].atom = a;
+	} else {
+		free(name);
+	}
+}
+
+/* ---- events ---- */
+
+static void x11_record(int ci, xcb_generic_event_t *ev, int64_t deadline)
+{
+	uint8_t t = ev->response_type & 0x7f;
+	if (t == 0) {
+		x11_note_error((xcb_generic_error_t *)ev);
+		return;
+	}
+	x11g.events++;
+	char k[96];
+	if (t == XCB_CLIENT_MESSAGE) {
+		xcb_client_message_event_t *cm = (xcb_client_message_event_t *)ev;
+		char a[40], b[40] = "";
+		x11_atom_name(ci, cm->type, deadline, a, sizeof a);
+		if (cm->format == 32 && cm->type != XCB_ATOM_NONE && !strcmp(a, "WM_PROTOCOLS"))
+			x11_atom_name(ci, cm->data.data32[0], deadline, b, sizeof b);
+		snprintf(k, sizeof k, "ClientMessage:%s%s%s", a, *b ? ":" : "", b);
+	} else if (t < sizeof x11_event_names / sizeof x11_event_names[0] && x11_event_names[t]) {
+		snprintf(k, sizeof k, "%s", x11_event_names[t]);
+	} else {
+		snprintf(k, sizeof k, "Event:%u", t);
+	}
+	x11_count(k);
+}
+
+static void x11_drain(int ci, int64_t deadline)
+{
+	struct x11_conn *c = &x11g.conn[ci];
+	xcb_generic_event_t *ev;
+	while ((ev = xcb_poll_for_event(c->c))) {
+		x11_record(ci, ev, deadline);
+		free(ev);
+	}
+	if (xcb_connection_has_error(c->c))
+		x11_mark_dead(ci);
+}
+
+/* one wl_display.sync on a fresh connection to $WAYLAND_DISPLAY: orders
+ * the window manager's handling of what Xwayland sent it (it runs in the
+ * compositor's event loop) before the next op. Best effort. */
+static void x11_wl_sync(int64_t deadline)
+{
+	const char *wd = getenv("WAYLAND_DISPLAY"), *rt = getenv("XDG_RUNTIME_DIR");
+	if (!wd || !*wd)
+		return;
+	struct sockaddr_un sa = {.sun_family = AF_UNIX};
+	int n = wd[0] == '/' ? snprintf(sa.sun_path, sizeof sa.sun_path, "%s", wd) :
+		rt ? snprintf(sa.sun_path, sizeof sa.sun_path, "%s/%s", rt, wd) : -1;
+	if (n < 0 || (size_t)n >= sizeof sa.sun_path)
+		return;
+	int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+	if (fd < 0)
+		return;
+	/* wl_display(1).sync(new_id 2) */
+	uint32_t msg[3] = {1, (12u << 16) | 0, 2};
+	if (connect(fd, (struct sockaddr *)&sa, sizeof sa) == 0 &&
+	    send(fd, msg, sizeof msg, MSG_NOSIGNAL) == sizeof msg) {
+		uint8_t buf[4096];
+		size_t have = 0;
+		int64_t end = x11_now_ms() + 1000;
+		if (end > deadline)
+			end = deadline;
+		for (;;) {
+			int64_t rem = end - x11_now_ms();
+			if (rem <= 0)
+				break;
+			struct pollfd pfd = {.fd = fd, .events = POLLIN};
+			if (poll(&pfd, 1, (int)rem) <= 0)
+				break;
+			ssize_t r = recv(fd, buf + have, sizeof buf - have, 0);
+			if (r <= 0)
+				break;
+			have += r;
+			bool done = false;
+			while (have >= 8) {
+				uint32_t h[2];
+				memcpy(h, buf, 8);
+				size_t sz = h[1] >> 16;
+				if (sz < 8 || have < sz)
+					break;
+				if ((h[0] == 2 || h[0] == 1) && (h[1] & 0xffff) == 0)
+					done = true;
+				memmove(buf, buf + sz, have - sz);
+				have -= sz;
+			}
+			if (done || have == sizeof buf)
+				break;
+		}
+	}
+	close(fd);
+}
+
+/* ---- parsing ---- */
+
+struct x11_tok {
+	const char *s;
+	size_t n;
+};
+
+static int x11_tokenize(const char *s, size_t len, struct x11_tok *t, int max)
+{
+	int n = 0;
+	size_t i = 0;
+	while (i < len) {
+		if (s[i] == ' ' || s[i] == '\t') {
+			i++;
+			continue;
+		}
+		if (n == max)
+			return -1;
+		size_t j = i;
+		while (j < len && s[j] != ' ' && s[j] != '\t') {
+			if (s[j] == '"') {
+				j++;
+				while (j < len && s[j] != '"')
+					j += s[j] == '\\' && j + 1 < len ? 2 : 1;
+				if (j >= len)
+					return -1;
+			}
+			j++;
+		}
+		t[n].s = s + i;
+		t[n++].n = j - i;
+		i = j;
+	}
+	return n;
+}
+
+static bool x11_is(const struct x11_tok *t, const char *w)
+{
+	return t->n == strlen(w) && !memcmp(t->s, w, t->n);
+}
+
+static bool x11_prefix(const struct x11_tok *t, const char *p, struct x11_tok *rest)
+{
+	size_t l = strlen(p);
+	if (t->n < l || memcmp(t->s, p, l))
+		return false;
+	rest->s = t->s + l;
+	rest->n = t->n - l;
+	return true;
+}
+
+/* decimal or 0x hex, optional sign, also with an i: / u: prefix */
+static bool x11_num(const struct x11_tok *t, int64_t lo, int64_t hi, int64_t *out)
+{
+	char b[32];
+	struct x11_tok r = *t;
+	if (r.n >= 2 && (r.s[0] == 'i' || r.s[0] == 'u') && r.s[1] == ':') {
+		r.s += 2;
+		r.n -= 2;
+	}
+	if (r.n == 0 || r.n >= sizeof b)
+		return false;
+	memcpy(b, r.s, r.n);
+	b[r.n] = '\0';
+	const char *q = b;
+	bool neg = *q == '-';
+	if (*q == '-' || *q == '+')
+		q++;
+	int base = q[0] == '0' && (q[1] == 'x' || q[1] == 'X') ? 16 : 10;
+	if (base == 16)
+		q += 2;
+	if (!*q)
+		return false;
+	for (const char *c = q; *c; c++)
+		if (!(base == 16 ? isxdigit((unsigned char)*c) : isdigit((unsigned char)*c)))
+			return false;
+	errno = 0;
+	unsigned long long v = strtoull(q, NULL, base);
+	if (errno == ERANGE || v > (1ull << 40))
+		return false;
+	int64_t r64 = neg ? -(int64_t)v : (int64_t)v;
+	if (r64 < lo || r64 > hi)
+		return false;
+	*out = r64;
+	return true;
+}
+
+/* s:"..." with C escapes (\n \t \r \0 \\ \" \xHH); appends to out */
+static bool x11_str(const struct x11_tok *t, uint8_t *out, size_t *len, size_t cap)
+{
+	struct x11_tok r;
+	if (!x11_prefix(t, "s:", &r) || r.n < 2 || r.s[0] != '"' || r.s[r.n - 1] != '"')
+		return false;
+	for (size_t i = 1; i + 1 < r.n; i++) {
+		uint8_t c = (uint8_t)r.s[i];
+		if (c == '\\' && i + 2 < r.n) {
+			char e = r.s[++i];
+			if (e == 'n') c = '\n';
+			else if (e == 't') c = '\t';
+			else if (e == 'r') c = '\r';
+			else if (e == '0') c = 0;
+			else if (e == 'x' && i + 2 < r.n && isxdigit((unsigned char)r.s[i + 1]) &&
+				 isxdigit((unsigned char)r.s[i + 2])) {
+				char h[3] = {r.s[i + 1], r.s[i + 2], 0};
+				c = (uint8_t)strtoul(h, NULL, 16);
+				i += 2;
+			} else c = (uint8_t)e;
+		}
+		if (*len >= cap)
+			return false;
+		out[(*len)++] = c;
+	}
+	return true;
+}
+
+static int x11_conn_index(const struct x11_tok *t)
+{
+	if (t->n == 2 && t->s[0] == 'x' && t->s[1] >= '0' && t->s[1] < '0' + X11_MAX_CONN)
+		return t->s[1] - '0';
+	return -1;
+}
+
+static bool x11_valid_name(const struct x11_tok *t)
+{
+	if (t->n == 0 || t->n >= X11_NAME_MAX || !(isalpha((unsigned char)t->s[0]) || t->s[0] == '_'))
+		return false;
+	for (size_t i = 1; i < t->n; i++)
+		if (!(isalnum((unsigned char)t->s[i]) || t->s[i] == '_'))
+			return false;
+	return !x11_is(t, "root") && !x11_is(t, "none");
+}
+
+static struct x11_win *x11_find_win(const struct x11_tok *t)
+{
+	for (int i = 0; i < x11g.nwin; i++)
+		if (strlen(x11g.win[i].name) == t->n && !memcmp(x11g.win[i].name, t->s, t->n))
+			return &x11g.win[i];
+	return NULL;
+}
+
+/* a window operand: NAME, root (of connection ci), none, or a number */
+static const char *x11_window_ref(int ci, const struct x11_tok *t, xcb_window_t *out)
+{
+	int64_t v;
+	if (x11_is(t, "root")) {
+		*out = x11g.conn[ci].root;
+		return NULL;
+	}
+	if (x11_is(t, "none")) {
+		*out = XCB_WINDOW_NONE;
+		return NULL;
+	}
+	if (x11_num(t, 0, 0xffffffffll, &v)) {
+		*out = (xcb_window_t)v;
+		return NULL;
+	}
+	struct x11_win *w = x11_find_win(t);
+	if (!w)
+		return "x11_unknown_name";
+	*out = w->xid;
+	return NULL;
+}
+
+/* the live connection that owns window token t */
+static const char *x11_owner(const struct x11_tok *t, int *ci, xcb_window_t *xid)
+{
+	struct x11_win *w = x11_find_win(t);
+	if (!w)
+		return "x11_unknown_name";
+	struct x11_conn *c = &x11g.conn[w->conn];
+	if (!c->used)
+		return "x11_no_conn";
+	if (c->dead)
+		return "x11_conn_dead";
+	*ci = w->conn;
+	*xid = w->xid;
+	return NULL;
+}
+
+static const char *x11_live_conn(const struct x11_tok *t, int *ci)
+{
+	*ci = x11_conn_index(t);
+	if (*ci < 0)
+		return "x11_syntax";
+	if (!x11g.conn[*ci].used)
+		return "x11_no_conn";
+	if (x11g.conn[*ci].dead)
+		return "x11_conn_dead";
+	return NULL;
+}
+
+/* a 16/32-bit value: number, a:ATOM, w:WINDOW (or root/none) */
+static int x11_value(int ci, const struct x11_tok *t, int64_t deadline, uint32_t *out,
+		     const char **why)
+{
+	struct x11_tok r;
+	int64_t v;
+	if (x11_prefix(t, "a:", &r)) {
+		xcb_atom_t a;
+		int rc = x11_atom(ci, r.s, r.n, deadline, &a);
+		if (rc) {
+			*why = rc == -2 ? "x11_timeout" : rc == -3 ? "x11_x_error" : "x11_conn_dead";
+			return rc;
+		}
+		*out = a;
+		return 0;
+	}
+	if (x11_prefix(t, "w:", &r)) {
+		xcb_window_t w;
+		if ((*why = x11_window_ref(ci, &r, &w)))
+			return -1;
+		*out = w;
+		return 0;
+	}
+	if (x11_is(t, "none")) {
+		*out = 0;
+		return 0;
+	}
+	if (!x11_num(t, -0x80000000ll, 0xffffffffll, &v)) {
+		*why = "x11_syntax";
+		return -1;
+	}
+	*out = (uint32_t)v;
+	return 0;
+}
+
+static enum x11_result x11_fail(int rc, const char **why)
+{
+	if (rc == -2) {
+		*why = "x11_timeout";
+		return X11_TIMEOUT;
+	}
+	if (!*why)
+		*why = rc == -3 ? "x11_x_error" : "x11_conn_dead";
+	return X11_SKIPPED;
+}
+
+/* after a request: flush, notice a dead connection */
+static enum x11_result x11_sent(int ci, const char **why)
+{
+	struct x11_conn *c = &x11g.conn[ci];
+	xcb_flush(c->c);
+	if (xcb_connection_has_error(c->c)) {
+		x11_mark_dead(ci);
+		*why = "x11_conn_dead";
+		return X11_SKIPPED;
+	}
+	return X11_OK;
+}
+
+/* ---- sub-commands ---- */
+
+static enum x11_result x11_connect(int ci, int64_t deadline, const char **why)
+{
+	struct x11_conn *c = &x11g.conn[ci];
+	if (c->used) {
+		*why = "x11_already_connected";
+		return X11_SKIPPED;
+	}
+	/* WLFZ_DISPLAY only, never DISPLAY: a program must not open windows
+	 * on the X server of whoever runs the fuzzer */
+	const char *d = getenv("WLFZ_DISPLAY");
+	if (!d || !*d) {
+		*why = "x11_no_display";
+		return X11_SKIPPED;
+	}
+	int screen = 0;
+	xcb_connection_t *xc = xcb_connect(d, &screen);
+	if (!xc || xcb_connection_has_error(xc)) {
+		if (xc)
+			xcb_disconnect(xc);
+		*why = "x11_connect_failed";
+		return X11_SKIPPED;
+	}
+	xcb_screen_iterator_t it = xcb_setup_roots_iterator(xcb_get_setup(xc));
+	for (int i = 0; i < screen && it.rem; i++)
+		xcb_screen_next(&it);
+	if (!it.rem) {
+		xcb_disconnect(xc);
+		*why = "x11_connect_failed";
+		return X11_SKIPPED;
+	}
+	c->c = xc;
+	c->root = it.data->root;
+	c->used = true;
+	c->dead = false;
+	x11g.connected_mask |= 1u << ci;
+	/* wait (bounded) for a window manager: WM_S0 has an owner */
+	int64_t end = x11_now_ms() + X11_CONNECT_WM_MS;
+	if (end > deadline)
+		end = deadline;
+	xcb_atom_t wm_s0;
+	int rc = x11_atom(ci, "WM_S0", 5, end, &wm_s0);
+	for (;;) {
+		if (rc)
+			break;
+		xcb_get_selection_owner_cookie_t ck = xcb_get_selection_owner(xc, wm_s0);
+		xcb_get_selection_owner_reply_t *r;
+		rc = x11_wait_reply(ci, ck.sequence, end, (void **)&r);
+		bool owned = r && r->owner != XCB_WINDOW_NONE;
+		free(r);
+		if (rc || owned)
+			break;
+		struct timespec ts = {0, 10 * 1000000};
+		nanosleep(&ts, NULL);
+		if (x11_now_ms() >= end) {
+			rc = -2;
+			break;
+		}
+	}
+	if (rc == -1 || rc == -3) {
+		*why = rc == -1 ? "x11_conn_dead" : "x11_x_error";
+		return X11_SKIPPED;
+	}
+	if (rc == -2)
+		x11g.no_wm_mask |= 1u << ci;
+	return X11_OK;
+}
+
+static enum x11_result x11_create(struct x11_tok *t, int n, int64_t deadline, const char **why)
+{
+	/* create X W PARENT X Y WIDTH HEIGHT [bw=N] [or] [io] */
+	int ci;
+	int64_t v[4], bw = 0;
+	if (n < 8) {
+		*why = "x11_syntax";
+		return X11_SKIPPED;
+	}
+	if ((*why = x11_live_conn(&t[1], &ci)))
+		return X11_SKIPPED;
+	if (!x11_valid_name(&t[2])) {
+		*why = "x11_syntax";
+		return X11_SKIPPED;
+	}
+	if (x11_find_win(&t[2])) {
+		*why = "x11_name_taken";
+		return X11_SKIPPED;
+	}
+	if (x11g.nwin == X11_MAX_WIN) {
+		*why = "x11_limit";
+		return X11_SKIPPED;
+	}
+	xcb_window_t parent;
+	if ((*why = x11_window_ref(ci, &t[3], &parent)))
+		return X11_SKIPPED;
+	if (!x11_num(&t[4], -32768, 32767, &v[0]) || !x11_num(&t[5], -32768, 32767, &v[1]) ||
+	    !x11_num(&t[6], 0, 65535, &v[2]) || !x11_num(&t[7], 0, 65535, &v[3])) {
+		*why = "x11_syntax";
+		return X11_SKIPPED;
+	}
+	bool or = false, io = false;
+	for (int i = 8; i < n; i++) {
+		struct x11_tok r;
+		if (x11_is(&t[i], "or"))
+			or = true;
+		else if (x11_is(&t[i], "io"))
+			io = true;
+		else if (x11_prefix(&t[i], "bw=", &r) && x11_num(&r, 0, 65535, &bw))
+			;
+		else {
+			*why = "x11_syntax";
+			return X11_SKIPPED;
+		}
+	}
+	struct x11_conn *c = &x11g.conn[ci];
+	xcb_window_t w = xcb_generate_id(c->c);
+	uint32_t mask = 0, vals[3];
+	int k = 0;
+	if (!io) {
+		mask |= XCB_CW_BACK_PIXEL;
+		vals[k++] = 0x00808080;
+	}
+	if (or) {
+		mask |= XCB_CW_OVERRIDE_REDIRECT;
+		vals[k++] = 1;
+	}
+	mask |= XCB_CW_EVENT_MASK;
+	vals[k++] = XCB_EVENT_MASK_STRUCTURE_NOTIFY | XCB_EVENT_MASK_PROPERTY_CHANGE |
+		    XCB_EVENT_MASK_FOCUS_CHANGE;
+	xcb_create_window(c->c, XCB_COPY_FROM_PARENT, w, parent, (int16_t)v[0], (int16_t)v[1],
+			  (uint16_t)v[2], (uint16_t)v[3], io ? 0 : (uint16_t)bw,
+			  io ? XCB_WINDOW_CLASS_INPUT_ONLY : XCB_WINDOW_CLASS_INPUT_OUTPUT,
+			  XCB_COPY_FROM_PARENT, mask, vals);
+	struct x11_win *nw = &x11g.win[x11g.nwin++];
+	memcpy(nw->name, t[2].s, t[2].n);
+	nw->name[t[2].n] = '\0';
+	nw->conn = ci;
+	nw->xid = w;
+	return x11_sent(ci, why);
+}
+
+static enum x11_result x11_configure(int ci, xcb_window_t w, struct x11_tok *t, int n,
+				     const char **why)
+{
+	static const struct { const char *k; uint16_t bit; int64_t lo, hi; } keys[] = {
+		{"x=", XCB_CONFIG_WINDOW_X, -32768, 32767},
+		{"y=", XCB_CONFIG_WINDOW_Y, -32768, 32767},
+		{"w=", XCB_CONFIG_WINDOW_WIDTH, 0, 65535},
+		{"h=", XCB_CONFIG_WINDOW_HEIGHT, 0, 65535},
+		{"bw=", XCB_CONFIG_WINDOW_BORDER_WIDTH, 0, 65535},
+		{"sibling=", XCB_CONFIG_WINDOW_SIBLING, 0, 0},
+		{"stack=", XCB_CONFIG_WINDOW_STACK_MODE, 0, 0},
+	};
+	static const char *const stack[] = {"above", "below", "topif", "bottomif", "opposite"};
+	uint32_t vals[7] = {0};
+	uint16_t mask = 0;
+	for (int i = 0; i < n; i++) {
+		size_t j;
+		struct x11_tok r;
+		for (j = 0; j < 7; j++)
+			if (x11_prefix(&t[i], keys[j].k, &r))
+				break;
+		if (j == 7) {
+			*why = "x11_syntax";
+			return X11_SKIPPED;
+		}
+		if (keys[j].bit == XCB_CONFIG_WINDOW_SIBLING) {
+			xcb_window_t s;
+			if ((*why = x11_window_ref(ci, &r, &s)))
+				return X11_SKIPPED;
+			vals[j] = s;
+		} else if (keys[j].bit == XCB_CONFIG_WINDOW_STACK_MODE) {
+			size_t m;
+			for (m = 0; m < 5; m++)
+				if (x11_is(&r, stack[m]))
+					break;
+			if (m == 5) {
+				*why = "x11_syntax";
+				return X11_SKIPPED;
+			}
+			vals[j] = (uint32_t)m;
+		} else {
+			int64_t v;
+			if (!x11_num(&r, keys[j].lo, keys[j].hi, &v)) {
+				*why = "x11_syntax";
+				return X11_SKIPPED;
+			}
+			vals[j] = (uint32_t)v;
+		}
+		mask |= keys[j].bit;
+	}
+	/* the value list is in mask bit order */
+	uint32_t list[7];
+	int k = 0;
+	for (int j = 0; j < 7; j++)
+		if (mask & keys[j].bit)
+			list[k++] = vals[j];
+	xcb_configure_window(x11g.conn[ci].c, w, mask, list);
+	return x11_sent(ci, why);
+}
+
+static enum x11_result x11_prop(int ci, xcb_window_t w, struct x11_tok *t, int n,
+				int64_t deadline, const char **why)
+{
+	/* ATOM TYPE FORMAT [mode=...] VALUE... */
+	int64_t fmt;
+	if (n < 3 || !x11_num(&t[2], 0, 255, &fmt) || (fmt != 8 && fmt != 16 && fmt != 32)) {
+		*why = "x11_syntax";
+		return X11_SKIPPED;
+	}
+	xcb_atom_t prop, type;
+	int rc = x11_atom(ci, t[0].s, t[0].n, deadline, &prop);
+	if (!rc)
+		rc = x11_atom(ci, t[1].s, t[1].n, deadline, &type);
+	if (rc)
+		return x11_fail(rc, why);
+	int i = 3;
+	uint8_t mode = XCB_PROP_MODE_REPLACE;
+	struct x11_tok r;
+	if (i < n && x11_prefix(&t[i], "mode=", &r)) {
+		if (x11_is(&r, "replace"))
+			mode = XCB_PROP_MODE_REPLACE;
+		else if (x11_is(&r, "prepend"))
+			mode = XCB_PROP_MODE_PREPEND;
+		else if (x11_is(&r, "append"))
+			mode = XCB_PROP_MODE_APPEND;
+		else {
+			*why = "x11_syntax";
+			return X11_SKIPPED;
+		}
+		i++;
+	}
+	static uint8_t buf[X11_MAX_PROP];
+	size_t len = 0;
+	for (; i < n; i++) {
+		if (fmt == 8) {
+			int64_t b;
+			if (x11_str(&t[i], buf, &len, sizeof buf))
+				continue;
+			if (!x11_num(&t[i], -128, 255, &b) || len >= sizeof buf) {
+				*why = len >= sizeof buf ? "x11_limit" : "x11_syntax";
+				return X11_SKIPPED;
+			}
+			buf[len++] = (uint8_t)b;
+			continue;
+		}
+		uint32_t v;
+		int vr = x11_value(ci, &t[i], deadline, &v, why);
+		if (vr)
+			return vr == -2 ? X11_TIMEOUT : X11_SKIPPED;
+		if (len + fmt / 8 > sizeof buf) {
+			*why = "x11_limit";
+			return X11_SKIPPED;
+		}
+		if (fmt == 16) {
+			uint16_t h = (uint16_t)v;
+			memcpy(buf + len, &h, 2);
+		} else {
+			memcpy(buf + len, &v, 4);
+		}
+		len += fmt / 8;
+	}
+	xcb_change_property(x11g.conn[ci].c, mode, w, prop, type, (uint8_t)fmt,
+			    (uint32_t)(len / (fmt / 8)), buf);
+	return x11_sent(ci, why);
+}
+
+static enum x11_result x11_msg(struct x11_tok *t, int n, int64_t deadline, const char **why)
+{
+	/* msg X WINDOW TYPE [to=root|WIN] [mask=redirect|notify|none] [fmt=8|16|32] V... */
+	int ci;
+	if (n < 4) {
+		*why = "x11_syntax";
+		return X11_SKIPPED;
+	}
+	if ((*why = x11_live_conn(&t[1], &ci)))
+		return X11_SKIPPED;
+	xcb_window_t about, dest;
+	if ((*why = x11_window_ref(ci, &t[2], &about)))
+		return X11_SKIPPED;
+	xcb_atom_t type;
+	int rc = x11_atom(ci, t[3].s, t[3].n, deadline, &type);
+	if (rc)
+		return x11_fail(rc, why);
+	dest = x11g.conn[ci].root;
+	uint32_t mask = XCB_EVENT_MASK_SUBSTRUCTURE_REDIRECT | XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY;
+	int64_t fmt = 32;
+	int i = 4;
+	for (; i < n; i++) {
+		struct x11_tok r;
+		if (x11_prefix(&t[i], "to=", &r)) {
+			if ((*why = x11_window_ref(ci, &r, &dest)))
+				return X11_SKIPPED;
+		} else if (x11_prefix(&t[i], "mask=", &r)) {
+			if (x11_is(&r, "redirect"))
+				mask = XCB_EVENT_MASK_SUBSTRUCTURE_REDIRECT |
+				       XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY;
+			else if (x11_is(&r, "notify"))
+				mask = XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY;
+			else if (x11_is(&r, "none"))
+				mask = XCB_EVENT_MASK_NO_EVENT;
+			else {
+				*why = "x11_syntax";
+				return X11_SKIPPED;
+			}
+		} else if (x11_prefix(&t[i], "fmt=", &r)) {
+			if (!x11_num(&r, 8, 32, &fmt) || (fmt != 8 && fmt != 16 && fmt != 32)) {
+				*why = "x11_syntax";
+				return X11_SKIPPED;
+			}
+		} else {
+			break;
+		}
+	}
+	xcb_client_message_event_t ev;
+	memset(&ev, 0, sizeof ev);
+	ev.response_type = XCB_CLIENT_MESSAGE;
+	ev.format = (uint8_t)fmt;
+	ev.window = about;
+	ev.type = type;
+	size_t blen = 0;
+	int k = 0;
+	for (; i < n; i++, k++) {
+		if (fmt == 8) {
+			int64_t b;
+			if (x11_str(&t[i], ev.data.data8, &blen, 20))
+				continue;
+			if (!x11_num(&t[i], -128, 255, &b) || blen >= 20) {
+				*why = "x11_syntax";
+				return X11_SKIPPED;
+			}
+			ev.data.data8[blen++] = (uint8_t)b;
+			continue;
+		}
+		if (k >= (fmt == 32 ? 5 : 10)) {
+			*why = "x11_syntax";
+			return X11_SKIPPED;
+		}
+		uint32_t v;
+		int vr = x11_value(ci, &t[i], deadline, &v, why);
+		if (vr)
+			return vr == -2 ? X11_TIMEOUT : X11_SKIPPED;
+		if (fmt == 32)
+			ev.data.data32[k] = v;
+		else
+			ev.data.data16[k] = (uint16_t)v;
+	}
+	xcb_send_event(x11g.conn[ci].c, 0, dest, mask, (const char *)&ev);
+	return x11_sent(ci, why);
+}
+
+static enum x11_result x11_sync(int ci, int64_t deadline, const char **why)
+{
+	int rc = x11_roundtrip(ci, deadline);
+	if (!rc) {
+		x11_wl_sync(deadline);
+		rc = x11_roundtrip(ci, deadline);
+	}
+	if (rc != -2 && !x11g.conn[ci].dead)
+		x11_drain(ci, deadline);
+	if (rc)
+		return x11_fail(rc, why);
+	return X11_OK;
+}
+
+/* getprop WIN ATOM: read a property (typically one the window manager
+ * set, like _NET_WM_STATE or WM_STATE) into the result */
+static enum x11_result x11_getprop(int ci, xcb_window_t w, const struct x11_tok *wn,
+				   const struct x11_tok *an, int64_t deadline, const char **why)
+{
+	xcb_atom_t a;
+	int rc = x11_atom(ci, an->s, an->n, deadline, &a);
+	if (rc)
+		return x11_fail(rc, why);
+	xcb_get_property_cookie_t ck = xcb_get_property(x11g.conn[ci].c, 0, w, a,
+							XCB_GET_PROPERTY_TYPE_ANY, 0, 1024);
+	xcb_get_property_reply_t *r;
+	rc = x11_wait_reply(ci, ck.sequence, deadline, (void **)&r);
+	if (rc)
+		return x11_fail(rc, why);
+	char key[80], val[200] = "";
+	snprintf(key, sizeof key, "%.*s.%.*s", (int)wn->n, wn->s, (int)an->n, an->s);
+	if (!r) {
+		x11_note_read(key, "error");
+		return X11_OK;
+	}
+	size_t o = 0;
+	int n = xcb_get_property_value_length(r);
+	const uint8_t *v = xcb_get_property_value(r);
+	if (r->type == XCB_ATOM_NONE) {
+		snprintf(val, sizeof val, "none");
+	} else if (r->format == 8) {
+		for (int i = 0; i < n && o + 1 < sizeof val; i++)
+			val[o++] = v[i] >= 0x20 && v[i] < 0x7f ? (char)v[i] : '?';
+		val[o] = '\0';
+	} else {
+		int cnt = n / (r->format / 8);
+		for (int i = 0; i < cnt && o + 48 < sizeof val; i++) {
+			uint32_t x;
+			if (r->format == 16) {
+				uint16_t h;
+				memcpy(&h, v + 2 * i, 2);
+				x = h;
+			} else {
+				memcpy(&x, v + 4 * i, 4);
+			}
+			char item[48];
+			if (r->type == XCB_ATOM_ATOM && r->format == 32)
+				x11_atom_name(ci, x, deadline, item, sizeof item);
+			else
+				snprintf(item, sizeof item, "%u", x);
+			o += snprintf(val + o, sizeof val - o, "%s%s", i ? "," : "", item);
+		}
+	}
+	free(r);
+	x11_note_read(key, val);
+	return X11_OK;
+}
+
+/* getgeom WIN: the window's geometry (as the window manager configured it) */
+static enum x11_result x11_getgeom(int ci, xcb_window_t w, const struct x11_tok *wn,
+				   int64_t deadline, const char **why)
+{
+	xcb_get_geometry_cookie_t ck = xcb_get_geometry(x11g.conn[ci].c, w);
+	xcb_get_geometry_reply_t *r;
+	int rc = x11_wait_reply(ci, ck.sequence, deadline, (void **)&r);
+	if (rc)
+		return x11_fail(rc, why);
+	char key[80], val[64];
+	snprintf(key, sizeof key, "%.*s.geometry", (int)wn->n, wn->s);
+	if (r)
+		snprintf(val, sizeof val, "%d,%d,%u,%u", r->x, r->y, r->width, r->height);
+	else
+		snprintf(val, sizeof val, "error");
+	free(r);
+	x11_note_read(key, val);
+	return X11_OK;
+}
+
+enum x11_result x11_exec(const char *cmd, size_t len, int64_t deadline, const char **why)
+{
+	struct x11_tok t[X11_MAX_TOK];
+	*why = NULL;
+	x11g.used = true;
+	int n = x11_tokenize(cmd, len, t, X11_MAX_TOK);
+	if (n < 2) {
+		*why = "x11_syntax";
+		return X11_SKIPPED;
+	}
+	const struct x11_tok *op = &t[0];
+	int ci;
+	xcb_window_t w;
+
+	if (x11_is(op, "connect") || x11_is(op, "disconnect") || x11_is(op, "sync")) {
+		ci = x11_conn_index(&t[1]);
+		if (ci < 0 || n != 2) {
+			*why = "x11_syntax";
+			return X11_SKIPPED;
+		}
+		if (x11_is(op, "connect"))
+			return x11_connect(ci, deadline, why);
+		if (!x11g.conn[ci].used) {
+			*why = "x11_no_conn";
+			return X11_SKIPPED;
+		}
+		if (x11_is(op, "disconnect")) {
+			xcb_disconnect(x11g.conn[ci].c);
+			x11g.conn[ci].c = NULL;
+			x11g.conn[ci].used = x11g.conn[ci].dead = false;
+			return X11_OK;
+		}
+		if (x11g.conn[ci].dead) {
+			*why = "x11_conn_dead";
+			return X11_SKIPPED;
+		}
+		return x11_sync(ci, deadline, why);
+	}
+	if (x11_is(op, "create"))
+		return x11_create(t, n, deadline, why);
+	if (x11_is(op, "msg"))
+		return x11_msg(t, n, deadline, why);
+	if (x11_is(op, "selown")) {
+		/* selown X SELECTION WIN|none */
+		xcb_atom_t sel;
+		if (n != 4) {
+			*why = "x11_syntax";
+			return X11_SKIPPED;
+		}
+		if ((*why = x11_live_conn(&t[1], &ci)) || (*why = x11_window_ref(ci, &t[3], &w)))
+			return X11_SKIPPED;
+		int rc = x11_atom(ci, t[2].s, t[2].n, deadline, &sel);
+		if (rc)
+			return x11_fail(rc, why);
+		xcb_set_selection_owner(x11g.conn[ci].c, w, sel, XCB_CURRENT_TIME);
+		return x11_sent(ci, why);
+	}
+
+	/* the rest operate on a window and use the connection that created it */
+	if ((*why = x11_owner(&t[1], &ci, &w)))
+		return X11_SKIPPED;
+	xcb_connection_t *c = x11g.conn[ci].c;
+	if (x11_is(op, "map") || x11_is(op, "unmap") || x11_is(op, "destroy")) {
+		if (n != 2) {
+			*why = "x11_syntax";
+			return X11_SKIPPED;
+		}
+		if (x11_is(op, "map"))
+			xcb_map_window(c, w);
+		else if (x11_is(op, "unmap"))
+			xcb_unmap_window(c, w);
+		else
+			xcb_destroy_window(c, w);
+		return x11_sent(ci, why);
+	}
+	if (x11_is(op, "configure"))
+		return x11_configure(ci, w, t + 2, n - 2, why);
+	if (x11_is(op, "prop"))
+		return x11_prop(ci, w, t + 2, n - 2, deadline, why);
+	if (x11_is(op, "delprop")) {
+		xcb_atom_t a;
+		if (n != 3) {
+			*why = "x11_syntax";
+			return X11_SKIPPED;
+		}
+		int rc = x11_atom(ci, t[2].s, t[2].n, deadline, &a);
+		if (rc)
+			return x11_fail(rc, why);
+		xcb_delete_property(c, w, a);
+		return x11_sent(ci, why);
+	}
+	if (x11_is(op, "getprop")) {
+		if (n != 3) {
+			*why = "x11_syntax";
+			return X11_SKIPPED;
+		}
+		return x11_getprop(ci, w, &t[1], &t[2], deadline, why);
+	}
+	if (x11_is(op, "getgeom")) {
+		if (n != 2) {
+			*why = "x11_syntax";
+			return X11_SKIPPED;
+		}
+		return x11_getgeom(ci, w, &t[1], deadline, why);
+	}
+	if (x11_is(op, "focus")) {
+		if (n != 2) {
+			*why = "x11_syntax";
+			return X11_SKIPPED;
+		}
+		xcb_set_input_focus(c, XCB_INPUT_FOCUS_POINTER_ROOT, w, XCB_CURRENT_TIME);
+		return x11_sent(ci, why);
+	}
+	if (x11_is(op, "reparent")) {
+		/* reparent WIN PARENT X Y */
+		xcb_window_t p;
+		int64_t px, py;
+		if (n != 5 || !x11_num(&t[3], -32768, 32767, &px) || !x11_num(&t[4], -32768, 32767, &py)) {
+			*why = "x11_syntax";
+			return X11_SKIPPED;
+		}
+		if ((*why = x11_window_ref(ci, &t[2], &p)))
+			return X11_SKIPPED;
+		xcb_reparent_window(c, w, p, (int16_t)px, (int16_t)py);
+		return x11_sent(ci, why);
+	}
+	if (x11_is(op, "convsel")) {
+		/* convsel WIN SELECTION TARGET PROP */
+		xcb_atom_t a[3];
+		if (n != 5) {
+			*why = "x11_syntax";
+			return X11_SKIPPED;
+		}
+		for (int i = 0; i < 3; i++) {
+			int rc = x11_atom(ci, t[2 + i].s, t[2 + i].n, deadline, &a[i]);
+			if (rc)
+				return x11_fail(rc, why);
+		}
+		xcb_convert_selection(c, w, a[0], a[1], a[2], XCB_CURRENT_TIME);
+		return x11_sent(ci, why);
+	}
+	*why = "x11_syntax";
+	return X11_SKIPPED;
+}
+
+void x11_program_begin(void)
+{
+	for (int i = 0; i < x11g.natoms; i++)
+		free(x11g.atoms[i].name);
+	memset(&x11g, 0, sizeof x11g);
+}
+
+void x11_program_end(int64_t deadline)
+{
+	/* like the implicit Wayland sync: let the server process everything
+	 * this program sent before we hang up */
+	for (int ci = 0; ci < X11_MAX_CONN; ci++) {
+		struct x11_conn *c = &x11g.conn[ci];
+		if (!c->used)
+			continue;
+		if (!c->dead && x11_roundtrip(ci, deadline) == 0)
+			x11_drain(ci, deadline);
+		xcb_disconnect(c->c);
+		c->c = NULL;
+		c->used = false;
+	}
+}
+
+bool x11_used(void)
+{
+	return x11g.used;
+}
+
+void x11_result_json(char *buf, size_t size)
+{
+	size_t o = 0;
+#define X11_PUT(...) do { \
+		int r_ = snprintf(buf + o, o < size ? size - o : 0, __VA_ARGS__); \
+		if (r_ > 0) o += (size_t)r_; \
+	} while (0)
+	if (!size)
+		return;
+	X11_PUT("{\"errors\": %u, \"events\": {", x11g.errors);
+	for (int i = 0; i < x11g.nkeys; i++)
+		X11_PUT("%s\"%s\": %u", i ? ", " : "", x11g.keys[i].name, x11g.keys[i].n);
+	X11_PUT("}, \"connected\": [");
+	bool first = true;
+	for (int ci = 0; ci < X11_MAX_CONN; ci++)
+		if (x11g.connected_mask & (1u << ci)) {
+			X11_PUT("%s\"x%d\"", first ? "" : ", ", ci);
+			first = false;
+		}
+	X11_PUT("], \"dead\": [");
+	first = true;
+	for (int ci = 0; ci < X11_MAX_CONN; ci++)
+		if (x11g.dead_mask & (1u << ci)) {
+			X11_PUT("%s\"x%d\"", first ? "" : ", ", ci);
+			first = false;
+		}
+	X11_PUT("], \"read\": {");
+	for (int i = 0; i < x11g.nreads; i++)
+		X11_PUT("%s\"%s\": \"%s\"", i ? ", " : "", x11g.reads[i].key, x11g.reads[i].val);
+	X11_PUT("}, \"no_wm\": [");
+	first = true;
+	for (int ci = 0; ci < X11_MAX_CONN; ci++)
+		if (x11g.no_wm_mask & (1u << ci)) {
+			X11_PUT("%s\"x%d\"", first ? "" : ", ", ci);
+			first = false;
+		}
+	X11_PUT("]}");
+#undef X11_PUT
+	if (o >= size) {
+		/* cut: still valid JSON */
+		snprintf(buf, size, "{\"truncated\": true}");
+	}
+}
+
+#endif /* WLFZ_X11 */
