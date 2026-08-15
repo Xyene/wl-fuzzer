@@ -11,7 +11,7 @@ import re
 
 NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
 OP_KINDS = ("connect", "disconnect", "bind", "bind!", "req", "rawreq", "raw",
-            "roundtrip", "dispatch", "ctl", "wait")
+            "roundtrip", "dispatch", "ctl", "wait", "x11")
 # old op names still accepted: "ipc" was "ctl" in programs from earlier
 # campaigns. Parsed as the new kind; the line's text is kept as written.
 OP_ALIASES = {"ipc": "ctl"}

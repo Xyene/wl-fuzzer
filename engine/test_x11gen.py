@@ -1,0 +1,119 @@
+#!/usr/bin/env python3
+"""Tests for the `x11` op in the engine: parsing, x11gen, and the mutator
+with X11 on and off (no compositor)."""
+import os
+import random
+import re
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+
+from wlfz import Program, tokenize  # noqa: E402
+from model import Model  # noqa: E402
+from mutate import Mutator  # noqa: E402
+from x11gen import X11Gen, XState, sval  # noqa: E402
+
+PASS = FAIL = 0
+
+
+def check(name, cond):
+    global PASS, FAIL
+    if cond:
+        PASS += 1
+        print("ok   %s" % name)
+    else:
+        FAIL += 1
+        print("FAIL %s" % name)
+
+
+MODEL = Model.load(os.path.join(HERE, "testdata_protocols.json"))
+
+# parsing: x11 is an op kind, its text is kept byte for byte
+src = ('x11 connect x0\nx11 create x0 w0 root 0 0 640 480 or\n'
+       'x11 prop w0 WM_NAME STRING 8 s:"a b\\x00c"\nx11 msg x0 w0 _NET_WM_STATE 1 a:X 0 1 0\n')
+p = Program.parse(src, strict=True)
+check("x11_kind", [l.kind for l in p.lines] == ["x11"] * 4)
+check("x11_roundtrip", p.serialize() == src)
+check("x11_fields", p.lines[2].fields == ["prop", "w0", "WM_NAME", "STRING", "8", 's:"a b\\x00c"'])
+
+# sval: bytes become \xHH escapes, str stays text; both tokenize as one token
+check("sval_bytes", sval(b'\xff"a') == 's:"\\xff\\x22a"')
+check("sval_one_token", len(tokenize("x11 prop w0 A B 8 " + sval("x y\x00z"))) == 7)
+
+# generator: always parseable, unique window names, ops only on windows that
+# exist (created earlier in the program), sane sizes
+g = X11Gen(weight=6)
+ok_parse = ok_names = ok_refs = ok_sizes = True
+for seed in range(300):
+    rng = random.Random(seed)
+    prog = Program.parse("# wlfz v1\nconnect c0\n")
+    for _ in range(25):
+        g.mutate(prog, rng)
+    text = prog.serialize()
+    try:
+        prog = Program.parse(text, strict=True)
+    except Exception:
+        ok_parse = False
+        continue
+    created, seen = [], set()
+    for l in prog.lines:
+        if l.kind != "x11":
+            continue
+        f = l.fields
+        if f[0] == "create":
+            created.append(f[2])
+            seen.add(f[2])
+            if not (0 <= int(f[6]) <= 65535 and 0 <= int(f[7]) <= 65535 and
+                    -32768 <= int(f[4]) <= 32767):
+                ok_sizes = False
+        elif f[0] in ("map", "unmap", "destroy", "prop", "delprop", "configure", "focus",
+                      "reparent", "convsel") and f[1] not in seen:
+            ok_refs = False
+    if len(created) != len(set(created)):
+        ok_names = False
+check("gen_parses", ok_parse)
+check("gen_unique_names", ok_names)
+check("gen_refs_defined_earlier", ok_refs)
+check("gen_x11_ranges", ok_sizes)
+
+# XState follows connect/create/destroy/disconnect
+st = XState.of(Program.parse("x11 connect x0\nx11 create x0 a root 0 0 1 1\n"
+                             "x11 create x0 b a 0 0 1 1\nx11 destroy a\n"))
+check("xstate", st.conns == ["x0"] and st.live() == ["b"] and st.live(toplevel=True) == [])
+
+# mutator: x11 ops appear only with an X11Gen, and the whole thing stays
+# parseable through the other mutators too
+base = Program.parse("# wlfz v1\nconnect c0\nbind c0 comp wl_compositor 6\n"
+                     "req comp.create_surface new:surf\nroundtrip c0\n")
+m_on = Mutator(MODEL, None, rng=random.Random(7), x11=X11Gen(weight=50))
+m_off = Mutator(MODEL, None, rng=random.Random(7))
+n_on = n_off = 0
+parse_ok = True
+cur = base
+for _ in range(400):
+    cur = m_on.mutate(cur)
+    n_on += sum(1 for l in cur.lines if l.kind == "x11") > 0
+    try:
+        Program.parse(cur.serialize(), strict=True)
+    except Exception:
+        parse_ok = False
+    n_off += sum(1 for l in m_off.mutate(base).lines if l.kind == "x11")
+check("mutator_x11_on", n_on > 0)
+check("mutator_x11_off", n_off == 0)
+check("mutator_x11_parseable", parse_ok)
+
+# the seeds parse
+sd = os.path.join(HERE, "..", "targets", "sway", "seeds-xwl")
+if os.path.isdir(sd):
+    for fn in sorted(os.listdir(sd)):
+        if fn.endswith(".wlfz"):
+            with open(os.path.join(sd, fn)) as f:
+                t = f.read()
+            pp = Program.parse(t, strict=True)
+            check("seed_%s" % fn[:-5], pp.serialize() == t and
+                  any(l.kind == "x11" for l in pp.lines) and
+                  not re.search(r"\bDISPLAY\b", t))
+
+print("%d passed, %d failed" % (PASS, FAIL))
+sys.exit(1 if FAIL else 0)
