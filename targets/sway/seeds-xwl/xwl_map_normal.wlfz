@@ -1,0 +1,30 @@
+# wlfz v1
+# xwl/map_normal: an ordinary X11 toplevel with ICCCM/EWMH properties, mapped, retitled, unmapped, remapped, destroyed
+x11 connect x0
+x11 create x0 w0 root 0 0 640 480
+x11 prop w0 WM_NAME STRING 8 s:"wlfz-normal"
+x11 prop w0 _NET_WM_NAME UTF8_STRING 8 s:"wlfz-normal"
+x11 prop w0 WM_CLASS STRING 8 s:"wlfz\x00Wlfz\x00"
+x11 prop w0 WM_WINDOW_ROLE STRING 8 s:"main"
+x11 prop w0 WM_PROTOCOLS ATOM 32 a:WM_DELETE_WINDOW a:WM_TAKE_FOCUS
+x11 prop w0 _NET_WM_PID CARDINAL 32 4242
+x11 prop w0 _NET_WM_WINDOW_TYPE ATOM 32 a:_NET_WM_WINDOW_TYPE_NORMAL
+x11 map w0
+x11 sync x0
+wait 50
+x11 sync x0
+ctl "[shell=xwayland title=^wlfz-normal$ class=^Wlfz$ instance=^wlfz$] mark --add n0"
+x11 getprop w0 WM_STATE
+x11 getgeom w0
+x11 prop w0 _NET_WM_NAME UTF8_STRING 8 s:"wlfz-renamed"
+x11 sync x0
+ctl "[title=^wlfz-renamed$] mark --add n1"
+x11 unmap w0
+x11 sync x0
+x11 map w0
+x11 sync x0
+wait 50
+x11 sync x0
+ctl "[title=^wlfz-renamed$] mark --add n2"
+x11 destroy w0
+x11 sync x0

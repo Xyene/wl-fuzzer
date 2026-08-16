@@ -1,0 +1,29 @@
+# wlfz v1
+# xwl/transient_for: a dialog transient for a toplevel (floats); then a self reference, a cycle, and its parent destroyed while referenced
+x11 connect x0
+x11 create x0 w0 root 0 0 640 480
+x11 prop w0 _NET_WM_NAME UTF8_STRING 8 s:"wlfz-tf-parent"
+x11 map w0
+x11 sync x0
+wait 50
+x11 sync x0
+x11 create x0 d0 root 0 0 300 200
+x11 prop d0 _NET_WM_NAME UTF8_STRING 8 s:"wlfz-tf-dialog"
+x11 prop d0 _NET_WM_WINDOW_TYPE ATOM 32 a:_NET_WM_WINDOW_TYPE_DIALOG
+x11 prop d0 WM_TRANSIENT_FOR WINDOW 32 w:w0
+x11 map d0
+x11 sync x0
+wait 50
+x11 sync x0
+ctl "[title=^wlfz-tf-dialog$ floating] mark --add t1"
+x11 prop d0 WM_TRANSIENT_FOR WINDOW 32 w:d0
+x11 sync x0
+x11 prop d0 WM_TRANSIENT_FOR WINDOW 32 w:w0
+x11 prop w0 WM_TRANSIENT_FOR WINDOW 32 w:d0
+x11 sync x0
+x11 delprop w0 WM_TRANSIENT_FOR
+x11 destroy w0
+x11 sync x0
+ctl "[title=^wlfz-tf-dialog$] mark --add t2"
+x11 destroy d0
+x11 sync x0

@@ -28,7 +28,8 @@ warning.
 | builds | `build.sh`, `planted.patch`, `synth-input.patch` |
 | programs that use `ctl` | `examples/`, `seeds/` |
 
-Every instance gets the config `xwayland disable`, `swaybg_command -`,
+Every instance gets the config `xwayland disable` (`xwayland force` with
+Xwayland on, see below), `swaybg_command -`,
 `output HEADLESS-1 resolution 1280x800`, and the env `WLR_BACKENDS=headless
 WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1`.
 
@@ -261,6 +262,55 @@ drawn from the engine's `--rng-seed` with a per-worker rng of its own.
   `fuzz.py minimize`/`triage` read it from `repro.json`. With
   `--config-variants`, `worker*/variants.log` lists each boot's variant.
 
+## Xwayland
+
+Off by default. It is on for `*-xwl` builds (`build.json` has
+`"xwayland": true`) and, for any build with Xwayland compiled in, with
+`WLFZ_SWAY_XWAYLAND=1` (`=0` turns it off). Then:
+
+- sway gets `xwayland force`: Xwayland starts with sway. (With `enable`
+  it would be started lazily with `-terminate`, exit after the last X
+  client, and wlroots does not restart an Xwayland that lived less than
+  5 s, so the next programs would have no X server.)
+- `WLR_XWAYLAND` points at a wrapper written into the instance dir
+  (`xwl.py`). It drops the sanitizer and coverage environment the harness
+  gives sway, so Xwayland, which is the system's uninstrumented binary,
+  does not load the instrumented libwayland, pixman and libdrm, write into
+  the coverage map, or leave `asan.*` files that would be classified as
+  sway's. Xwayland's output goes to `xwayland.log`, its starts and exits
+  to `xwayland.status`.
+- The instance is ready when the X display whose `/tmp/.X<n>-lock` holds
+  sway's pid answers and a WM has set `_NET_SUPPORTING_WM_CHECK`.
+  Clients get `WLFZ_DISPLAY=:n`.
+- A crash of sway is classified as before (wlroots `xwayland/` and sway
+  `desktop/xwayland.c` frames are sway's own). If sway is alive but
+  Xwayland died, `settle()` says `dead` and `status()` is kind
+  `xwayland`, stack_sig `xwayland|<Xwayland's own frames, or its fatal
+  error with numbers removed>`, e.g. a protocol error sway posted to
+  Xwayland's Wayland connection. These are separate buckets, never sway
+  crashes; they need triage to tell an Xwayland bug from a sway/wlroots
+  one.
+- The engine generates `x11` ops (`engine/x11gen.py`, weight
+  `--x11-weight`, default 6) and loads `seeds-xwl/` next to the other
+  seeds. The generator covers windows of every kind (normal, dialog,
+  override-redirect popup, child, InputOnly), every property wlroots' XWM
+  reads (`WM_NAME`, `_NET_WM_NAME`, `WM_CLASS`, `WM_WINDOW_ROLE`,
+  `_NET_STARTUP_ID`, `_NET_WM_PID`, `WM_TRANSIENT_FOR`,
+  `_NET_WM_WINDOW_TYPE`, `WM_PROTOCOLS`, `_NET_WM_STATE`, `WM_HINTS`,
+  `WM_NORMAL_HINTS`, `_MOTIF_WM_HINTS`, `_NET_WM_STRUT_PARTIAL`,
+  `_NET_WM_WINDOW_OPACITY`, `_NET_WM_ICON`) and their deletion, the EWMH
+  client messages (`_NET_WM_STATE`, `_NET_WM_MOVERESIZE`,
+  `_NET_ACTIVE_WINDOW`, `_NET_CLOSE_WINDOW`, `WM_CHANGE_STATE`,
+  `_NET_STARTUP_INFO`, ping replies, and forged `WL_SURFACE_ID` /
+  `WL_SURFACE_SERIAL`), configure requests, focus, reparenting and
+  selections. Values are what an X client can send: X11's own CARD16 and
+  INT16 ranges, mostly ordinary ones.
+
+`tests/test_xwl_live.py seeds|kill|planted` checks the seeds (each has a
+positive check: `[criteria] mark` ctl commands that must match or fail,
+expected X events, `getprop`/`getgeom` reads), the attribution of an
+Xwayland killed with SIGSEGV, and the planted X1 bug.
+
 ## Builds
 
 `build.sh VARIANT SWAY_SRC` installs to `build/inst-VARIANT/opt/sway`
@@ -272,6 +322,7 @@ drawn from the engine's `--rng-seed` with a per-worker rng of its own.
 | `planted` | same + `planted.patch` (only `sway/desktop/xdg_shell.c`) |
 | `plain` | no coverage, no sanitizers, for triage |
 | `asan-input`, `planted-input`, `plain-input` | the same + `synth-input.patch` (see synth above) |
+| `*-xwl` (`asan-xwl`, `asan-input-xwl`, `planted-xwl`, ...) | the same with `-Dwlroots:xwayland=enabled` (sway follows wlroots); `planted*-xwl` adds `planted-xwl.patch`; instances run Xwayland |
 
 Patched variants build from a copy of the source, `build/src-VARIANT/sway-src`,
 which is redone when a patch's sha256 changes. Every install records its
@@ -313,6 +364,10 @@ shim still receives every callback.
 - **P2**: any commit of an xdg_toplevel-role surface whose current buffer
   scale is 7 -> NULL member store. UBSan (`-fsanitize=null`) catches it first,
   so it is reported as kind `ubsan`.
+- **X1** (`planted-xwl.patch`, `planted*-xwl` builds): an X11 window title
+  (`WM_NAME` or `_NET_WM_NAME`) of exactly `WLFZ_PLANTED_X1` -> the same
+  1-byte heap-buffer-overflow as P1, in sway's `handle_set_title` for
+  Xwayland views and in `handle_map`.
 
 ## Tests
 

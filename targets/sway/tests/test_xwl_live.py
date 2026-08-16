@@ -1,0 +1,316 @@
+#!/usr/bin/env python3
+"""Live checks of the Xwayland support (needs a sway build with Xwayland,
+an X11-enabled wlfz-client, and /usr/bin/Xwayland):
+
+  test_xwl_live.py seeds   [--build B | --root P] [SEED.wlfz ...]
+      each seed in targets/sway/seeds-xwl on a fresh sway: the client runs
+      every op, no skips or X errors except the expected ones, every
+      `[criteria] mark` check matches (or fails where expected), the
+      expected X events and property/geometry reads, and sway and Xwayland
+      are alive afterwards
+  test_xwl_live.py kill    [--build B | --root P]
+      SIGSEGV to Xwayland: status kind "xwayland" (not a sway crash), and
+      the next boot works
+  test_xwl_live.py planted --build planted[-input]-xwl
+      the planted X1 bug (an X window titled WLFZ_PLANTED_X1): kind asan,
+      stack_sig starting with wlfz_planted_x1, and the near miss is clean
+
+WLFZ_SWAY_XWAYLAND=1 turns Xwayland on for builds that are not *-xwl.
+Exit 0 when every check passes.
+"""
+import argparse
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.abspath(os.path.join(HERE, "../../.."))
+sys.path.insert(0, REPO)
+
+from harness.targetspec import TargetSpec  # noqa: E402
+
+SEEDS = os.path.join(REPO, "targets", "sway", "seeds-xwl")
+
+
+def wm_state_normal(v):
+    return v.split(",")[0] == "1"
+
+
+def geom(v):
+    return [int(x) for x in v.split(",")] if re.fullmatch(r"-?\d+,-?\d+,\d+,\d+", v or "") else None
+
+
+# Per seed: marks whose `[criteria] mark --add M` must fail (all others must
+# match), "info" marks only reported (they depend on fixes that may not be in
+# the build), allowed skip reasons, X events that must arrive, x11 connections
+# that must die, and checks of getprop/getgeom reads.
+EXPECT = {
+    "xwl_map_normal": dict(
+        reads={"w0.WM_STATE": wm_state_normal,
+               "w0.geometry": lambda v: geom(v) and geom(v)[2] > 640}),
+    "xwl_override_redirect": dict(
+        fail={"p2"},
+        reads={"p0.geometry": lambda v: v == "300,200,250,100"}),
+    "xwl_transient_for": dict(),
+    "xwl_fullscreen_state": dict(
+        reads={"w0._NET_WM_STATE": lambda v: "_NET_WM_STATE_FULLSCREEN" in v,
+               "w0.geometry": lambda v: v == "0,0,1280,800",
+               "w0._NET_WM_STATE.2": lambda v: "_NET_WM_STATE_FULLSCREEN" not in v,
+               "w1.geometry": lambda v: v == "0,0,1280,800"},
+        # sway 9bb43093 + wlroots b79e7f2 tile a window whose _NET_WM_STATE
+        # says fullscreen before it is mapped (not triaged yet)
+        info_reads={"w1.geometry"}),
+    "xwl_urgency_hint": dict(fail={"u2"}),
+    # h2: urgency dropped when WM_HINTS is deleted. sway without PR 9406
+    # crashes there instead (NULL hints in handle_set_hints): reported as a
+    # known crash, not a failure
+    "xwl_hints_removed": dict(fail={"h2"}, known_crash="handle_set_hints|"),
+    "xwl_min_size_hint": dict(
+        reads={"w0.geometry": lambda v: geom(v) and geom(v)[2:] == [400, 300],
+               "w0.geometry.2": lambda v: geom(v) and geom(v)[2] >= 400 and geom(v)[3] >= 300},
+        # `resize set` on a floating X11 view goes below its WM_NORMAL_HINTS
+        # minimum (only floating_minimum_size applies)
+        info_reads={"w0.geometry.2"}),
+    # `kill` sends WM_DELETE_WINDOW once. _NET_CLOSE_WINDOW sends it
+    # again to the polite window and kills the other's client, so its
+    # last sync is skipped: only with sway PR 9405, which sway master
+    # 9bb43093 does not have (info there)
+    "xwl_close_request": dict(
+        skips={"skip:x11_conn_dead"},
+        events={"ClientMessage:WM_PROTOCOLS:WM_DELETE_WINDOW": 1},
+        info_events={"ClientMessage:WM_PROTOCOLS:WM_DELETE_WINDOW": 2},
+        dead={"x1"}, info_dead=True),
+    "xwl_moveresize": dict(),
+}
+
+
+def mark_ops(path):
+    """{mark: op index} of the `ctl "[...] mark --add M"` checks."""
+    out, i = {}, 0
+    with open(path) as f:
+        for line in f:
+            s = line.strip()
+            if not s or s.startswith("#"):
+                continue
+            m = re.match(r'ctl ".*mark --add (\w+)"$', s)
+            if m:
+                out[m.group(1)] = i
+            i += 1
+    return out
+
+
+def spec_of(a):
+    return TargetSpec(target="sway", build=a.build, root=a.root, client=a.client)
+
+
+def run_client(env, client, prog, out):
+    res = os.path.join(out, os.path.basename(prog) + ".result")
+    p = subprocess.run([client, "--result", res, prog], env=env, timeout=20,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    with open(res) as f:
+        r = json.loads(f.readline())
+    return p.returncode, r
+
+
+def check_seed(spec, prog, out):
+    name = os.path.basename(prog)[:-5]
+    exp = EXPECT.get(name, {})
+    errs, info = [], []
+    inst = spec.instance(worker_id=90, coverage=False)
+    inst.start(timeout=30)
+    try:
+        env = dict(os.environ)
+        env.update(inst.env())
+        rc, r = run_client(env, spec.client, prog, out)
+        settle = inst.settle(timeout=3.0)
+        st = inst.status()
+    finally:
+        inst.stop()
+    if rc != 0 or r.get("parse_error"):
+        errs.append("client rc %d parse_error %r" % (rc, r.get("parse_error")))
+    if settle != "ok" or st:
+        sig = (st or {}).get("stack_sig") or ""
+        if exp.get("known_crash") and sig.startswith(exp["known_crash"]):
+            info.append("known crash %s" % sig)
+            return errs, info, r
+        errs.append("compositor %s: %s %s %s" % (settle, (st or {}).get("kind"),
+                                               (st or {}).get("summary"), sig))
+    if r["ops_executed"] + len(r["skipped"]) != r["ops_total"]:
+        errs.append("ops_executed %d of %d" % (r["ops_executed"], r["ops_total"]))
+    bad_skips = [s for s in r["skipped"] if s[1] not in exp.get("skips", set())]
+    if bad_skips:
+        errs.append("skipped %s" % bad_skips)
+    if r["protocol_errors"] or r["client_dead"]:
+        errs.append("protocol_errors %s client_dead %s" % (r["protocol_errors"], r["client_dead"]))
+    x = r.get("x11") or {}
+    if x.get("errors"):
+        errs.append("X errors %s" % {k: v for k, v in x.get("events", {}).items()
+                                     if k.startswith("Error:")})
+    if x.get("no_wm"):
+        errs.append("no window manager on %s" % x["no_wm"])
+    if set(x.get("dead", [])) != exp.get("dead", set()):
+        (info if exp.get("info_dead") else errs).append("dead x11 connections %s"
+                                                         % x.get("dead"))
+    for to, evs in ((errs, exp.get("events", {})), (info, exp.get("info_events", {}))):
+        for ev, n in evs.items():
+            got = x.get("events", {}).get(ev, 0)
+            if got < n:
+                to.append("X event %s %d times, want %d" % (ev, got, n))
+    failed = set(r.get("ctl_failed") or [])
+    for mark, idx in mark_ops(prog).items():
+        want_fail = mark in exp.get("fail", set())
+        if (idx in failed) != want_fail:
+            msg = "check %s %s" % (mark, "matched" if want_fail else "did not match")
+            (info if mark in exp.get("info", set()) else errs).append(msg)
+    reads = x.get("read", {})
+    for k, pred in exp.get("reads", {}).items():
+        if k not in reads or not pred(reads[k]):
+            (info if k in exp.get("info_reads", ()) else errs).append(
+                "read %s = %r" % (k, reads.get(k)))
+    return errs, info, r
+
+
+def cmd_seeds(a):
+    spec = spec_of(a)
+    seeds = a.seeds or sorted(os.path.join(SEEDS, f) for f in os.listdir(SEEDS)
+                              if f.endswith(".wlfz"))
+    out = tempfile.mkdtemp(prefix="xwl-seeds-")
+    bad = 0
+    for s in seeds:
+        errs, info, r = check_seed(spec, s, out)
+        name = os.path.basename(s)
+        print("%s %s%s" % ("FAIL" if errs else "ok  ", name,
+                           ("  [info: %s]" % "; ".join(info)) if info else ""))
+        for e in errs:
+            print("     " + e)
+        if a.verbose or errs:
+            print("     x11: %s" % json.dumps(r.get("x11")))
+        bad += bool(errs)
+    print("%d/%d seeds ok (results in %s)" % (len(seeds) - bad, len(seeds), out))
+    return 1 if bad else 0
+
+
+def xwayland_pid(inst):
+    """The running Xwayland (the wrapper's child)."""
+    with open(os.path.join(inst.dir, "xwayland.status")) as f:
+        starts = [int(l.split()[1]) for l in f if l.startswith("start ")]
+    wrapper = starts[-1]
+    for t in os.listdir("/proc/%d/task" % wrapper):
+        with open("/proc/%d/task/%s/children" % (wrapper, t)) as f:
+            kids = f.read().split()
+        if kids:
+            return int(kids[0])
+    return None
+
+
+def cmd_kill(a):
+    spec = spec_of(a)
+    errs = []
+    inst = spec.instance(worker_id=91, coverage=False)
+    inst.start(timeout=30)
+    try:
+        pid = xwayland_pid(inst)
+        with open("/proc/%d/comm" % pid) as f:
+            comm = f.read().strip()
+        os.kill(pid, signal.SIGSEGV)
+        time.sleep(1.0)
+        settle = inst.settle(timeout=3.0)
+        st = inst.status() or {}
+        print("Xwayland pid %d (%s) killed: settle %s, sway alive %s" % (pid, comm, settle,
+                                                                       inst.alive()))
+        print("status: kind %s, stack_sig %r, summary %r" % (st.get("kind"),
+                                                             st.get("stack_sig"),
+                                                             st.get("summary")))
+        if comm != "Xwayland":
+            errs.append("pid %d is %r" % (pid, comm))
+        if settle != "dead" or st.get("kind") != "xwayland" or not inst.alive():
+            errs.append("not classified as an Xwayland death")
+        if not (st.get("stack_sig") or "").startswith("xwayland|"):
+            errs.append("stack_sig %r" % st.get("stack_sig"))
+    finally:
+        inst.stop()
+    # the next boot is clean again
+    inst = spec.instance(worker_id=91, coverage=False)
+    inst.start(timeout=30)
+    try:
+        if inst.settle(timeout=3.0) != "ok" or inst.status():
+            errs.append("second boot not clean")
+    finally:
+        inst.stop()
+    for e in errs:
+        print("FAIL " + e)
+    print("kill: %s" % ("ok" if not errs else "FAIL"))
+    return 1 if errs else 0
+
+
+PLANTED = """# wlfz v1
+x11 connect x0
+x11 create x0 w0 root 0 0 640 480
+x11 prop w0 _NET_WM_NAME UTF8_STRING 8 s:"%s"
+x11 map w0
+x11 sync x0
+wait 50
+x11 sync x0
+x11 prop w0 _NET_WM_NAME UTF8_STRING 8 s:"%s"
+x11 sync x0
+"""
+
+
+def cmd_planted(a):
+    spec = spec_of(a)
+    out = tempfile.mkdtemp(prefix="xwl-planted-")
+    errs = []
+    for name, title, want in (("near_miss", "WLFZ_PLANTED_X", None),
+                              ("before_map", "WLFZ_PLANTED_X1", "asan"),
+                              ("after_map", None, "asan")):
+        p = os.path.join(out, name + ".wlfz")
+        first = title or "wlfz-planted"
+        with open(p, "w") as f:
+            f.write(PLANTED % (first, "WLFZ_PLANTED_X1" if title is None else first))
+        inst = spec.instance(worker_id=92, coverage=False)
+        inst.start(timeout=30)
+        try:
+            env = dict(os.environ)
+            env.update(inst.env())
+            run_client(env, spec.client, p, out)
+            inst.settle(timeout=3.0)
+            time.sleep(0.2)
+            st = inst.status() or {}
+        finally:
+            inst.stop()
+        print("%-10s kind %s stack_sig %r summary %r" % (name, st.get("kind"),
+                                                          st.get("stack_sig"),
+                                                          st.get("summary")))
+        if want is None and st:
+            errs.append("%s: not clean" % name)
+        if want and (st.get("kind") != want or
+                     not (st.get("stack_sig") or "").startswith("wlfz_planted_x1|")):
+            errs.append("%s: wrong classification" % name)
+    for e in errs:
+        print("FAIL " + e)
+    print("planted: %s" % ("ok" if not errs else "FAIL"))
+    return 1 if errs else 0
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("what", choices=("seeds", "kill", "planted"))
+    ap.add_argument("--build", default=None)
+    ap.add_argument("--root", default=None)
+    ap.add_argument("--client", default=os.path.join(REPO, "client", "build", "wlfz-client"))
+    ap.add_argument("-v", "--verbose", action="store_true")
+    ap.add_argument("seeds", nargs="*")
+    a = ap.parse_args()
+    if not a.build and not a.root:
+        a.build = "asan-xwl"
+    sys.exit({"seeds": cmd_seeds, "kill": cmd_kill, "planted": cmd_planted}[a.what](a))
+
+
+if __name__ == "__main__":
+    main()
