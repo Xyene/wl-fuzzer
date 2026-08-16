@@ -68,7 +68,9 @@ def expand(path):
 def xml_sources(extra):
     out = []
     for p in extra:
-        out += expand(p)
+        # absolute, since the paths are written to build/gen/sources.txt
+        # and read from other directories (repro_c/wlfz2c.py)
+        out += expand(os.path.abspath(p))
     wl = pkg_datadir("wayland-scanner") or "/usr/share/wayland"
     out += expand(os.path.join(wl, "wayland.xml"))
     wp = pkg_datadir("wayland-protocols")
