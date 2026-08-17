@@ -1,0 +1,69 @@
+<?xml version="1.0"?>
+<!--
+  wl-fuzzer config for labwc. Every keybind and menu item is an action a
+  user can take; none starts a process or ends the session (no Execute,
+  Exit or Kill), so a virtual keyboard or pointer client may press
+  anything. Defining <keyboard> replaces labwc's default keybinds, which
+  Execute programs.
+-->
+<labwc_config>
+  <core>
+    <decoration>server</decoration>
+    <gap>0</gap>
+  </core>
+  <placement>
+    <policy>cascade</policy>
+  </placement>
+  <desktops number="4" />
+  <regions>
+    <region name="left" x="0%" y="0%" height="100%" width="50%" />
+    <region name="right" x="50%" y="0%" height="100%" width="50%" />
+    <region name="center" x="25%" y="25%" height="50%" width="50%" />
+  </regions>
+  <keyboard>
+    <keybind key="A-Tab"><action name="NextWindow" /></keybind>
+    <keybind key="A-S-Tab"><action name="PreviousWindow" /></keybind>
+    <keybind key="A-F4"><action name="Close" /></keybind>
+    <keybind key="A-space"><action name="ShowMenu" menu="client-menu" /></keybind>
+    <keybind key="W-space"><action name="ShowMenu" menu="root-menu" /></keybind>
+    <keybind key="W-a"><action name="ToggleMaximize" /></keybind>
+    <keybind key="W-f"><action name="ToggleFullscreen" /></keybind>
+    <keybind key="W-d"><action name="ToggleShowDesktop" /></keybind>
+    <keybind key="W-Left"><action name="SnapToEdge" direction="left" /></keybind>
+    <keybind key="W-Right"><action name="SnapToEdge" direction="right" /></keybind>
+    <keybind key="W-Up"><action name="SnapToEdge" direction="up" /></keybind>
+    <keybind key="W-Down"><action name="SnapToEdge" direction="down" /></keybind>
+    <keybind key="W-S-Left"><action name="MoveToEdge" direction="left" /></keybind>
+    <keybind key="W-S-Right"><action name="GrowToEdge" direction="right" /></keybind>
+    <keybind key="W-S-Up"><action name="ShrinkToEdge" direction="up" /></keybind>
+    <keybind key="W-1"><action name="GoToDesktop" to="1" /></keybind>
+    <keybind key="W-2"><action name="GoToDesktop" to="2" /></keybind>
+    <keybind key="W-3"><action name="GoToDesktop" to="right" /></keybind>
+    <keybind key="W-S-1"><action name="SendToDesktop" to="1" /></keybind>
+    <keybind key="W-S-2"><action name="SendToDesktop" to="2" follow="no" /></keybind>
+    <keybind key="W-i"><action name="Iconify" /></keybind>
+    <keybind key="W-o"><action name="ToggleOmnipresent" /></keybind>
+    <keybind key="W-t"><action name="ToggleAlwaysOnTop" /></keybind>
+    <keybind key="W-s"><action name="ToggleShade" /></keybind>
+    <keybind key="W-b"><action name="ToggleDecorations" /></keybind>
+    <keybind key="W-r"><action name="ResizeRelative" left="10" right="40" top="-5" bottom="20" /></keybind>
+    <keybind key="W-m"><action name="MoveRelative" x="50" y="-30" /></keybind>
+    <keybind key="W-u"><action name="ToggleSnapToRegion" region="left" /></keybind>
+    <keybind key="W-y"><action name="UnSnap" /></keybind>
+    <keybind key="W-e"><action name="AutoPlace" /></keybind>
+    <keybind key="W-q"><action name="MoveToCursor" /></keybind>
+    <keybind key="W-j"><action name="FitToOutput" /></keybind>
+    <keybind key="W-n"><action name="FocusOutput" direction="right" /></keybind>
+    <keybind key="W-S-n"><action name="MoveToOutput" direction="right" /></keybind>
+    <keybind key="W-v"><action name="VirtualOutputAdd" /></keybind>
+    <keybind key="W-S-v"><action name="VirtualOutputRemove" /></keybind>
+    <keybind key="W-z"><action name="ToggleMagnify" /></keybind>
+    <keybind key="W-equal"><action name="ZoomIn" /></keybind>
+    <keybind key="W-minus"><action name="ZoomOut" /></keybind>
+    <keybind key="W-x"><action name="ToggleTearing" /></keybind>
+    <keybind key="W-w"><action name="WarpCursor" /></keybind>
+    <keybind key="W-k"><action name="ToggleKeybinds" /></keybind>
+    <keybind key="W-c"><action name="Reconfigure" /></keybind>
+    <keybind key="W-l"><action name="Lower" /></keybind>
+  </keyboard>
+</labwc_config>

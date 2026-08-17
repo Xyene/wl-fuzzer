@@ -1,0 +1,639 @@
+# wlfz v1
+# valid/labwc_keybind_window_actions: virtual-keyboard chords for labwc keybinds on two toplevels: switcher, maximize, fullscreen, snap to edge and region, iconify, shade, decorations, always on top, omnipresent, workspaces, move/resize, magnifier, show desktop, close
+# expect: xdg_toplevel.configure wl_keyboard.enter xdg_toplevel.close
+
+connect c3
+bind c3 c3_seat wl_seat 9
+bind c3 c3_vkm zwp_virtual_keyboard_manager_v1 1
+req c3_vkm.create_virtual_keyboard o:c3_seat new:vk
+req vk.keymap u:1 h:keymap u:$keymap_size
+bind c3 c3_vpm zwlr_virtual_pointer_manager_v1 2
+req c3_vpm.create_virtual_pointer o:c3_seat new:vp
+roundtrip c3
+connect c0
+bind c0 c0_seat wl_seat 9
+req c0_seat.get_keyboard new:c0_kbd
+bind c0 c0_wm xdg_wm_base 5
+bind c0 c0_comp wl_compositor 6
+bind c0 c0_shm wl_shm 2
+req c0_comp.create_surface new:w0
+req c0_wm.get_xdg_surface new:w0_xs o:w0
+req w0_xs.get_toplevel new:w0_t
+req w0_t.set_title s:"wlfz w0"
+req w0_t.set_app_id s:"wlfz.w0"
+req w0.commit
+roundtrip c0
+req c0_wm.pong u:$ev:c0_wm.ping.0
+req w0_xs.ack_configure u:$ev!:w0_xs.configure.0
+req c0_shm.create_pool new:w0_pool h:shm:480000:80 i:480000
+req w0_pool.create_buffer new:w0_buf i:0 i:400 i:300 i:1600 u:1
+req w0.attach o:w0_buf i:0 i:0
+req w0.damage_buffer i:0 i:0 i:400 i:300
+req w0.commit
+roundtrip c0
+connect c1
+bind c1 c1_seat wl_seat 9
+req c1_seat.get_keyboard new:c1_kbd
+bind c1 c1_wm xdg_wm_base 5
+bind c1 c1_comp wl_compositor 6
+bind c1 c1_shm wl_shm 2
+req c1_comp.create_surface new:w1
+req c1_wm.get_xdg_surface new:w1_xs o:w1
+req w1_xs.get_toplevel new:w1_t
+req w1_t.set_title s:"wlfz w1"
+req w1_t.set_app_id s:"wlfz.w1"
+req w1.commit
+roundtrip c1
+req c1_wm.pong u:$ev:c1_wm.ping.0
+req w1_xs.ack_configure u:$ev!:w1_xs.configure.0
+req c1_shm.create_pool new:w1_pool h:shm:480000:80 i:480000
+req w1_pool.create_buffer new:w1_buf i:0 i:400 i:300 i:1600 u:1
+req w1.attach o:w1_buf i:0 i:0
+req w1.damage_buffer i:0 i:0 i:400 i:300
+req w1.commit
+roundtrip c1
+req vk.key u:11 u:56 u:1
+req vk.modifiers u:8 u:0 u:0 u:0
+req vk.key u:12 u:15 u:1
+req vk.key u:13 u:15 u:0
+req vk.key u:14 u:56 u:0
+req vk.modifiers u:0 u:0 u:0 u:0
+roundtrip c3
+roundtrip c0
+req w0_xs.ack_configure u:$ev!:w0_xs.configure.0
+req w0.commit
+roundtrip c1
+req w1_xs.ack_configure u:$ev!:w1_xs.configure.0
+req w1.commit
+req vk.key u:15 u:56 u:1
+req vk.modifiers u:8 u:0 u:0 u:0
+req vk.key u:16 u:42 u:1
+req vk.modifiers u:9 u:0 u:0 u:0
+req vk.key u:17 u:15 u:1
+req vk.key u:18 u:15 u:0
+req vk.key u:19 u:42 u:0
+req vk.modifiers u:8 u:0 u:0 u:0
+req vk.key u:20 u:56 u:0
+req vk.modifiers u:0 u:0 u:0 u:0
+roundtrip c3
+roundtrip c0
+req w0_xs.ack_configure u:$ev!:w0_xs.configure.0
+req w0.commit
+roundtrip c1
+req w1_xs.ack_configure u:$ev!:w1_xs.configure.0
+req w1.commit
+req vk.key u:21 u:125 u:1
+req vk.modifiers u:64 u:0 u:0 u:0
+req vk.key u:22 u:30 u:1
+req vk.key u:23 u:30 u:0
+req vk.key u:24 u:125 u:0
+req vk.modifiers u:0 u:0 u:0 u:0
+roundtrip c3
+roundtrip c0
+req w0_xs.ack_configure u:$ev!:w0_xs.configure.0
+req w0.commit
+roundtrip c1
+req w1_xs.ack_configure u:$ev!:w1_xs.configure.0
+req w1.commit
+req vk.key u:25 u:125 u:1
+req vk.modifiers u:64 u:0 u:0 u:0
+req vk.key u:26 u:30 u:1
+req vk.key u:27 u:30 u:0
+req vk.key u:28 u:125 u:0
+req vk.modifiers u:0 u:0 u:0 u:0
+roundtrip c3
+roundtrip c0
+req w0_xs.ack_configure u:$ev!:w0_xs.configure.0
+req w0.commit
+roundtrip c1
+req w1_xs.ack_configure u:$ev!:w1_xs.configure.0
+req w1.commit
+req vk.key u:29 u:125 u:1
+req vk.modifiers u:64 u:0 u:0 u:0
+req vk.key u:30 u:33 u:1
+req vk.key u:31 u:33 u:0
+req vk.key u:32 u:125 u:0
+req vk.modifiers u:0 u:0 u:0 u:0
+roundtrip c3
+roundtrip c0
+req w0_xs.ack_configure u:$ev!:w0_xs.configure.0
+req w0.commit
+roundtrip c1
+req w1_xs.ack_configure u:$ev!:w1_xs.configure.0
+req w1.commit
+req vk.key u:33 u:125 u:1
+req vk.modifiers u:64 u:0 u:0 u:0
+req vk.key u:34 u:33 u:1
+req vk.key u:35 u:33 u:0
+req vk.key u:36 u:125 u:0
+req vk.modifiers u:0 u:0 u:0 u:0
+roundtrip c3
+roundtrip c0
+req w0_xs.ack_configure u:$ev!:w0_xs.configure.0
+req w0.commit
+roundtrip c1
+req w1_xs.ack_configure u:$ev!:w1_xs.configure.0
+req w1.commit
+req vk.key u:37 u:125 u:1
+req vk.modifiers u:64 u:0 u:0 u:0
+req vk.key u:38 u:105 u:1
+req vk.key u:39 u:105 u:0
+req vk.key u:40 u:125 u:0
+req vk.modifiers u:0 u:0 u:0 u:0
+roundtrip c3
+roundtrip c0
+req w0_xs.ack_configure u:$ev!:w0_xs.configure.0
+req w0.commit
+roundtrip c1
+req w1_xs.ack_configure u:$ev!:w1_xs.configure.0
+req w1.commit
+req vk.key u:41 u:125 u:1
+req vk.modifiers u:64 u:0 u:0 u:0
+req vk.key u:42 u:106 u:1
+req vk.key u:43 u:106 u:0
+req vk.key u:44 u:125 u:0
+req vk.modifiers u:0 u:0 u:0 u:0
+roundtrip c3
+roundtrip c0
+req w0_xs.ack_configure u:$ev!:w0_xs.configure.0
+req w0.commit
+roundtrip c1
+req w1_xs.ack_configure u:$ev!:w1_xs.configure.0
+req w1.commit
+req vk.key u:45 u:125 u:1
+req vk.modifiers u:64 u:0 u:0 u:0
+req vk.key u:46 u:103 u:1
+req vk.key u:47 u:103 u:0
+req vk.key u:48 u:125 u:0
+req vk.modifiers u:0 u:0 u:0 u:0
+roundtrip c3
+roundtrip c0
+req w0_xs.ack_configure u:$ev!:w0_xs.configure.0
+req w0.commit
+roundtrip c1
+req w1_xs.ack_configure u:$ev!:w1_xs.configure.0
+req w1.commit
+req vk.key u:49 u:125 u:1
+req vk.modifiers u:64 u:0 u:0 u:0
+req vk.key u:50 u:108 u:1
+req vk.key u:51 u:108 u:0
+req vk.key u:52 u:125 u:0
+req vk.modifiers u:0 u:0 u:0 u:0
+roundtrip c3
+roundtrip c0
+req w0_xs.ack_configure u:$ev!:w0_xs.configure.0
+req w0.commit
+roundtrip c1
+req w1_xs.ack_configure u:$ev!:w1_xs.configure.0
+req w1.commit
+req vk.key u:53 u:125 u:1
+req vk.modifiers u:64 u:0 u:0 u:0
+req vk.key u:54 u:22 u:1
+req vk.key u:55 u:22 u:0
+req vk.key u:56 u:125 u:0
+req vk.modifiers u:0 u:0 u:0 u:0
+roundtrip c3
+roundtrip c0
+req w0_xs.ack_configure u:$ev!:w0_xs.configure.0
+req w0.commit
+roundtrip c1
+req w1_xs.ack_configure u:$ev!:w1_xs.configure.0
+req w1.commit
+req vk.key u:57 u:125 u:1
+req vk.modifiers u:64 u:0 u:0 u:0
+req vk.key u:58 u:21 u:1
+req vk.key u:59 u:21 u:0
+req vk.key u:60 u:125 u:0
+req vk.modifiers u:0 u:0 u:0 u:0
+roundtrip c3
+roundtrip c0
+req w0_xs.ack_configure u:$ev!:w0_xs.configure.0
+req w0.commit
+roundtrip c1
+req w1_xs.ack_configure u:$ev!:w1_xs.configure.0
+req w1.commit
+req vk.key u:61 u:125 u:1
+req vk.modifiers u:64 u:0 u:0 u:0
+req vk.key u:62 u:42 u:1
+req vk.modifiers u:65 u:0 u:0 u:0
+req vk.key u:63 u:105 u:1
+req vk.key u:64 u:105 u:0
+req vk.key u:65 u:42 u:0
+req vk.modifiers u:64 u:0 u:0 u:0
+req vk.key u:66 u:125 u:0
+req vk.modifiers u:0 u:0 u:0 u:0
+roundtrip c3
+roundtrip c0
+req w0_xs.ack_configure u:$ev!:w0_xs.configure.0
+req w0.commit
+roundtrip c1
+req w1_xs.ack_configure u:$ev!:w1_xs.configure.0
+req w1.commit
+req vk.key u:67 u:125 u:1
+req vk.modifiers u:64 u:0 u:0 u:0
+req vk.key u:68 u:42 u:1
+req vk.modifiers u:65 u:0 u:0 u:0
+req vk.key u:69 u:106 u:1
+req vk.key u:70 u:106 u:0
+req vk.key u:71 u:42 u:0
+req vk.modifiers u:64 u:0 u:0 u:0
+req vk.key u:72 u:125 u:0
+req vk.modifiers u:0 u:0 u:0 u:0
+roundtrip c3
+roundtrip c0
+req w0_xs.ack_configure u:$ev!:w0_xs.configure.0
+req w0.commit
+roundtrip c1
+req w1_xs.ack_configure u:$ev!:w1_xs.configure.0
+req w1.commit
+req vk.key u:73 u:125 u:1
+req vk.modifiers u:64 u:0 u:0 u:0
+req vk.key u:74 u:42 u:1
+req vk.modifiers u:65 u:0 u:0 u:0
+req vk.key u:75 u:103 u:1
+req vk.key u:76 u:103 u:0
+req vk.key u:77 u:42 u:0
+req vk.modifiers u:64 u:0 u:0 u:0
+req vk.key u:78 u:125 u:0
+req vk.modifiers u:0 u:0 u:0 u:0
+roundtrip c3
+roundtrip c0
+req w0_xs.ack_configure u:$ev!:w0_xs.configure.0
+req w0.commit
+roundtrip c1
+req w1_xs.ack_configure u:$ev!:w1_xs.configure.0
+req w1.commit
+req vk.key u:79 u:125 u:1
+req vk.modifiers u:64 u:0 u:0 u:0
+req vk.key u:80 u:19 u:1
+req vk.key u:81 u:19 u:0
+req vk.key u:82 u:125 u:0
+req vk.modifiers u:0 u:0 u:0 u:0
+roundtrip c3
+roundtrip c0
+req w0_xs.ack_configure u:$ev!:w0_xs.configure.0
+req w0.commit
+roundtrip c1
+req w1_xs.ack_configure u:$ev!:w1_xs.configure.0
+req w1.commit
+req vk.key u:83 u:125 u:1
+req vk.modifiers u:64 u:0 u:0 u:0
+req vk.key u:84 u:50 u:1
+req vk.key u:85 u:50 u:0
+req vk.key u:86 u:125 u:0
+req vk.modifiers u:0 u:0 u:0 u:0
+roundtrip c3
+roundtrip c0
+req w0_xs.ack_configure u:$ev!:w0_xs.configure.0
+req w0.commit
+roundtrip c1
+req w1_xs.ack_configure u:$ev!:w1_xs.configure.0
+req w1.commit
+req vk.key u:87 u:125 u:1
+req vk.modifiers u:64 u:0 u:0 u:0
+req vk.key u:88 u:18 u:1
+req vk.key u:89 u:18 u:0
+req vk.key u:90 u:125 u:0
+req vk.modifiers u:0 u:0 u:0 u:0
+roundtrip c3
+roundtrip c0
+req w0_xs.ack_configure u:$ev!:w0_xs.configure.0
+req w0.commit
+roundtrip c1
+req w1_xs.ack_configure u:$ev!:w1_xs.configure.0
+req w1.commit
+req vk.key u:91 u:125 u:1
+req vk.modifiers u:64 u:0 u:0 u:0
+req vk.key u:92 u:36 u:1
+req vk.key u:93 u:36 u:0
+req vk.key u:94 u:125 u:0
+req vk.modifiers u:0 u:0 u:0 u:0
+roundtrip c3
+roundtrip c0
+req w0_xs.ack_configure u:$ev!:w0_xs.configure.0
+req w0.commit
+roundtrip c1
+req w1_xs.ack_configure u:$ev!:w1_xs.configure.0
+req w1.commit
+req vk.key u:95 u:125 u:1
+req vk.modifiers u:64 u:0 u:0 u:0
+req vk.key u:96 u:31 u:1
+req vk.key u:97 u:31 u:0
+req vk.key u:98 u:125 u:0
+req vk.modifiers u:0 u:0 u:0 u:0
+roundtrip c3
+roundtrip c0
+req w0_xs.ack_configure u:$ev!:w0_xs.configure.0
+req w0.commit
+roundtrip c1
+req w1_xs.ack_configure u:$ev!:w1_xs.configure.0
+req w1.commit
+req vk.key u:99 u:125 u:1
+req vk.modifiers u:64 u:0 u:0 u:0
+req vk.key u:100 u:31 u:1
+req vk.key u:101 u:31 u:0
+req vk.key u:102 u:125 u:0
+req vk.modifiers u:0 u:0 u:0 u:0
+roundtrip c3
+roundtrip c0
+req w0_xs.ack_configure u:$ev!:w0_xs.configure.0
+req w0.commit
+roundtrip c1
+req w1_xs.ack_configure u:$ev!:w1_xs.configure.0
+req w1.commit
+req vk.key u:103 u:125 u:1
+req vk.modifiers u:64 u:0 u:0 u:0
+req vk.key u:104 u:48 u:1
+req vk.key u:105 u:48 u:0
+req vk.key u:106 u:125 u:0
+req vk.modifiers u:0 u:0 u:0 u:0
+roundtrip c3
+roundtrip c0
+req w0_xs.ack_configure u:$ev!:w0_xs.configure.0
+req w0.commit
+roundtrip c1
+req w1_xs.ack_configure u:$ev!:w1_xs.configure.0
+req w1.commit
+req vk.key u:107 u:125 u:1
+req vk.modifiers u:64 u:0 u:0 u:0
+req vk.key u:108 u:48 u:1
+req vk.key u:109 u:48 u:0
+req vk.key u:110 u:125 u:0
+req vk.modifiers u:0 u:0 u:0 u:0
+roundtrip c3
+roundtrip c0
+req w0_xs.ack_configure u:$ev!:w0_xs.configure.0
+req w0.commit
+roundtrip c1
+req w1_xs.ack_configure u:$ev!:w1_xs.configure.0
+req w1.commit
+req vk.key u:111 u:125 u:1
+req vk.modifiers u:64 u:0 u:0 u:0
+req vk.key u:112 u:20 u:1
+req vk.key u:113 u:20 u:0
+req vk.key u:114 u:125 u:0
+req vk.modifiers u:0 u:0 u:0 u:0
+roundtrip c3
+roundtrip c0
+req w0_xs.ack_configure u:$ev!:w0_xs.configure.0
+req w0.commit
+roundtrip c1
+req w1_xs.ack_configure u:$ev!:w1_xs.configure.0
+req w1.commit
+req vk.key u:115 u:125 u:1
+req vk.modifiers u:64 u:0 u:0 u:0
+req vk.key u:116 u:20 u:1
+req vk.key u:117 u:20 u:0
+req vk.key u:118 u:125 u:0
+req vk.modifiers u:0 u:0 u:0 u:0
+roundtrip c3
+roundtrip c0
+req w0_xs.ack_configure u:$ev!:w0_xs.configure.0
+req w0.commit
+roundtrip c1
+req w1_xs.ack_configure u:$ev!:w1_xs.configure.0
+req w1.commit
+req vk.key u:119 u:125 u:1
+req vk.modifiers u:64 u:0 u:0 u:0
+req vk.key u:120 u:24 u:1
+req vk.key u:121 u:24 u:0
+req vk.key u:122 u:125 u:0
+req vk.modifiers u:0 u:0 u:0 u:0
+roundtrip c3
+roundtrip c0
+req w0_xs.ack_configure u:$ev!:w0_xs.configure.0
+req w0.commit
+roundtrip c1
+req w1_xs.ack_configure u:$ev!:w1_xs.configure.0
+req w1.commit
+req vk.key u:123 u:125 u:1
+req vk.modifiers u:64 u:0 u:0 u:0
+req vk.key u:124 u:42 u:1
+req vk.modifiers u:65 u:0 u:0 u:0
+req vk.key u:125 u:3 u:1
+req vk.key u:126 u:3 u:0
+req vk.key u:127 u:42 u:0
+req vk.modifiers u:64 u:0 u:0 u:0
+req vk.key u:128 u:125 u:0
+req vk.modifiers u:0 u:0 u:0 u:0
+roundtrip c3
+roundtrip c0
+req w0_xs.ack_configure u:$ev!:w0_xs.configure.0
+req w0.commit
+roundtrip c1
+req w1_xs.ack_configure u:$ev!:w1_xs.configure.0
+req w1.commit
+req vk.key u:129 u:125 u:1
+req vk.modifiers u:64 u:0 u:0 u:0
+req vk.key u:130 u:3 u:1
+req vk.key u:131 u:3 u:0
+req vk.key u:132 u:125 u:0
+req vk.modifiers u:0 u:0 u:0 u:0
+roundtrip c3
+roundtrip c0
+req w0_xs.ack_configure u:$ev!:w0_xs.configure.0
+req w0.commit
+roundtrip c1
+req w1_xs.ack_configure u:$ev!:w1_xs.configure.0
+req w1.commit
+req vk.key u:133 u:125 u:1
+req vk.modifiers u:64 u:0 u:0 u:0
+req vk.key u:134 u:2 u:1
+req vk.key u:135 u:2 u:0
+req vk.key u:136 u:125 u:0
+req vk.modifiers u:0 u:0 u:0 u:0
+roundtrip c3
+roundtrip c0
+req w0_xs.ack_configure u:$ev!:w0_xs.configure.0
+req w0.commit
+roundtrip c1
+req w1_xs.ack_configure u:$ev!:w1_xs.configure.0
+req w1.commit
+req vk.key u:137 u:125 u:1
+req vk.modifiers u:64 u:0 u:0 u:0
+req vk.key u:138 u:42 u:1
+req vk.modifiers u:65 u:0 u:0 u:0
+req vk.key u:139 u:2 u:1
+req vk.key u:140 u:2 u:0
+req vk.key u:141 u:42 u:0
+req vk.modifiers u:64 u:0 u:0 u:0
+req vk.key u:142 u:125 u:0
+req vk.modifiers u:0 u:0 u:0 u:0
+roundtrip c3
+roundtrip c0
+req w0_xs.ack_configure u:$ev!:w0_xs.configure.0
+req w0.commit
+roundtrip c1
+req w1_xs.ack_configure u:$ev!:w1_xs.configure.0
+req w1.commit
+req vk.key u:143 u:125 u:1
+req vk.modifiers u:64 u:0 u:0 u:0
+req vk.key u:144 u:24 u:1
+req vk.key u:145 u:24 u:0
+req vk.key u:146 u:125 u:0
+req vk.modifiers u:0 u:0 u:0 u:0
+roundtrip c3
+roundtrip c0
+req w0_xs.ack_configure u:$ev!:w0_xs.configure.0
+req w0.commit
+roundtrip c1
+req w1_xs.ack_configure u:$ev!:w1_xs.configure.0
+req w1.commit
+req vk.key u:147 u:125 u:1
+req vk.modifiers u:64 u:0 u:0 u:0
+req vk.key u:148 u:23 u:1
+req vk.key u:149 u:23 u:0
+req vk.key u:150 u:125 u:0
+req vk.modifiers u:0 u:0 u:0 u:0
+roundtrip c3
+roundtrip c0
+req w0_xs.ack_configure u:$ev!:w0_xs.configure.0
+req w0.commit
+roundtrip c1
+req w1_xs.ack_configure u:$ev!:w1_xs.configure.0
+req w1.commit
+req vk.key u:151 u:56 u:1
+req vk.modifiers u:8 u:0 u:0 u:0
+req vk.key u:152 u:15 u:1
+req vk.key u:153 u:15 u:0
+req vk.key u:154 u:56 u:0
+req vk.modifiers u:0 u:0 u:0 u:0
+roundtrip c3
+roundtrip c0
+req w0_xs.ack_configure u:$ev!:w0_xs.configure.0
+req w0.commit
+roundtrip c1
+req w1_xs.ack_configure u:$ev!:w1_xs.configure.0
+req w1.commit
+req vk.key u:155 u:125 u:1
+req vk.modifiers u:64 u:0 u:0 u:0
+req vk.key u:156 u:44 u:1
+req vk.key u:157 u:44 u:0
+req vk.key u:158 u:125 u:0
+req vk.modifiers u:0 u:0 u:0 u:0
+roundtrip c3
+wait 50
+roundtrip c0
+req w0_xs.ack_configure u:$ev!:w0_xs.configure.0
+req w0.commit
+roundtrip c1
+req w1_xs.ack_configure u:$ev!:w1_xs.configure.0
+req w1.commit
+req vk.key u:159 u:125 u:1
+req vk.modifiers u:64 u:0 u:0 u:0
+req vk.key u:160 u:13 u:1
+req vk.key u:161 u:13 u:0
+req vk.key u:162 u:125 u:0
+req vk.modifiers u:0 u:0 u:0 u:0
+roundtrip c3
+roundtrip c0
+req w0_xs.ack_configure u:$ev!:w0_xs.configure.0
+req w0.commit
+roundtrip c1
+req w1_xs.ack_configure u:$ev!:w1_xs.configure.0
+req w1.commit
+req vk.key u:163 u:125 u:1
+req vk.modifiers u:64 u:0 u:0 u:0
+req vk.key u:164 u:12 u:1
+req vk.key u:165 u:12 u:0
+req vk.key u:166 u:125 u:0
+req vk.modifiers u:0 u:0 u:0 u:0
+roundtrip c3
+roundtrip c0
+req w0_xs.ack_configure u:$ev!:w0_xs.configure.0
+req w0.commit
+roundtrip c1
+req w1_xs.ack_configure u:$ev!:w1_xs.configure.0
+req w1.commit
+req vk.key u:167 u:125 u:1
+req vk.modifiers u:64 u:0 u:0 u:0
+req vk.key u:168 u:44 u:1
+req vk.key u:169 u:44 u:0
+req vk.key u:170 u:125 u:0
+req vk.modifiers u:0 u:0 u:0 u:0
+roundtrip c3
+wait 50
+roundtrip c0
+req w0_xs.ack_configure u:$ev!:w0_xs.configure.0
+req w0.commit
+roundtrip c1
+req w1_xs.ack_configure u:$ev!:w1_xs.configure.0
+req w1.commit
+req vk.key u:171 u:125 u:1
+req vk.modifiers u:64 u:0 u:0 u:0
+req vk.key u:172 u:32 u:1
+req vk.key u:173 u:32 u:0
+req vk.key u:174 u:125 u:0
+req vk.modifiers u:0 u:0 u:0 u:0
+roundtrip c3
+roundtrip c0
+req w0_xs.ack_configure u:$ev!:w0_xs.configure.0
+req w0.commit
+roundtrip c1
+req w1_xs.ack_configure u:$ev!:w1_xs.configure.0
+req w1.commit
+req vk.key u:175 u:125 u:1
+req vk.modifiers u:64 u:0 u:0 u:0
+req vk.key u:176 u:32 u:1
+req vk.key u:177 u:32 u:0
+req vk.key u:178 u:125 u:0
+req vk.modifiers u:0 u:0 u:0 u:0
+roundtrip c3
+roundtrip c0
+req w0_xs.ack_configure u:$ev!:w0_xs.configure.0
+req w0.commit
+roundtrip c1
+req w1_xs.ack_configure u:$ev!:w1_xs.configure.0
+req w1.commit
+req vk.key u:179 u:125 u:1
+req vk.modifiers u:64 u:0 u:0 u:0
+req vk.key u:180 u:38 u:1
+req vk.key u:181 u:38 u:0
+req vk.key u:182 u:125 u:0
+req vk.modifiers u:0 u:0 u:0 u:0
+roundtrip c3
+roundtrip c0
+req w0_xs.ack_configure u:$ev!:w0_xs.configure.0
+req w0.commit
+roundtrip c1
+req w1_xs.ack_configure u:$ev!:w1_xs.configure.0
+req w1.commit
+req vk.key u:183 u:125 u:1
+req vk.modifiers u:64 u:0 u:0 u:0
+req vk.key u:184 u:17 u:1
+req vk.key u:185 u:17 u:0
+req vk.key u:186 u:125 u:0
+req vk.modifiers u:0 u:0 u:0 u:0
+roundtrip c3
+roundtrip c0
+req w0_xs.ack_configure u:$ev!:w0_xs.configure.0
+req w0.commit
+roundtrip c1
+req w1_xs.ack_configure u:$ev!:w1_xs.configure.0
+req w1.commit
+req vk.key u:187 u:125 u:1
+req vk.modifiers u:64 u:0 u:0 u:0
+req vk.key u:188 u:16 u:1
+req vk.key u:189 u:16 u:0
+req vk.key u:190 u:125 u:0
+req vk.modifiers u:0 u:0 u:0 u:0
+roundtrip c3
+roundtrip c0
+req w0_xs.ack_configure u:$ev!:w0_xs.configure.0
+req w0.commit
+roundtrip c1
+req w1_xs.ack_configure u:$ev!:w1_xs.configure.0
+req w1.commit
+req vk.key u:191 u:56 u:1
+req vk.modifiers u:8 u:0 u:0 u:0
+req vk.key u:192 u:62 u:1
+req vk.key u:193 u:62 u:0
+req vk.key u:194 u:56 u:0
+req vk.modifiers u:0 u:0 u:0 u:0
+roundtrip c3
+roundtrip c0
+req w0_xs.ack_configure u:$ev!:w0_xs.configure.0
+req w0.commit
+roundtrip c1
+req w1_xs.ack_configure u:$ev!:w1_xs.configure.0
+req w1.commit
