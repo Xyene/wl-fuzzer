@@ -11,7 +11,8 @@
     --variant V          an instance variant the target knows (sway: config
                          profiles, see targets/sway/README.md); the engine's
                          --config-variants picks one per instance and
-                         records it here
+                         records it here; a target without
+                         instance variants rejects it
 
 A TargetSpec round-trips through JSON so that spawned workers and written
 run.sh scripts rebuild the same compositor.
@@ -44,6 +45,18 @@ class TargetSpec:
         self.compositor = compositor
         self.client = client or DEFAULT_CLIENT
         self.variant = variant or None
+        if self.variant:
+            if self.compositor:
+                raise SystemExit("--variant needs a target launcher, not --compositor")
+            if not self.has_variants():
+                raise SystemExit("--variant: target %r has no instance variants "
+                                 "(instance_variant)" % self.target)
+
+    def has_variants(self):
+        """True when the target boots instance variants: it defines
+        instance_variant and its Instance takes variant= (see
+        targets/__init__.py). --compositor instances have none."""
+        return not self.compositor and hasattr(self.module(), "instance_variant")
 
     @staticmethod
     def add_args(ap, build_default=None):
@@ -105,8 +118,6 @@ class TargetSpec:
 
     def instance(self, worker_id=0, coverage=True, **kw):
         if self.compositor:
-            if self.variant:
-                raise SystemExit("--variant needs a target launcher, not --compositor")
             return CommandInstance(shlex.split(self.compositor), worker_id=worker_id,
                                    coverage=coverage, **kw)
         Inst = getattr(self.module(), "Instance", None)

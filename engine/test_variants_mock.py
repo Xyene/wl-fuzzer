@@ -6,8 +6,8 @@ strings come from the sway target; no compositor is started):
   boots keep the variant of the instance that found the case;
 - crash dirs record it (repro.json target_spec.variant and variant,
   run.sh --variant, variant.txt), and `minimize` keeps it;
-- --variant fixes one variant; --config-variants with --variant, or on a
-  target without variants, is an error.
+- --variant fixes one variant; --config-variants with --variant, or either
+  flag on a target without variants, is an error.
 """
 import json, os, random, shutil, subprocess, sys, tempfile
 
@@ -161,6 +161,40 @@ r = subprocess.run([sys.executable, "-I", os.path.join(HERE, "fuzz.py"), "run", 
                     "--build", "mock", "--mock", "--duration", "2", "--out",
                     os.path.join(tmp, "e2"), "--config-variants"], capture_output=True, text=True)
 check("no_hook_is_error", r.returncode == 2 and "instance_variant" in r.stderr, r.stderr[-300:])
+
+
+def spec_error(**kw):
+    try:
+        TargetSpec(**kw)
+    except SystemExit as e:
+        return str(e)
+    return None
+
+
+# --variant on a target without variants: rejected when the spec is built
+# (command line, repro.json), not a TypeError from its Instance
+for t in ("labwc", "none"):
+    e = spec_error(target=t, variant="mouse:1")
+    check("variant_no_hook_%s" % t, e is not None and "no instance variants" in e, e)
+e = spec_error(target="sway", compositor="true", variant="mouse:1")
+check("variant_with_compositor", e is not None and "--compositor" in e, e)
+check("variant_sway_ok", spec_error(target="sway", variant="mouse:1") is None)
+r = subprocess.run([sys.executable, "-I", os.path.join(HERE, "fuzz.py"), "run", "--target", "labwc",
+                    "--build", "mock", "--mock", "--duration", "2", "--out",
+                    os.path.join(tmp, "e3"), "--variant", "mouse:1"], capture_output=True, text=True)
+check("variant_no_hook_cli", r.returncode != 0 and "no instance variants" in r.stderr and
+      "Traceback" not in r.stderr, (r.returncode, r.stderr[-300:]))
+
+# sway: the spec hands the variant to its Instance
+sway_mod = TargetSpec(target="sway").module()
+real_inst = sway_mod.Instance
+seen_kw = {}
+sway_mod.Instance = lambda **kw: seen_kw.update(kw)
+try:
+    TargetSpec(target="sway", build="asan", variant="mouse:1").instance()
+finally:
+    sway_mod.Instance = real_inst
+check("variant_reaches_sway_instance", seen_kw.get("variant") == "mouse:1", seen_kw)
 
 shutil.rmtree(tmp, ignore_errors=True)
 print("\nFAILS:", FAIL)
