@@ -9,9 +9,9 @@ buckets the ones that crash.
 
 Nothing outside `targets/` knows a particular compositor. A *target* tells the
 fuzzer how to boot one, how to recognize its own frames in a crash, and how
-to act on it out of band (`ctl`). `targets/sway` is the one target so far;
-any compositor can also be run with no target package, through
-`--compositor CMD`.
+to act on it out of band (`ctl`). There are two targets, `targets/sway`
+and `targets/labwc` (protocol only, no `ctl`); any compositor can also
+be run with no target package, through `--compositor CMD`.
 
 ## The language
 
@@ -177,7 +177,7 @@ only libwayland-client.
 | `seeds/` | hand-written valid and invalid programs, and their generators |
 | `repro_c/` | C reproducer generator and verifier |
 | `protocols/` | wlroots protocol XMLs, vendored because wayland-protocols does not ship them |
-| `targets/` | per-compositor code: [`sway`](targets/sway/README.md), `none` |
+| `targets/` | per-compositor code: [`sway`](targets/sway/README.md), [`labwc`](targets/labwc/README.md), `none` |
 
 To support another compositor, add `targets/<name>/` (see "Writing a target"
 in [harness/README.md](harness/README.md)) and rebuild the client with
