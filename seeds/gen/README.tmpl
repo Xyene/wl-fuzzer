@@ -43,8 +43,13 @@ seeds/tools/            validate.py (boot the compositor, run, check alive/error
   use full-output buffers (`cover=True`) and then `settle()`, which acks and
   commits the re-layout configures.
 - Server-created objects are referenced by auto-name `IFACE_K`. These are
-  first-creator-wins across clients. The client also provides per-client
-  aliases `cN_IFACE_K`, but these seeds still use `IFACE_K`.
+  first-creator-wins across clients. Where another client can create the
+  same interface first, seeds use the per-client alias `cN_IFACE_K`, and
+  keep that client's own creation order fixed. A request can't target an
+  object from an event (`o:$ev:...` is only an argument), so the DnD seed
+  sets no selection until the drop: a keyboard focus change during the
+  drag then sends c1 no selection offer, and `c1_wl_data_offer_0` is the
+  offer of the drag's enter.
 - `xdg_toplevel_buffer_scale.wlfz` (and `kitchen_sink_one_surface.wlfz`) call
   `wl_surface.set_buffer_scale` 1 and 2 on an xdg_toplevel and commit: a base
   for scale mutations.

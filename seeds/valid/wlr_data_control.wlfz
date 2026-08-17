@@ -51,7 +51,7 @@ roundtrip c1
 req w1_xs.ack_configure u:$ev:w1_xs.configure.0
 req w1.commit
 roundtrip c1
-req wl_data_offer_0.receive s:"image/png" h:pipe_w
+req c1_wl_data_offer_0.receive s:"image/png" h:pipe_w
 roundtrip c1
 roundtrip c0
 req c1_ddm.create_data_source new:s1

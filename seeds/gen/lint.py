@@ -68,9 +68,9 @@ def lint(path):
                 obj, rq = t[1], int(t[2])
             args = t[2:] if op == "req" else t[3:]
             if obj not in names:
-                m = re.match(r"(.*)_(\d+)$", obj)
-                if m and m.group(1) in IF:
-                    names[obj] = (m.group(1), IF[m.group(1)]["version"], None, False)
+                m = re.match(r"(?:(c[0-3])_)?(.*)_(\d+)$", obj)
+                if m and m.group(2) in IF:
+                    names[obj] = (m.group(2), IF[m.group(2)]["version"], m.group(1), False)
                 else:
                     errs.append((ln, f"unknown name {obj}"))
                     continue
@@ -111,9 +111,9 @@ def lint(path):
                         pass
                     else:
                         if ref not in names:
-                            m = re.match(r"(.*)_(\d+)$", ref)
-                            if m and m.group(1) in IF:
-                                names[ref] = (m.group(1), 1, None, False)
+                            m = re.match(r"(?:(c[0-3])_)?(.*)_(\d+)$", ref)
+                            if m and m.group(2) in IF:
+                                names[ref] = (m.group(2), 1, m.group(1), False)
                             else:
                                 errs.append((ln, f"unknown obj ref {ref}"))
                                 continue
