@@ -9,6 +9,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <poll.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -21,6 +22,8 @@ void x11_program_begin(void) {}
 void x11_program_end(int64_t deadline_ms) { (void)deadline_ms; }
 bool x11_used(void) { return false; }
 void x11_result_json(char *buf, size_t size) { if (size) snprintf(buf, size, "null"); }
+void x11_set_op(int op_index) { (void)op_index; }
+void x11_set_trace(bool on) { (void)on; }
 enum x11_result x11_exec(const char *cmd, size_t len, int64_t deadline_ms, const char **why)
 {
 	(void)cmd; (void)len; (void)deadline_ms;
@@ -45,6 +48,8 @@ enum x11_result x11_exec(const char *cmd, size_t len, int64_t deadline_ms, const
 #define X11_MAX_READS 32
 #define X11_CONNECT_WM_MS 1000
 #define X11_NAME_MAX 32
+#define X11_MAX_LOG 512
+#define X11_LOG_LEN 192
 
 struct x11_conn {
 	xcb_connection_t *c;
@@ -87,7 +92,25 @@ static struct {
 	int nreads;
 	unsigned errors, events;
 	unsigned dead_mask, connected_mask, no_wm_mask;
+	/* `x11 log X`: connections whose events are logged, the log */
+	unsigned log_mask;
+	bool logged;
+	int nlog, log_dropped;
+	char log[X11_MAX_LOG][X11_LOG_LEN];
 } x11g;
+
+static int x11_op;              /* x11_set_op */
+static bool x11_trace;          /* x11_set_trace */
+
+void x11_set_op(int op_index)
+{
+	x11_op = op_index;
+}
+
+void x11_set_trace(bool on)
+{
+	x11_trace = on;
+}
 
 static int64_t x11_now_ms(void)
 {
@@ -167,7 +190,46 @@ static const char *const x11_event_names[] = {
 	"MappingNotify",
 };
 
-static void x11_note_error(const xcb_generic_error_t *e)
+/* `x11 log`: one line per event or error read on a logged connection,
+ * "OP CONN WHAT ...", into the result and (with --trace) to stderr */
+static void x11_log(int ci, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+static void x11_log(int ci, const char *fmt, ...)
+{
+	if (!(x11g.log_mask & (1u << ci)))
+		return;
+	char line[X11_LOG_LEN];
+	int o = snprintf(line, sizeof line, "%d x%d ", x11_op, ci);
+	if (o < 0 || (size_t)o >= sizeof line)
+		return;
+	va_list ap;
+	va_start(ap, fmt);
+	vsnprintf(line + o, sizeof line - o, fmt, ap);
+	va_end(ap);
+	x11_safe(line);
+	if (x11_trace)
+		fprintf(stderr, "  [xev x%d] %s\n", ci, line + o);
+	if (x11g.nlog == X11_MAX_LOG) {
+		x11g.log_dropped++;
+		return;
+	}
+	memcpy(x11g.log[x11g.nlog++], line, strlen(line) + 1);
+}
+
+/* a window in the log: the program's name for it, root, none or other
+ * (never an XID, so that logs compare across runs) */
+static const char *x11_label(int ci, xcb_window_t w)
+{
+	if (w == XCB_WINDOW_NONE)
+		return "none";
+	if (w == x11g.conn[ci].root)
+		return "root";
+	for (int i = x11g.nwin - 1; i >= 0; i--)
+		if (x11g.win[i].xid == w)
+			return x11g.win[i].name;
+	return "other";
+}
+
+static void x11_note_error(int ci, const xcb_generic_error_t *e)
 {
 	char k[96];
 	x11g.errors++;
@@ -176,6 +238,7 @@ static void x11_note_error(const xcb_generic_error_t *e)
 	else
 		snprintf(k, sizeof k, "Error:%u", e->error_code);
 	x11_count(k);
+	x11_log(ci, "Error %s major=%u minor=%u", k + 6, e->major_code, e->minor_code);
 }
 
 static void x11_mark_dead(int ci)
@@ -200,7 +263,7 @@ static int x11_wait_reply(int ci, unsigned int seq, int64_t deadline, void **rep
 		void *r = NULL;
 		if (xcb_poll_for_reply(c->c, seq, &r, &err)) {
 			if (err) {
-				x11_note_error(err);
+				x11_note_error(ci, err);
 				free(err);
 			}
 			*reply = r;
@@ -286,11 +349,165 @@ static void x11_atom_name(int ci, xcb_atom_t a, int64_t deadline, char *out, siz
 
 /* ---- events ---- */
 
+static const char *const x11_details[] = {
+	"ancestor", "virtual", "inferior", "nonlinear", "nonlinear_virtual", "pointer",
+	"pointer_root", "none",
+};
+static const char *const x11_modes[] = {"normal", "grab", "ungrab", "while_grabbed"};
+
+static const char *x11_detail(uint8_t d)
+{
+	return d < 8 ? x11_details[d] : "?";
+}
+
+static const char *x11_mode(uint8_t m)
+{
+	return m < 4 ? x11_modes[m] : "?";
+}
+
+/* the log line of an event: its subject window and the fields a test can
+ * assert on; no timestamps or XIDs, which differ between runs. k is the
+ * name x11_record counted it under. */
+static void x11_log_event(int ci, xcb_generic_event_t *ev, const char *k, int64_t deadline)
+{
+	uint8_t t = ev->response_type & 0x7f;
+	const char *sent = ev->response_type & 0x80 ? " sent" : "";
+	char a[40], b[40], c[40];
+	switch (t) {
+	case XCB_KEY_PRESS:
+	case XCB_KEY_RELEASE: {
+		xcb_key_press_event_t *e = (xcb_key_press_event_t *)ev;
+		x11_log(ci, "%s %s key=%u state=%u%s", k, x11_label(ci, e->event), e->detail,
+			e->state, sent);
+		return;
+	}
+	case XCB_BUTTON_PRESS:
+	case XCB_BUTTON_RELEASE: {
+		xcb_button_press_event_t *e = (xcb_button_press_event_t *)ev;
+		x11_log(ci, "%s %s button=%u x=%d y=%d state=%u%s", k, x11_label(ci, e->event),
+			e->detail, e->event_x, e->event_y, e->state, sent);
+		return;
+	}
+	case XCB_MOTION_NOTIFY: {
+		xcb_motion_notify_event_t *e = (xcb_motion_notify_event_t *)ev;
+		x11_log(ci, "%s %s x=%d y=%d state=%u%s", k, x11_label(ci, e->event), e->event_x,
+			e->event_y, e->state, sent);
+		return;
+	}
+	case XCB_ENTER_NOTIFY:
+	case XCB_LEAVE_NOTIFY: {
+		xcb_enter_notify_event_t *e = (xcb_enter_notify_event_t *)ev;
+		x11_log(ci, "%s %s detail=%s mode=%s%s", k, x11_label(ci, e->event),
+			x11_detail(e->detail), x11_mode(e->mode), sent);
+		return;
+	}
+	case XCB_FOCUS_IN:
+	case XCB_FOCUS_OUT: {
+		xcb_focus_in_event_t *e = (xcb_focus_in_event_t *)ev;
+		x11_log(ci, "%s %s detail=%s mode=%s%s", k, x11_label(ci, e->event),
+			x11_detail(e->detail), x11_mode(e->mode), sent);
+		return;
+	}
+	case XCB_MAP_NOTIFY: {
+		xcb_map_notify_event_t *e = (xcb_map_notify_event_t *)ev;
+		x11_log(ci, "%s %s or=%u%s", k, x11_label(ci, e->window), e->override_redirect, sent);
+		return;
+	}
+	case XCB_UNMAP_NOTIFY: {
+		xcb_unmap_notify_event_t *e = (xcb_unmap_notify_event_t *)ev;
+		x11_log(ci, "%s %s%s", k, x11_label(ci, e->window), sent);
+		return;
+	}
+	case XCB_DESTROY_NOTIFY: {
+		xcb_destroy_notify_event_t *e = (xcb_destroy_notify_event_t *)ev;
+		x11_log(ci, "%s %s%s", k, x11_label(ci, e->window), sent);
+		return;
+	}
+	case XCB_REPARENT_NOTIFY: {
+		xcb_reparent_notify_event_t *e = (xcb_reparent_notify_event_t *)ev;
+		x11_log(ci, "%s %s parent=%s x=%d y=%d%s", k, x11_label(ci, e->window),
+			x11_label(ci, e->parent), e->x, e->y, sent);
+		return;
+	}
+	case XCB_CONFIGURE_NOTIFY: {
+		xcb_configure_notify_event_t *e = (xcb_configure_notify_event_t *)ev;
+		x11_log(ci, "%s %s x=%d y=%d w=%u h=%u bw=%u or=%u%s", k, x11_label(ci, e->window),
+			e->x, e->y, e->width, e->height, e->border_width, e->override_redirect, sent);
+		return;
+	}
+	case XCB_PROPERTY_NOTIFY: {
+		xcb_property_notify_event_t *e = (xcb_property_notify_event_t *)ev;
+		x11_atom_name(ci, e->atom, deadline, a, sizeof a);
+		x11_log(ci, "%s %s %s %s%s", k, x11_label(ci, e->window), a,
+			e->state == XCB_PROPERTY_DELETE ? "deleted" : "new", sent);
+		return;
+	}
+	case XCB_SELECTION_CLEAR: {
+		xcb_selection_clear_event_t *e = (xcb_selection_clear_event_t *)ev;
+		x11_atom_name(ci, e->selection, deadline, a, sizeof a);
+		x11_log(ci, "%s %s %s%s", k, x11_label(ci, e->owner), a, sent);
+		return;
+	}
+	case XCB_SELECTION_REQUEST: {
+		xcb_selection_request_event_t *e = (xcb_selection_request_event_t *)ev;
+		x11_atom_name(ci, e->selection, deadline, a, sizeof a);
+		x11_atom_name(ci, e->target, deadline, b, sizeof b);
+		x11_log(ci, "%s %s %s %s%s", k, x11_label(ci, e->owner), a, b, sent);
+		return;
+	}
+	case XCB_SELECTION_NOTIFY: {
+		xcb_selection_notify_event_t *e = (xcb_selection_notify_event_t *)ev;
+		x11_atom_name(ci, e->selection, deadline, a, sizeof a);
+		x11_atom_name(ci, e->target, deadline, b, sizeof b);
+		x11_atom_name(ci, e->property, deadline, c, sizeof c);
+		x11_log(ci, "%s %s %s %s %s%s", k, x11_label(ci, e->requestor), a, b, c, sent);
+		return;
+	}
+	case XCB_CLIENT_MESSAGE: {
+		/* k is ClientMessage:TYPE[:PROTOCOL]; the data words carry
+		 * timestamps (WM_TAKE_FOCUS, _NET_WM_PING), so only the format */
+		xcb_client_message_event_t *e = (xcb_client_message_event_t *)ev;
+		char m[96];
+		snprintf(m, sizeof m, "%s", k + strlen("ClientMessage:"));
+		for (char *p = m; *p; p++)
+			if (*p == ':')
+				*p = ' ';
+		x11_log(ci, "ClientMessage %s %s fmt=%u%s", x11_label(ci, e->window), m, e->format,
+			sent);
+		return;
+	}
+	case XCB_MAPPING_NOTIFY: {
+		xcb_mapping_notify_event_t *e = (xcb_mapping_notify_event_t *)ev;
+		x11_log(ci, "%s request=%u%s", k, e->request, sent);
+		return;
+	}
+	default: {
+		/* the rest: the name and the subject window, at offset 4
+		 * (Expose, VisibilityNotify, ...) or 8 (after the event or
+		 * parent window: CreateNotify, MapRequest, ...) */
+		int off = 0;
+		if (t == XCB_EXPOSE || t == XCB_GRAPHICS_EXPOSURE || t == XCB_NO_EXPOSURE ||
+		    t == XCB_VISIBILITY_NOTIFY || t == XCB_RESIZE_REQUEST || t == XCB_COLORMAP_NOTIFY)
+			off = 4;
+		else if (t == XCB_CREATE_NOTIFY || t == XCB_MAP_REQUEST || t == XCB_CONFIGURE_REQUEST ||
+			 t == XCB_GRAVITY_NOTIFY || t == XCB_CIRCULATE_NOTIFY || t == XCB_CIRCULATE_REQUEST)
+			off = 8;
+		if (off) {
+			xcb_window_t w;
+			memcpy(&w, (uint8_t *)ev + off, 4);
+			x11_log(ci, "%s %s%s", k, x11_label(ci, w), sent);
+		} else {
+			x11_log(ci, "%s%s", k, sent);
+		}
+	}
+	}
+}
+
 static void x11_record(int ci, xcb_generic_event_t *ev, int64_t deadline)
 {
 	uint8_t t = ev->response_type & 0x7f;
 	if (t == 0) {
-		x11_note_error((xcb_generic_error_t *)ev);
+		x11_note_error(ci, (xcb_generic_error_t *)ev);
 		return;
 	}
 	x11g.events++;
@@ -308,6 +525,8 @@ static void x11_record(int ci, xcb_generic_event_t *ev, int64_t deadline)
 		snprintf(k, sizeof k, "Event:%u", t);
 	}
 	x11_count(k);
+	if (x11g.log_mask & (1u << ci))
+		x11_log_event(ci, ev, k, deadline);
 }
 
 static void x11_drain(int ci, int64_t deadline)
@@ -603,6 +822,51 @@ static int x11_value(int ci, const struct x11_tok *t, int64_t deadline, uint32_t
 	return 0;
 }
 
+/* an event mask: `none`, or names joined by commas */
+static const struct {
+	const char *name;
+	uint32_t mask;
+} x11_masks[] = {
+	{"key", XCB_EVENT_MASK_KEY_PRESS | XCB_EVENT_MASK_KEY_RELEASE},
+	{"button", XCB_EVENT_MASK_BUTTON_PRESS | XCB_EVENT_MASK_BUTTON_RELEASE},
+	{"motion", XCB_EVENT_MASK_POINTER_MOTION},
+	{"enter", XCB_EVENT_MASK_ENTER_WINDOW | XCB_EVENT_MASK_LEAVE_WINDOW},
+	{"focus", XCB_EVENT_MASK_FOCUS_CHANGE},
+	{"structure", XCB_EVENT_MASK_STRUCTURE_NOTIFY},
+	{"substructure", XCB_EVENT_MASK_SUBSTRUCTURE_NOTIFY},
+	{"property", XCB_EVENT_MASK_PROPERTY_CHANGE},
+	{"exposure", XCB_EVENT_MASK_EXPOSURE},
+};
+
+#define X11_POINTER_MASK (XCB_EVENT_MASK_BUTTON_PRESS | XCB_EVENT_MASK_BUTTON_RELEASE | \
+			  XCB_EVENT_MASK_POINTER_MOTION | XCB_EVENT_MASK_ENTER_WINDOW | \
+			  XCB_EVENT_MASK_LEAVE_WINDOW)
+
+static bool x11_mask(const struct x11_tok *t, uint32_t *out)
+{
+	*out = 0;
+	if (x11_is(t, "none"))
+		return true;
+	if (t->n && t->s[t->n - 1] == ',')
+		return false;
+	size_t i = 0;
+	while (i < t->n) {
+		size_t j = i;
+		while (j < t->n && t->s[j] != ',')
+			j++;
+		struct x11_tok part = {t->s + i, j - i};
+		size_t m;
+		for (m = 0; m < sizeof x11_masks / sizeof x11_masks[0]; m++)
+			if (x11_is(&part, x11_masks[m].name))
+				break;
+		if (m == sizeof x11_masks / sizeof x11_masks[0])
+			return false;
+		*out |= x11_masks[m].mask;
+		i = j + 1;
+	}
+	return *out != 0;
+}
+
 static enum x11_result x11_fail(int rc, const char **why)
 {
 	if (rc == -2) {
@@ -698,7 +962,7 @@ static enum x11_result x11_connect(int ci, int64_t deadline, const char **why)
 
 static enum x11_result x11_create(struct x11_tok *t, int n, int64_t deadline, const char **why)
 {
-	/* create X W PARENT X Y WIDTH HEIGHT [bw=N] [or] [io] */
+	/* create X W PARENT X Y WIDTH HEIGHT [bw=N] [or] [io] [ev=MASK] */
 	int ci;
 	int64_t v[4], bw = 0;
 	if (n < 8) {
@@ -728,6 +992,8 @@ static enum x11_result x11_create(struct x11_tok *t, int n, int64_t deadline, co
 		return X11_SKIPPED;
 	}
 	bool or = false, io = false;
+	uint32_t evmask = XCB_EVENT_MASK_STRUCTURE_NOTIFY | XCB_EVENT_MASK_PROPERTY_CHANGE |
+			  XCB_EVENT_MASK_FOCUS_CHANGE;
 	for (int i = 8; i < n; i++) {
 		struct x11_tok r;
 		if (x11_is(&t[i], "or"))
@@ -735,6 +1001,8 @@ static enum x11_result x11_create(struct x11_tok *t, int n, int64_t deadline, co
 		else if (x11_is(&t[i], "io"))
 			io = true;
 		else if (x11_prefix(&t[i], "bw=", &r) && x11_num(&r, 0, 65535, &bw))
+			;
+		else if (x11_prefix(&t[i], "ev=", &r) && x11_mask(&r, &evmask))
 			;
 		else {
 			*why = "x11_syntax";
@@ -754,8 +1022,7 @@ static enum x11_result x11_create(struct x11_tok *t, int n, int64_t deadline, co
 		vals[k++] = 1;
 	}
 	mask |= XCB_CW_EVENT_MASK;
-	vals[k++] = XCB_EVENT_MASK_STRUCTURE_NOTIFY | XCB_EVENT_MASK_PROPERTY_CHANGE |
-		    XCB_EVENT_MASK_FOCUS_CHANGE;
+	vals[k++] = evmask;
 	xcb_create_window(c->c, XCB_COPY_FROM_PARENT, w, parent, (int16_t)v[0], (int16_t)v[1],
 			  (uint16_t)v[2], (uint16_t)v[3], io ? 0 : (uint16_t)bw,
 			  io ? XCB_WINDOW_CLASS_INPUT_ONLY : XCB_WINDOW_CLASS_INPUT_OUTPUT,
@@ -1066,6 +1333,126 @@ static enum x11_result x11_getgeom(int ci, xcb_window_t w, const struct x11_tok 
 	return X11_OK;
 }
 
+/* grab X WINDOW kbd|ptr [owner] [confine=WINDOW] [ev=LIST]: GrabKeyboard
+ * or GrabPointer (both modes async, CurrentTime, no cursor). The reply's
+ * status goes into the result as WINDOW.grab_kbd / WINDOW.grab_ptr. */
+static enum x11_result x11_grab(struct x11_tok *t, int n, int64_t deadline, const char **why)
+{
+	static const char *const status[] = {
+		"success", "already_grabbed", "invalid_time", "not_viewable", "frozen",
+	};
+	int ci;
+	xcb_window_t w, confine = XCB_WINDOW_NONE;
+	if (n < 4) {
+		*why = "x11_syntax";
+		return X11_SKIPPED;
+	}
+	if ((*why = x11_live_conn(&t[1], &ci)) || (*why = x11_window_ref(ci, &t[2], &w)))
+		return X11_SKIPPED;
+	bool kbd = x11_is(&t[3], "kbd");
+	if (!kbd && !x11_is(&t[3], "ptr")) {
+		*why = "x11_syntax";
+		return X11_SKIPPED;
+	}
+	bool owner = false;
+	uint32_t evmask = XCB_EVENT_MASK_BUTTON_PRESS | XCB_EVENT_MASK_BUTTON_RELEASE;
+	for (int i = 4; i < n; i++) {
+		struct x11_tok r;
+		if (x11_is(&t[i], "owner")) {
+			owner = true;
+		} else if (!kbd && x11_prefix(&t[i], "confine=", &r)) {
+			if ((*why = x11_window_ref(ci, &r, &confine)))
+				return X11_SKIPPED;
+		} else if (!kbd && x11_prefix(&t[i], "ev=", &r) && x11_mask(&r, &evmask) &&
+			   !(evmask & ~X11_POINTER_MASK)) {
+			;
+		} else {
+			*why = "x11_syntax";
+			return X11_SKIPPED;
+		}
+	}
+	xcb_connection_t *c = x11g.conn[ci].c;
+	unsigned int seq;
+	if (kbd)
+		seq = xcb_grab_keyboard(c, owner, w, XCB_CURRENT_TIME, XCB_GRAB_MODE_ASYNC,
+					XCB_GRAB_MODE_ASYNC).sequence;
+	else
+		seq = xcb_grab_pointer(c, owner, w, (uint16_t)evmask, XCB_GRAB_MODE_ASYNC,
+				       XCB_GRAB_MODE_ASYNC, confine, XCB_CURSOR_NONE,
+				       XCB_CURRENT_TIME).sequence;
+	/* both replies have the status in the same place */
+	xcb_grab_keyboard_reply_t *r;
+	int rc = x11_wait_reply(ci, seq, deadline, (void **)&r);
+	if (rc)
+		return x11_fail(rc, why);
+	char key[80];
+	snprintf(key, sizeof key, "%.*s.grab_%s", (int)t[2].n, t[2].s, kbd ? "kbd" : "ptr");
+	x11_note_read(key, !r ? "error" : r->status < 5 ? status[r->status] : "?");
+	free(r);
+	return X11_OK;
+}
+
+static enum x11_result x11_conn_op(const struct x11_tok *op, struct x11_tok *t, int n,
+				   int64_t deadline, const char **why)
+{
+	int ci;
+	if ((*why = x11_live_conn(&t[1], &ci)))
+		return X11_SKIPPED;
+	xcb_connection_t *c = x11g.conn[ci].c;
+	if (x11_is(op, "ungrab")) {
+		/* ungrab X kbd|ptr */
+		if (n != 3 || !(x11_is(&t[2], "kbd") || x11_is(&t[2], "ptr"))) {
+			*why = "x11_syntax";
+			return X11_SKIPPED;
+		}
+		if (x11_is(&t[2], "kbd"))
+			xcb_ungrab_keyboard(c, XCB_CURRENT_TIME);
+		else
+			xcb_ungrab_pointer(c, XCB_CURRENT_TIME);
+		return x11_sent(ci, why);
+	}
+	if (x11_is(op, "select")) {
+		/* select X WINDOW LIST: XSelectInput, on any window */
+		xcb_window_t w;
+		uint32_t mask;
+		if (n != 4) {
+			*why = "x11_syntax";
+			return X11_SKIPPED;
+		}
+		if ((*why = x11_window_ref(ci, &t[2], &w)))
+			return X11_SKIPPED;
+		if (!x11_mask(&t[3], &mask)) {
+			*why = "x11_syntax";
+			return X11_SKIPPED;
+		}
+		xcb_change_window_attributes(c, w, XCB_CW_EVENT_MASK, &mask);
+		return x11_sent(ci, why);
+	}
+	if (x11_is(op, "warp")) {
+		/* warp X WINDOW X Y: WarpPointer to a position in WINDOW, as
+		 * games and pointer-locking toolkits do */
+		xcb_window_t w;
+		int64_t px, py;
+		if (n != 5 || !x11_num(&t[3], -32768, 32767, &px) || !x11_num(&t[4], -32768, 32767, &py)) {
+			*why = "x11_syntax";
+			return X11_SKIPPED;
+		}
+		if ((*why = x11_window_ref(ci, &t[2], &w)))
+			return X11_SKIPPED;
+		xcb_warp_pointer(c, XCB_WINDOW_NONE, w, 0, 0, 0, 0, (int16_t)px, (int16_t)py);
+		return x11_sent(ci, why);
+	}
+	/* log X: record the events and errors read on X from now on */
+	(void)deadline;
+	if (n != 2) {
+		*why = "x11_syntax";
+		return X11_SKIPPED;
+	}
+	x11g.log_mask |= 1u << ci;
+	x11g.logged = true;
+	return X11_OK;
+}
+
 enum x11_result x11_exec(const char *cmd, size_t len, int64_t deadline, const char **why)
 {
 	struct x11_tok t[X11_MAX_TOK];
@@ -1096,6 +1483,7 @@ enum x11_result x11_exec(const char *cmd, size_t len, int64_t deadline, const ch
 			xcb_disconnect(x11g.conn[ci].c);
 			x11g.conn[ci].c = NULL;
 			x11g.conn[ci].used = x11g.conn[ci].dead = false;
+			x11g.log_mask &= ~(1u << ci);
 			return X11_OK;
 		}
 		if (x11g.conn[ci].dead) {
@@ -1108,6 +1496,10 @@ enum x11_result x11_exec(const char *cmd, size_t len, int64_t deadline, const ch
 		return x11_create(t, n, deadline, why);
 	if (x11_is(op, "msg"))
 		return x11_msg(t, n, deadline, why);
+	if (x11_is(op, "grab"))
+		return x11_grab(t, n, deadline, why);
+	if (x11_is(op, "ungrab") || x11_is(op, "select") || x11_is(op, "warp") || x11_is(op, "log"))
+		return x11_conn_op(op, t, n, deadline, why);
 	if (x11_is(op, "selown")) {
 		/* selown X SELECTION WIN|none */
 		xcb_atom_t sel;
@@ -1172,11 +1564,24 @@ enum x11_result x11_exec(const char *cmd, size_t len, int64_t deadline, const ch
 		return x11_getgeom(ci, w, &t[1], deadline, why);
 	}
 	if (x11_is(op, "focus")) {
-		if (n != 2) {
+		/* focus W [revert=none|pointer|parent] */
+		uint8_t revert = XCB_INPUT_FOCUS_POINTER_ROOT;
+		struct x11_tok r;
+		bool ok = n == 2;
+		if (n == 3 && x11_prefix(&t[2], "revert=", &r)) {
+			ok = true;
+			if (x11_is(&r, "none"))
+				revert = XCB_INPUT_FOCUS_NONE;
+			else if (x11_is(&r, "parent"))
+				revert = XCB_INPUT_FOCUS_PARENT;
+			else if (!x11_is(&r, "pointer"))
+				ok = false;
+		}
+		if (!ok) {
 			*why = "x11_syntax";
 			return X11_SKIPPED;
 		}
-		xcb_set_input_focus(c, XCB_INPUT_FOCUS_POINTER_ROOT, w, XCB_CURRENT_TIME);
+		xcb_set_input_focus(c, revert, w, XCB_CURRENT_TIME);
 		return x11_sent(ci, why);
 	}
 	if (x11_is(op, "reparent")) {
@@ -1275,7 +1680,17 @@ void x11_result_json(char *buf, size_t size)
 			X11_PUT("%s\"x%d\"", first ? "" : ", ", ci);
 			first = false;
 		}
-	X11_PUT("]}");
+	X11_PUT("]");
+	/* only for programs that used `x11 log`: others' results stay as they were */
+	if (x11g.logged) {
+		X11_PUT(", \"log\": [");
+		for (int i = 0; i < x11g.nlog; i++)
+			X11_PUT("%s\"%s\"", i ? ", " : "", x11g.log[i]);
+		X11_PUT("]");
+		if (x11g.log_dropped)
+			X11_PUT(", \"log_dropped\": %d", x11g.log_dropped);
+	}
+	X11_PUT("}");
 #undef X11_PUT
 	if (o >= size) {
 		/* cut: still valid JSON */

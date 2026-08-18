@@ -196,11 +196,13 @@ x11 connect X                     X = x0..x3; waits up to 1 s for a WM (WM_S0 ow
 x11 disconnect X
 x11 sync X                        X round trip, wl_display.sync on a fresh Wayland
                                   connection, X round trip; then records events
-x11 create X W PARENT X Y WIDTH HEIGHT [bw=N] [or] [io]
+x11 create X W PARENT X Y WIDTH HEIGHT [bw=N] [or] [io] [ev=MASK]
                                   PARENT root|WINDOW; or = override-redirect,
                                   io = InputOnly; a background pixel, and the
-                                  StructureNotify/PropertyChange/FocusChange mask
-x11 map W | unmap W | destroy W | focus W
+                                  event mask MASK (default structure,property,focus)
+x11 map W | unmap W | destroy W
+x11 focus W [revert=pointer|parent|none]
+                                  SetInputFocus, revert-to PointerRoot by default
 x11 configure W [x=N] [y=N] [w=N] [h=N] [bw=N] [stack=above|below|topif|bottomif|opposite] [sibling=W2]
 x11 reparent W PARENT X Y
 x11 prop W ATOM TYPE FORMAT [mode=replace|prepend|append] VALUE...
@@ -211,11 +213,27 @@ x11 delprop W ATOM
 x11 msg X WINDOW TYPE [to=root|W] [mask=redirect|notify|none] [fmt=8|16|32] VALUE...
                                   ClientMessage about WINDOW, by default to the root
                                   with SubstructureRedirect|SubstructureNotify (EWMH)
+x11 select X WINDOW MASK          XSelectInput (ChangeWindowAttributes event-mask)
+x11 grab X WINDOW kbd [owner]     GrabKeyboard, async, CurrentTime (dmenu grabs root)
+x11 grab X WINDOW ptr [owner] [confine=WINDOW] [ev=MASK]
+                                  GrabPointer; MASK of button, motion, enter
+                                  (default button); no cursor
+x11 ungrab X kbd|ptr              UngrabKeyboard / UngrabPointer
+x11 warp X WINDOW X Y             WarpPointer to X,Y in WINDOW
+x11 log X                         log every event and error read on X until it
+                                  disconnects
 x11 selown X SELECTION W|none     SetSelectionOwner
 x11 convsel W SELECTION TARGET PROPERTY
 x11 getprop W ATOM                read a property into the result (x11.read)
 x11 getgeom W                     read the geometry into the result (x11.read)
 ```
+
+MASK is `none` or event names joined by commas: `key` (KeyPress,
+KeyRelease), `button` (ButtonPress, ButtonRelease), `motion`, `enter`
+(EnterWindow, LeaveWindow), `focus`, `structure`, `substructure`,
+`property`, `exposure`. `grab` waits for the reply and records its status
+in the result as `WINDOW.grab_kbd` / `WINDOW.grab_ptr`: `success`,
+`already_grabbed`, `invalid_time`, `not_viewable`, `frozen`, or `error`.
 
 Window ops use the connection that created the window. A destroyed
 window's name still resolves to its old XID. Atoms are interned by name.
@@ -229,7 +247,40 @@ The result line gets an `"x11"` object when the program used x11 ops:
 `ClientMessage:WM_PROTOCOLS:WM_DELETE_WINDOW`, ...), `connected`, `dead`
 (connections the server closed, e.g. a WM's `XKillClient`), `read`
 (`getprop`/`getgeom` values by `WINDOW.ATOM` / `WINDOW.geometry`, `.2`,
-`.3` for later reads) and `no_wm` (connections that saw no WM). Skip
+`.3` for later reads; `grab` statuses too) and `no_wm` (connections that
+saw no WM). With
+`x11 log X`, it also has `log`: one line per event or error read on a
+logged connection, in the order read, `"OP CONN EVENT WINDOW FIELDS"` (and
+`log_dropped` past 512 lines). OP is the index of the op that read it (a
+`sync`, or ops_total for the final sync; an error that comes instead of a
+reply, as for `grab` or `getprop`, at that op). WINDOW is the program's
+name for the window the event is about, `root`, `none` or `other`; no
+XIDs or timestamps, so logs compare across runs:
+
+```
+"9 x0 FocusIn p0 detail=nonlinear mode=normal"
+"12 x0 KeyPress p0 key=38 state=0"          (X keycode: evdev + 8, so KEY_A)
+"12 x0 ButtonPress p0 button=1 x=10 y=20 state=0"
+"12 x0 ConfigureNotify p0 x=100 y=100 w=200 h=150 bw=0 or=1"
+"12 x0 MapNotify p0 or=1"
+"12 x0 PropertyNotify p0 _NET_WM_STATE new"
+"12 x0 ClientMessage p0 WM_PROTOCOLS WM_TAKE_FOCUS fmt=32"
+"12 x0 MappingNotify request=1"
+"14 x0 Error BadWindow major=12 minor=0"
+```
+
+A ` sent` suffix marks a SendEvent (e.g. the WM's synthetic
+ConfigureNotify). With `--trace` the same lines, without OP and CONN, go
+to stderr as `  [xev x0] ...`. Programs without `log` get exactly the result and
+trace they got before it existed. Events arrive asynchronously through
+Xwayland and the compositor, so an event can move to a neighbouring
+`sync` between runs; assert on what arrived between two ops, not on the
+exact index, where it matters.
+
+Not covered: passive grabs (GrabKey, GrabButton), synchronous grab modes
+and AllowEvents, XInput2, and answering SelectionRequest with data (an
+XDND or clipboard source; the XDND messages themselves can be sent with
+`msg`, XdndAware set with `prop`). Skip
 reasons: `x11_unsupported` (client built with `X11=0`), `x11_no_display`,
 `x11_connect_failed`, `x11_already_connected`, `x11_no_conn`,
 `x11_conn_dead`, `x11_unknown_name`, `x11_name_taken`, `x11_syntax`,

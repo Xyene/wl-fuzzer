@@ -1848,6 +1848,7 @@ static int op_x11(struct ctx *x, const struct op *op)
 	int64_t end = now_ms() + ROUNDTRIP_TIMEOUT_MS;
 	if (end > x->deadline)
 		end = x->deadline;
+	x11_set_op(x->cur_op);
 	switch (x11_exec((const char *)op->bytes, op->nbytes, end, &why)) {
 	case X11_OK:
 		return 0;
@@ -1899,6 +1900,7 @@ static void watchdog(int sig)
 void run_global_init(const struct run_opts *o)
 {
 	g_trace = o->trace;
+	x11_set_trace(o->trace);
 	wl_log_set_handler_client(log_handler);
 	signal(SIGPIPE, SIG_IGN);
 	signal(SIGALRM, watchdog);
@@ -1941,7 +1943,7 @@ static void write_result(struct ctx *x, const struct program *p, FILE *out)
 	jb_raw(&b, "], \"target\": ");
 	jb_cstr(&b, target_name);
 	if (x11_used()) {
-		static char xj[32768];
+		static char xj[131072];
 		x11_result_json(xj, sizeof xj);
 		jb_raw(&b, ", \"x11\": ");
 		jb_raw(&b, xj);
@@ -2042,6 +2044,7 @@ int run_program(const struct program *p, const struct run_opts *ro)
 	if (x->timed_out && compositor_alive(x, 1000, false) == 1)
 		x->responsive = true;
 	/* X connections: a bounded final sync, then hang up */
+	x11_set_op(p->nops);
 	x11_program_end(now_ms() + (x->timed_out ? 100 : 500));
 	for (int ci = 0; ci < MAX_CLIENTS; ci++)
 		teardown_client(x, ci);
