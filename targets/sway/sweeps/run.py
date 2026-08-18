@@ -114,15 +114,20 @@ def tree_check(inst):
         if t == "workspace" and n.get("name") != "__i3_scratch" and \
                 not n.get("nodes") and not n.get("floating_nodes"):
             empty.add(n.get("name"))
+    seats = inst.ipc(IPC_GET_SEATS, timeout=3.0)
+    # sway keeps an empty workspace while any seat focuses it
+    # (workspace_consider_destroy), and GET_WORKSPACES "focused" is only
+    # the default seat's focus
+    held = {s.get("focus") for s in seats} if isinstance(seats, list) else set()
     # GET_TREE has no "visible" for workspaces; GET_WORKSPACES does
     wss = inst.ipc(IPC_GET_WORKSPACES, timeout=3.0)
     if isinstance(wss, list):
         for w in wss:
-            if w.get("name") in empty and not w.get("visible") and not w.get("focused"):
+            if w.get("name") in empty and not w.get("visible") and \
+                    not w.get("focused") and w.get("id") not in held:
                 out.append("tree:empty_hidden_workspace")
     if focused > 1:
         out.append("tree:focused_count_%d" % focused)
-    seats = inst.ipc(IPC_GET_SEATS, timeout=3.0)
     if isinstance(seats, list):
         for s in seats:
             f = s.get("focus")

@@ -73,7 +73,7 @@ It records per program (`results.jsonl`):
 - protocol errors sent to the clients, which are all well-behaved;
 - tree checks once every client is gone: no container is left, the
   seat's focus is in the tree, at most one node is focused, and no hidden
-  empty workspace lingers;
+  empty workspace that no seat focuses lingers;
 - the client's executed op count, timeouts and failed `ctl` commands,
   to spot vacuous programs.
 
