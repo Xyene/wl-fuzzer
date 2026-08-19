@@ -7,7 +7,7 @@ like this one reach a state and an input together far more often than
 random fuzzing does.
 
 ```
-targets/sway/sweeps/gen_sweep.py OUT [--random N --seed S] [--states a,b] [--seqs x,y]
+targets/sway/sweeps/gen_sweep.py OUT [--random N --seed S] [--states a,b] [--seqs x,y] [--x11]
 targets/sway/sweeps/run.py --root PREFIX --out RES --jobs 6 OUT/det OUT/rand
 targets/sway/sweeps/run.py --summarize --out RES
 targets/sway/sweeps/min.py --root PREFIX --out MINDIR --match KIND:SUBSTR PROG
@@ -51,6 +51,13 @@ targets/sway/sweeps/min.py --root PREFIX --out MINDIR --match KIND:SUBSTR PROG
   and committing every configure between steps. Programs end with
   `synth reset`. Symbolic targets (`{t1}`, `{bR0}`, ...) become `synth`
   positions; states without visible views use layout coordinates.
+- `--x11` adds 5 X11 states and 9 X11 sequences (see `X_STATES` and
+  `X_SEQ`): an Xwayland client's override-redirect window that took the
+  keyboard, a menu, a managed window, a lock over a grabbing window; and
+  `_NET_ACTIVE_WINDOW`, lock, map while locked, unmap, ungrab, pointer
+  grab, click, warp, destroy; these are paired with the X states only.
+  Run them with `WLFZ_SWAY_XWAYLAND=1`. Without `--x11` the
+  output is unchanged.
 - `--random N` adds N programs of a state followed by 3 sequences from
   3 different categories (seeded, so also reproducible).
 - Only real values are used (see "Realistic hardware values"), and every
@@ -75,7 +82,8 @@ It records per program (`results.jsonl`):
   seat's focus is in the tree, at most one node is focused, and no hidden
   empty workspace that no seat focuses lingers;
 - the client's executed op count, timeouts and failed `ctl` commands,
-  to spot vacuous programs.
+  to spot vacuous programs, and its `x11` result (with the event log
+  of the `--x11` programs).
 
 `--summarize` buckets all of these into `buckets.json`.
 

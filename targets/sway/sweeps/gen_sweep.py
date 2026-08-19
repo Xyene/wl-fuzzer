@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Layout-state x input-sequence sweep for sway (-input builds).
 
-  gen_sweep.py OUTDIR [--random N] [--seed S] [--states a,b] [--seqs x,y]
+  gen_sweep.py OUTDIR [--random N] [--seed S] [--states a,b] [--seqs x,y] [--x11]
 
 Writes one .wlfz program per (state, sequence) pair to OUTDIR/det/ and,
 with --random N, N programs of "a state, then 3 random sequences" to
@@ -11,6 +11,10 @@ lock, popups) plus `ctl` layout commands, then drives the input sequence
 through `synth` devices: pointer, keyboard, touchscreen, tablet tool,
 touchpad gestures and switches. Between steps the clients ack and commit
 their configures, so sway's transactions apply as with a live client.
+
+--x11 adds X11 states and sequences (an Xwayland client's windows, see
+X_STATES and X_SEQ); without it the output is what it was before they
+existed. Run those programs with WLFZ_SWAY_XWAYLAND=1.
 
 Output is deterministic for the same arguments. Every `ctl` line is
 checked against the target's ctl policy (`ctl_allowlist.txt` and the hard
@@ -465,6 +469,75 @@ STATES = {
     "border_pixel": (st_border_pixel, False), "single": (st_single, False),
 }
 
+# -- X11 states (--x11): an X client x0 over the hsplit layout or on an
+# empty workspace. p0 is its window: managed in xw_managed, else
+# override-redirect at 100,100 200x150;
+# a "grab" one has no window type, so sway focuses it on map, and it takes
+# the X input focus and grabs the keyboard like dmenu. x0 logs its events
+# (`x11 log`), so results show where keys went.
+
+
+def x_or(s, typ=None, grab=False, ev="key,button,focus,structure"):
+    p = s.p
+    p.o("x11 connect x0", "x11 log x0",
+        f"x11 create x0 p0 root 100 100 200 150 or ev={ev}")
+    if typ:
+        p.o(f"x11 prop p0 _NET_WM_WINDOW_TYPE ATOM 32 a:_NET_WM_WINDOW_TYPE_{typ}")
+    p.o("x11 map p0", "x11 sync x0")
+    if grab:
+        p.o("x11 focus p0 revert=parent", "x11 grab x0 p0 kbd", "x11 sync x0")
+    s.pump()
+
+
+def st_xw_or_grab(s):
+    st_hsplit(s)
+    x_or(s, grab=True)
+
+
+def st_xw_or_grab_empty(s):
+    st_empty_ws(s)
+    x_or(s, grab=True)
+
+
+def st_xw_or_menu(s):
+    st_hsplit(s)
+    x_or(s, typ="POPUP_MENU")
+
+
+def st_xw_managed(s):
+    st_hsplit(s)
+    p = s.p
+    p.o("x11 connect x0", "x11 log x0",
+        "x11 create x0 p0 root 0 0 300 200 ev=key,button,focus,structure,property",
+        "x11 prop p0 WM_NAME STRING 8 s:\"wlfz-x1\"",
+        "x11 prop p0 WM_PROTOCOLS ATOM 32 a:WM_DELETE_WINDOW a:WM_TAKE_FOCUS",
+        "x11 prop p0 WM_HINTS WM_HINTS 32 1 1 0 0 0 0 0 0 0",
+        "x11 map p0", "x11 sync x0", "wait 50", "x11 sync x0")
+    s.pump()
+
+
+def st_xw_locked_or(s):
+    st_xw_or_grab(s)
+    st_lock_on_top(s)
+
+
+def st_lock_on_top(s):
+    p = s.p
+    p.connect("c1")
+    slm = p.g("c1", "slm")
+    out = p.g("c1", "out")
+    p.r(f"{slm}.lock new:lk")
+    p.rt("c1")
+    lock_surface(p, "c1", "lks", "lk", out)
+    s.pump()
+
+
+X_STATES = {
+    "xw_or_grab": (st_xw_or_grab, False), "xw_or_grab_empty": (st_xw_or_grab_empty, False),
+    "xw_or_menu": (st_xw_or_menu, False), "xw_managed": (st_xw_managed, False),
+    "xw_locked_or": (st_xw_locked_or, False),
+}
+
 # ---------------------------------------------------------------- sequences
 # A sequence is a list of steps. A step is a ctl command (with {target}
 # placeholders), "~" (the clients ack and commit), "!destroy wN" (the client
@@ -681,6 +754,35 @@ for dn, (pre, post) in DRAGS.items():
     for mn, mid in MID.items():
         seq(f"mid_{dn}_{mn}", *pre, "~", *mid, "~", *post, "~")
 
+# X11 sequences (--x11): "!x ..." steps are x11 ops of x0 (followed by a
+# sync), on the windows the X states create, "!xsync" reads x0's events
+# (into its log); plain steps are ctl commands.
+X_SEQ = {
+    "x_activate_key": ["!x msg x0 p0 _NET_ACTIVE_WINDOW 1 0 0 0 0", "synth kbd tap KEY_A", "!xsync"],
+    "x_lock_key": ["!lock", "synth kbd tap KEY_A", "!xsync", "~", "synth kbd tap KEY_B", "!xsync"],
+    "x_map_locked_key": ["!lock", "!x create x0 p1 root 300 300 200 150 or ev=key,focus",
+                         "!x map p1", "!x grab x0 p1 kbd", "synth kbd tap KEY_A", "!xsync"],
+    "x_unmap_key": ["!x unmap p0", "synth kbd tap KEY_A", "!xsync", "!x map p0",
+                    "synth kbd tap KEY_B", "!xsync"],
+    "x_ungrab_key": ["!x ungrab x0 kbd", "synth kbd tap KEY_A", "!xsync"],
+    "x_grab_ptr_click": ["!x grab x0 p0 ptr ev=button,motion", "synth ptr move {c1}",
+                         "synth ptr press BTN_LEFT", "synth ptr release BTN_LEFT", "!xsync",
+                         "!x ungrab x0 ptr"],
+    "x_click_or": ["synth ptr move 200 175", "synth ptr press BTN_LEFT",
+                   "synth ptr release BTN_LEFT", "synth kbd tap KEY_A", "!xsync"],
+    "x_warp": ["!x warp x0 p0 10 10", "synth ptr rel 5 5", "synth kbd tap KEY_A", "!xsync"],
+    "x_destroy_grabbed": ["!x destroy p0", "synth kbd tap KEY_A", "!xsync"],
+}
+
+
+def add_x11():
+    """--x11: the X states and sequences join the sweep."""
+    STATES.update(X_STATES)
+    for name, steps in X_SEQ.items():
+        seq(name, *steps)
+    CATS["x11"] = list(X_SEQ)
+
+
 CATS = {
     "click": [k for k in SEQ if k.startswith(("click", "dblclick", "middle", "right", "side", "mod_middle",
                                               "scroll", "hover"))],
@@ -705,10 +807,16 @@ def emit_seq(s, name):
             p.disconnect("c0")
             s.wins = [w for w in s.wins if w[0] != "c0"]
         elif step == "!lock":
+            if "c3" in p.connected:     # two sequences that lock
+                continue
             p.connect("c3")
             slm = p.g("c3", "slm")
             p.r(f"{slm}.lock new:lk3")
             p.rt("c3")
+        elif step == "!xsync":
+            p.o("x11 sync x0")
+        elif step.startswith("!x "):
+            p.o("x11 " + step[3:], "x11 sync x0")
         else:
             cmd = step.format(**s.targets)
             if "c0" not in p.connected and not cmd.startswith(("synth", "seat", "output")):
@@ -745,7 +853,11 @@ def main():
     ap.add_argument("--states")
     ap.add_argument("--seqs")
     ap.add_argument("--no-det", action="store_true")
+    ap.add_argument("--x11", action="store_true",
+                    help="add the X11 states and sequences (run with WLFZ_SWAY_XWAYLAND=1)")
     a = ap.parse_args()
+    if a.x11:
+        add_x11()
     states = a.states.split(",") if a.states else list(STATES)
     seqs = a.seqs.split(",") if a.seqs else list(SEQ)
     for x in states:
@@ -758,6 +870,9 @@ def main():
         os.makedirs(d, exist_ok=True)
         for st in states:
             for q in seqs:
+                # X sequences act on the X states' windows only
+                if q in X_SEQ and st not in X_STATES and not a.seqs:
+                    continue
                 nm = f"{st}__{q}"
                 with open(os.path.join(d, nm + ".wlfz"), "w") as f:
                     f.write(build(nm, st, [q], f"state {st}, sequence {q}"))
@@ -769,7 +884,8 @@ def main():
         cats = list(CATS)
         for i in range(a.random):
             st = rng.choice(states)
-            picks = [rng.choice(CATS[c]) for c in rng.sample(cats, 3)]
+            cs = cats if st in X_STATES else [c for c in cats if c != "x11"]
+            picks = [rng.choice(CATS[c]) for c in rng.sample(cs, 3)]
             picks = [q for q in picks if q in seqs] or [rng.choice(seqs)]
             nm = "r%05d__%s" % (i, st)
             with open(os.path.join(d, nm + ".wlfz"), "w") as f:
