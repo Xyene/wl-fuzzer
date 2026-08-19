@@ -103,6 +103,55 @@ check("mutator_x11_on", n_on > 0)
 check("mutator_x11_off", n_off == 0)
 check("mutator_x11_parseable", parse_ok)
 
+# input=False draws what it drew before input ops existed: the same
+# programs as then (hash recorded from the generator before them)
+import hashlib  # noqa: E402
+texts = []
+for seed in range(300):
+    rng = random.Random(seed)
+    prog = Program.parse("# wlfz v1\nconnect c0\n")
+    g = X11Gen(weight=6)
+    for _ in range(25):
+        g.mutate(prog, rng)
+    texts.append(prog.serialize())
+check("gen_input_off_unchanged",
+      hashlib.sha256("\x00".join(texts).encode()).hexdigest()[:16] == "5a7c9ef53c1e0c53")
+
+# input=True: the input ops appear, parse, and refer to windows that exist
+g = X11Gen(weight=6, input=True)
+used = set()
+ok_parse = ok_refs = ok_masks = True
+for seed in range(300):
+    rng = random.Random(seed)
+    prog = Program.parse("# wlfz v1\nconnect c0\n")
+    for _ in range(25):
+        g.mutate(prog, rng)
+    try:
+        prog = Program.parse(prog.serialize(), strict=True)
+    except Exception:
+        ok_parse = False
+        continue
+    seen = set()
+    for l in prog.lines:
+        if l.kind != "x11":
+            continue
+        f = l.fields
+        used.add(f[0])
+        if f[0] == "create":
+            seen.add(f[2])
+            used.update("ev" for x in f if x.startswith("ev="))
+        elif f[0] in ("grab", "select", "warp") and f[2] not in seen | {"root"}:
+            ok_refs = False
+        elif f[0] == "focus" and len(f) > 2:
+            used.add("revert")
+        if f[0] == "grab" and f[3] == "ptr":
+            ok_masks &= all(x[3:] in ("button", "button,motion", "button,motion,enter")
+                            for x in f if x.startswith("ev="))
+check("gen_input_parses", ok_parse)
+check("gen_input_refs", ok_refs)
+check("gen_input_ptr_masks", ok_masks)
+check("gen_input_ops", {"grab", "ungrab", "select", "warp", "ev", "revert"} <= used)
+
 # the seeds parse
 sd = os.path.join(HERE, "..", "targets", "sway", "seeds-xwl")
 if os.path.isdir(sd):

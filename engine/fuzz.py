@@ -111,7 +111,8 @@ def x11_enabled():
 def make_x11():
     """X11 op source for the mutator, or None (weight 0 or no X server)."""
     w = int(os.environ.get("WLFZ_X11_WEIGHT", "6"))
-    return X11Gen(weight=w) if w > 0 and x11_enabled() else None
+    inp = os.environ.get("WLFZ_X11_INPUT") == "1"
+    return X11Gen(weight=w, input=inp) if w > 0 and x11_enabled() else None
 
 
 def backend_kind(build, mock):
@@ -1566,6 +1567,10 @@ def main():
     r.add_argument("--x11-weight", dest="x11_weight", type=int, default=6,
                    help="mutator weight of x11 ops when the target runs an X server "
                         "(sway: an -xwl build or WLFZ_SWAY_XWAYLAND=1); 0: never")
+    r.add_argument("--x11-input", dest="x11_input", action="store_true",
+                   help="x11 ops also include input: key/pointer event masks, focus "
+                        "with revert modes, keyboard and pointer grabs, pointer warps "
+                        "(off: the x11 ops generated before these existed)")
     r.set_defaults(func=cmd_run)
 
     t = sub.add_parser("triage")
@@ -1603,6 +1608,7 @@ def main():
     os.environ["WLFZ_CTL_WEIGHT"] = str(getattr(args, "ctl_weight", 4))
     os.environ["WLFZ_CTL_GEN_RATIO"] = str(getattr(args, "ctl_gen_ratio", 0.0))
     os.environ["WLFZ_X11_WEIGHT"] = str(getattr(args, "x11_weight", 6))
+    os.environ["WLFZ_X11_INPUT"] = "1" if getattr(args, "x11_input", False) else "0"
     args.func(args)
 
 

@@ -305,6 +305,13 @@ Off by default. It is on for `*-xwl` builds (`build.json` has
   `WL_SURFACE_SERIAL`), configure requests, focus, reparenting and
   selections. Values are what an X client can send: X11's own CARD16 and
   INT16 ranges, mostly ordinary ones.
+- `--x11-input` (off by default; without it the generated x11 ops are
+  the same as before it existed) adds what X clients do with input: key
+  and pointer event masks, `focus` with each revert mode, keyboard and
+  pointer grabs (also on the root, as dmenu does), `ungrab`, `select` and
+  pointer `warp`, and override-redirect menus without a window type that
+  take the focus and grab the keyboard. Keys and clicks come from the
+  `synth` ctl commands of `-input` builds.
 
 `tests/test_xwl_live.py seeds|kill|planted` checks the seeds (each has a
 positive check: `[criteria] mark` ctl commands that must match or fail,
