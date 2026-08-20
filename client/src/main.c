@@ -1,4 +1,4 @@
-/* wlfz-client [--result FILE] [--trace] PROGRAM.wlfz [PROGRAM2.wlfz ...] */
+/* wlfz-client [--result FILE] [--trace] [--checkpoint] PROGRAM.wlfz [PROGRAM2.wlfz ...] */
 #define _GNU_SOURCE
 #include <libgen.h>
 #include <limits.h>
@@ -24,7 +24,7 @@ const char *__lsan_default_suppressions(void)
 static void usage(void)
 {
 	fprintf(stderr, "usage: wlfz-client [--result FILE] [--trace] [--ctl-policy FILE] "
-		"PROGRAM.wlfz [PROGRAM2.wlfz ...]\n");
+		"[--checkpoint] PROGRAM.wlfz [PROGRAM2.wlfz ...]\n");
 	exit(EXIT_PARSE);
 }
 
@@ -60,6 +60,8 @@ int main(int argc, char **argv)
 		const char *a = argv[first];
 		if (!strcmp(a, "--trace")) {
 			o.trace = true;
+		} else if (!strcmp(a, "--checkpoint")) {
+			o.checkpoint = true;
 		} else if (!strcmp(a, "--result")) {
 			if (++first >= argc)
 				usage();

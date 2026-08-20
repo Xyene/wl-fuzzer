@@ -1958,6 +1958,32 @@ static void write_result(struct ctx *x, const struct program *p, FILE *out)
 	jb_free(&b);
 }
 
+/* the caller's time to check, not counted against the program */
+#define CHECKPOINT_MS 30000
+
+static void checkpoint_wait(void)
+{
+	static const char line[] = "wlfz-checkpoint\n";
+	unsigned left = alarm(0);
+	struct pollfd pfd = {.fd = STDIN_FILENO, .events = POLLIN};
+	char buf[64];
+	/* a late answer to an earlier checkpoint that timed out */
+	while (poll(&pfd, 1, 0) > 0 && read(STDIN_FILENO, buf, sizeof buf) > 0)
+		;
+	if (write(STDOUT_FILENO, line, sizeof line - 1) == (ssize_t)(sizeof line - 1)) {
+		int64_t end = now_ms() + CHECKPOINT_MS;
+		int r;
+		do
+			r = poll(&pfd, 1, (int)(end - now_ms() > 0 ? end - now_ms() : 0));
+		while (r < 0 && errno == EINTR);
+		if (r > 0) {
+			ssize_t n = read(STDIN_FILENO, buf, sizeof buf);
+			(void)n;
+		}
+	}
+	alarm(left ? left : 1);
+}
+
 int run_program(const struct program *p, const struct run_opts *ro)
 {
 	struct ctx *x = xcalloc(1, sizeof *x);
@@ -2039,6 +2065,12 @@ int run_program(const struct program *p, const struct run_opts *ro)
 		if (x->timed_out)
 			x->cur_op = p->nops;
 	}
+	/* --checkpoint: with every window of the program still mapped and the
+	 * server synced, let the caller look at the compositor's state before
+	 * we hang up: write a line to stdout and wait for any input on stdin
+	 * (or EOF, or CHECKPOINT_MS) */
+	if (ro->checkpoint && !x->timed_out && !x->connect_failed)
+		checkpoint_wait();
 	/* a slow program (many waits/timeouts) is not a compositor hang: if a
 	 * fresh connection still gets a sync reply, report timeout but exit 0 */
 	if (x->timed_out && compositor_alive(x, 1000, false) == 1)

@@ -51,6 +51,13 @@
    `ops_executed` 0, and `ops_total` set to the number of ops parsed
    before the error. Later programs still run, and the exit code is 2 unless
    a 3, 4 or 5 happens. More than 4096 ops is a parse error.
+7. **`--checkpoint` pauses each program before it hangs up.** After the
+   final sync, with every window still mapped, the client writes
+   `wlfz-checkpoint` and a newline to stdout and waits for any input on
+   stdin (or EOF, at most 30 s; the wait isn't counted against the 5 s
+   budget). The engine and `repro.py --state-checks` read the
+   compositor's state there. A program that timed out or failed to
+   connect gets no checkpoint.
 
 Additions (all backwards compatible):
 
