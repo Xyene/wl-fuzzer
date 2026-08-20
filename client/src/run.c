@@ -28,6 +28,14 @@ extern const struct wl_interface wlfz_wl_registry_interface;
 /* implicit syncs (disconnect / program end); raw garbage often desyncs the
  * stream for good, so tainted clients only get a short grace period */
 #define IMPLICIT_SYNC_MS(c) ((c)->tainted ? 250 : ROUNDTRIP_TIMEOUT_MS)
+/* state checkpoints (target_checkpoint): one before the first op, at
+ * most STATE_CHECKPOINTS_MAX spread evenly over the program's sync points
+ * (ctl and roundtrip ops that ran), and a final one; each may take
+ * STATE_CHECKPOINT_MS, cut to the program's deadline, and is skipped
+ * when less than STATE_CHECKPOINT_MIN_MS is left */
+#define STATE_CHECKPOINTS_MAX 12
+#define STATE_CHECKPOINT_MS 250
+#define STATE_CHECKPOINT_MIN_MS 50
 
 struct evrec {
 	uint64_t seq, consumed; /* for $ev! */
@@ -105,6 +113,7 @@ struct ctx {
 	bool degraded_cur;
 	struct jbuf skipped, degraded, perrs, cdead, ctlfail;
 	int nskipped, ndegraded, nperrs, ncdead, nctlfail;
+	int cp_stride, nsync;  /* checkpoint after every cp_stride-th sync point */
 };
 
 static struct client *log_client;
@@ -1812,6 +1821,15 @@ static int op_dispatch(struct ctx *x, const struct op *op)
 	return x->timed_out ? 2 : 0;
 }
 
+static void state_checkpoint(struct ctx *x, int op)
+{
+	int64_t now = now_ms(), end = now + STATE_CHECKPOINT_MS;
+	if (end > x->deadline)
+		end = x->deadline;
+	if (end - now >= STATE_CHECKPOINT_MIN_MS)
+		target_checkpoint(op, end);
+}
+
 static int op_ctl(struct ctx *x, const struct op *op)
 {
 	const char *why = NULL;
@@ -2000,6 +2018,12 @@ int run_program(const struct program *p, const struct run_opts *ro)
 	jb_init(&x->ctlfail);
 	target_program_begin();
 	x11_program_begin();
+	{
+		int nsync = 0;
+		for (int i = 0; i < p->nops; i++)
+			nsync += p->ops[i].kind == OP_CTL || p->ops[i].kind == OP_ROUNDTRIP;
+		x->cp_stride = nsync / STATE_CHECKPOINTS_MAX + 1;
+	}
 
 	/* async-signal-safe fallback if something blocks unexpectedly */
 	{
@@ -2021,6 +2045,7 @@ int run_program(const struct program *p, const struct run_opts *ro)
 	alarm(PROGRAM_TIMEOUT_MS / 1000 + 2);
 
 	trace("=== program %s (%d ops)\n", p->path, p->nops);
+	state_checkpoint(x, -1);
 	for (int i = 0; i < p->nops && !p->error; i++) {
 		const struct op *op = &p->ops[i];
 		x->cur_op = i;
@@ -2045,6 +2070,9 @@ int run_program(const struct program *p, const struct run_opts *ro)
 		}
 		if (r != 1 && !x->connect_failed)
 			x->ops_executed++;
+		if (r == 0 && (op->kind == OP_CTL || op->kind == OP_ROUNDTRIP) &&
+		    ++x->nsync % x->cp_stride == 0)
+			state_checkpoint(x, i);
 		if (x->degraded_cur && r != 1)
 			jb_fmt(&x->degraded, "%s%d", x->ndegraded++ ? ", " : "", i);
 		if (r == 2 || x->connect_failed || x->timed_out)
@@ -2064,6 +2092,8 @@ int run_program(const struct program *p, const struct run_opts *ro)
 		}
 		if (x->timed_out)
 			x->cur_op = p->nops;
+		else
+			state_checkpoint(x, p->nops);
 	}
 	/* --checkpoint: with every window of the program still mapped and the
 	 * server synced, let the caller look at the compositor's state before

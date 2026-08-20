@@ -9,8 +9,9 @@
  * without the policy:
  *   policy    (target_init, target_ctl_allowed): which commands the fuzzer
  *             may send at all. Client only.
- *   transport (target_program_*, target_ctl): deliver one command. Must
- *             depend on libc only; wlfz2c.py inlines it into reproducers.
+ *   transport (target_program_*, target_ctl, target_checkpoint): deliver
+ *             one command. Must depend on libc only; wlfz2c.py inlines it
+ *             into reproducers.
  */
 #ifndef WLFZ_TARGET_H
 #define WLFZ_TARGET_H
@@ -43,5 +44,11 @@ void target_program_end(void);
  * (CLOCK_MONOTONIC milliseconds) */
 enum ctl_result target_ctl(const char *cmd, size_t len, int64_t deadline_ms,
 			   const char **why);
+/* transport: record the compositor's state after op index `op` (-1: before
+ * the first op; the program's op count: the final checkpoint, taken while
+ * its clients are still connected), for the engine's --state-feedback. A no-op unless the target
+ * supports it and the engine asked for it (sway: $WLFZ_STATE_OUT); it must
+ * never change the program's results. */
+void target_checkpoint(int op, int64_t deadline_ms);
 
 #endif
