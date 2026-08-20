@@ -4,7 +4,7 @@
 Subcommands:
     run       multi-worker coverage-guided campaign
     triage    re-confirm + dedupe + minimize everything in out/<c>/crashes
-    minimize  minimize a single crash dir
+    minimize  minimize a single crash dir (or state/ dir)
     cmin      corpus minimization (keep a set preserving edge-bucket coverage)
 
 The compositor is chosen with --target/--build/--root/--compositor (see
@@ -287,9 +287,11 @@ class Shared:
 class Worker:
     def __init__(self, wid, build, out, shared, seeds, coverage, restart_n,
                  last_k, mock, run_until, rng_seed=1234, ubsan_nonfatal=False,
-                 config_variants=False):
+                 config_variants=False, state_checks=None, exit_reports=False):
         self.wid = wid
         self.config_variants = config_variants
+        self.state_checks = state_checks
+        self.exit_reports = exit_reports
         self.build = build
         self.out = out
         self.sh = shared
@@ -337,6 +339,17 @@ class Worker:
         self.rq = ReqStats()
         self._rq_path = os.path.join(self.work, "reqstats.json")
         self._last_periodic = time.time()
+        # state checks (--state-checks: the target's check names, None: off)
+        # and exit reports (ASan output while the compositor exits on a
+        # restart, --exit-reports)
+        self.state_checks = getattr(self, "state_checks", None)
+        self.exit_reports = getattr(self, "exit_reports", False)
+        self.state_dir = os.path.join(self.out, "state")
+        self._state_prev = set()       # post-program violations of the last case
+        self._cp_viol = []             # checkpoint violations of the last exec
+        self._cp_state = None          # the state they were seen in
+        self._fuzz_boot = False        # the instance is a fuzzing one (not a re-run)
+        self._boots = 0
 
     def novel(self, bucketed):
         """Return new bucket bits as an int (0 if nothing new)."""
@@ -466,7 +479,15 @@ class Worker:
 
     def boot(self, calibrate=True):
         if self.bk is not None:
-            self.bk.stop()
+            # a fuzzing instance stopped on a restart: did it crash while
+            # exiting? (re-run instances are checked by reproduces)
+            ex = self.bk.stop(collect_exit=self.exit_reports and self._fuzz_boot)
+            self._fuzz_boot = False
+            if ex:
+                self.record_exit(list(self.history), ex)
+                self.bk.stop()
+        self._fuzz_boot = calibrate
+        self._state_prev = set()
         # calibrate=True is a fuzzing boot; the others re-run a finding
         if calibrate and self.config_variants:
             self.pick_variant()
@@ -478,6 +499,7 @@ class Worker:
         self.coverage = getattr(self.bk, "coverage", self.coverage)
         self.history = []
         self.cases_since_start = 0
+        self._boots += 1
         # calibration is only for the fuzzing loop; confirmation/minimize boots
         # must match exactly what run.sh does (a plain cold boot).
         if calibrate and self.coverage:
@@ -541,7 +563,10 @@ class Worker:
         res_path = os.path.join(self.work, "cur.jsonl")
         if self.coverage:
             self.bk.cov_reset()
-        rc, results = self.bk.run_client([path], res_path, timeout=8)
+        self._cp_viol, self._cp_state = [], None
+        rc, results = self.bk.run_client([path], res_path, timeout=8,
+                                         on_checkpoint=self._checkpoint
+                                         if self.state_checks else None)
         state = self.bk.settle()
         raw = self.bk.cov_read() if self.coverage else cov.ZERO
         status = self.bk.status()
@@ -558,6 +583,17 @@ class Worker:
                       if isinstance(e, list) and e and isinstance(e[0], int) and e[0] < nt)
             self.bump(ops=nt, skips=nsk)   # every exec: skips/ops is the skip ratio
         return bucketed, rc, state, status, results
+
+    def _checkpoint(self, _i):
+        """The program's windows are still up: check the state, without
+        crediting the IPC requests' coverage to the program."""
+        snap = self.bk.cov_read() if self.coverage else None
+        v = self.bk.state_check("checkpoint", self.state_checks)
+        if v:
+            self._cp_viol = v
+            self._cp_state = self.bk.last_state()
+        if snap is not None:
+            self.bk.cov_restore(snap)
 
     def run(self):
         signal.signal(signal.SIGTERM, lambda *a: self.sh.stop.set())
@@ -608,6 +644,8 @@ class Worker:
             n = self.novel(bucketed)
             if n:
                 self.commit_cov(bucketed)
+        if self.state_checks:
+            self.check_state(prog, self._cp_viol, self._cp_state)
         # seeds are always kept, regardless of coverage novelty
         self.save_corpus(prog, "seed%d" % i)
 
@@ -647,11 +685,33 @@ class Worker:
             self.handle_finding(prog, rc, state, status)
             self.boot()
             return
+        cp_viol, cp_state = self._cp_viol, self._cp_state
+        boots = self._boots
         # coverage novelty with one-reproduction confirmation
         if bucketed is not None:
             new = self.novel(bucketed)
             if new:
                 self.confirm_and_keep(prog, bucketed)
+        # (not when the re-run ended this instance: the state is a new one's)
+        if self.state_checks and self._boots == boots:
+            self.check_state(prog, cp_viol, cp_state)
+
+    def check_state(self, prog, cp_viol, cp_state):
+        """State violations after the case (clients gone) and at its
+        checkpoint, less those already there after the previous case:
+        a state left by an earlier case is not this one's finding."""
+        post = self.bk.state_check("post", self.state_checks)
+        post_state = self.bk.last_state() if post else None
+        prev, self._state_prev = self._state_prev, set(post)
+        new = [(v, cp_state) for v in cp_viol if v not in prev] + \
+            [(v, post_state) for v in post if v not in prev and v not in cp_viol]
+        self.bump(state_violations=len(new))
+        rebooted = False
+        history = list(self.history)    # confirming one re-boots
+        for v, st in new:
+            rebooted = bool(self.record_state(prog, v, st, history)) or rebooted
+        if rebooted:
+            self.boot()
 
     def confirm_and_keep(self, prog, bucketed1):
         # re-run once; keep only bits novel in BOTH runs, but retire all seen bits
@@ -783,7 +843,31 @@ class Worker:
             return False, None
         return state == "hang" or rc == 5, status
 
-    def record_crash(self, prog, status):
+    def record_state(self, prog, violation, snap, history=None):
+        """A state violation as a finding under state/, bucketed, confirmed
+        and minimized like a crash. Returns True if instances were re-run
+        (the fuzzing instance is gone)."""
+        sig = "state|" + violation
+        report = "state violation: %s\n\nstate (GET_TREE, GET_WORKSPACES, GET_SEATS):\n%s\n" % (
+            violation, json.dumps(snap, indent=1, sort_keys=True)[:1 << 20])
+        return self.record_crash(prog, {"kind": "state", "stack_sig": sig, "summary": violation,
+                                        "report": report, "log_tail": ""}, history=history)
+
+    def record_exit(self, history, status):
+        """An ASan report written while the compositor exited on a restart.
+        Confirmed on a cold boot with the last programs, then with all of
+        them; never minimized here (every trial replays the history)."""
+        if not history:
+            return
+        st = dict(status)
+        st["kind"] = "exit"
+        # no stack: the summary, as sig_hash_of does for crashes
+        st["stack_sig"] = "exit|" + (status.get("stack_sig") or status.get("summary") or "")
+        st["summary"] = "at exit: %s" % status.get("summary")
+        self.record_crash(history[-1], st, history=history, minimize=False)
+
+    def record_crash(self, prog, status, history=None, minimize=True):
+        kind = status.get("kind")
         sig = status.get("stack_sig") or ""
         sig_hash = sig_hash_of(sig, status.get("summary", "nosig"))
         # dedupe by stack_sig. A *confirmed* sig is final. An *unconfirmed* sig
@@ -799,11 +883,12 @@ class Worker:
             self.sh.seen_sigs[sig_hash] = attempts + 1
             first_time = (attempts == 0)
         if first_time:
-            self.sh.bump(crashes=1)
-        os.makedirs(self.crash_dir, exist_ok=True)
-        d = os.path.join(self.crash_dir, sig_hash)
+            self.sh.bump(**{"state" if kind == "state" else "crashes": 1})
+        cdir = self.state_dir if kind == "state" else self.crash_dir
+        os.makedirs(cdir, exist_ok=True)
+        d = os.path.join(cdir, sig_hash)
         os.makedirs(os.path.join(d, "programs"), exist_ok=True)
-        history = list(self.history)
+        history = list(self.history if history is None else history)
         target = sig
         # keep the original, un-minimized context (full history since the compositor
         # start, crashing case last) under orig/ before anything is reduced
@@ -824,6 +909,8 @@ class Worker:
                 "ubsan_nonfatal": bool(self.ubsan_nonfatal),
                 "exit_code": status.get("exit_code"), "signal": status.get("signal"),
             }
+            if kind == "state":
+                repro["state_checks"] = self.state_checks or "all"
             with open(os.path.join(d, "repro.json"), "w") as f:
                 json.dump(repro, f, indent=2)
             with open(os.path.join(d, "report.txt"), "w") as f:
@@ -831,7 +918,7 @@ class Worker:
                         "\n--- log tail ---\n%s\n" % (
                             sig, status.get("kind"), confirmed, minimized,
                             status.get("report", ""), status.get("log_tail", "")))
-            self._write_run_sh(d, len(progs), spec)
+            self._write_run_sh(d, len(progs), spec, kind=kind)
             self._write_variant(d, spec.variant)
 
         # 1) Persist IMMEDIATELY on detection so a late/killed worker never
@@ -840,9 +927,12 @@ class Worker:
         # 2) Confirm on a cold boot (case alone, then last-K), then minimize.
         repro_progs = self.confirm(prog, history, target)
         if repro_progs is None:
-            return   # unconfirmed; step-1 artifact (full ordered history) stands
+            return True   # unconfirmed; step-1 artifact (full ordered history) stands
         with self.sh.vlock:
             self.sh.seen_sigs[sig_hash] = "confirmed"
+        if not minimize:
+            write_meta(repro_progs, confirmed=True)
+            return True
         budget = min(180.0, max(20.0, (self.run_until - time.time())))
         try:
             minimized = self.minimize_programs(repro_progs, target,
@@ -853,6 +943,7 @@ class Worker:
         if not minimized or not self.reproduces(minimized, target):
             minimized = repro_progs
         write_meta(minimized, confirmed=True, minimized=True)
+        return True
 
     def _write_programs(self, d, progs, sub="programs"):
         pd = os.path.join(d, sub)
@@ -879,10 +970,14 @@ class Worker:
         except Exception:
             pass
 
-    def _write_run_sh(self, d, nprogs, spec=None):
+    def _write_run_sh(self, d, nprogs, spec=None, kind=None):
         spec = spec or self.spec()
         progs = " ".join("programs/%03d.wlfz" % i for i in range(nprogs))
         flag = " --ubsan-nonfatal" if getattr(self, "ubsan_nonfatal", False) else ""
+        if kind == "state":
+            flag += " --state-checks %s" % shlex.quote(self.state_checks or "all")
+        elif kind == "exit":
+            flag += " --exit-report"
         sh = ("#!/bin/bash\n# Reproduce via the harness. Run from this crash dir.\n"
               "cd \"$(dirname \"$0\")\"\n"
               "exec python3 %s %s%s --json repro_out.json %s\n" % (
@@ -895,17 +990,27 @@ class Worker:
 
     # confirm on a cold boot: case alone, then last-K history
     def confirm(self, prog, history, target_sig):
-        if self.reproduces([prog], target_sig):
+        if prog is not None and self.reproduces([prog], target_sig):
             return [prog]
         lastk = history[-self.last_k:]
         if lastk and self.reproduces(lastk, target_sig):
             return lastk
+        # a crash at exit can need the state of every program
+        if target_sig.startswith("exit|") and len(history) > len(lastk) and \
+                self.reproduces(history, target_sig):
+            return history
         return None
 
     def reproduces(self, progs, target_sig, deadline=None):
         """Boot a fresh instance, run progs in order, check crash matches sig."""
         if deadline is not None and time.time() > deadline:
             raise _Deadline()
+        # a state violation (state|V) is seen at a checkpoint or after the
+        # programs; an exit report (exit|SIG) when the compositor is stopped
+        mode = target_sig.split("|", 1)[0] if target_sig.startswith(("state|", "exit|")) \
+            else "crash"
+        checks = self.state_checks or "all"
+        seen = set()
         try:
             self.boot(calibrate=False)
             paths = []
@@ -915,10 +1020,23 @@ class Worker:
                     f.write(p.serialize())
                 paths.append(pp)
             rp = os.path.join(self.work, "rep.jsonl")
-            rc, _ = self.bk.run_client(paths, rp, timeout=12)
+            cb = (lambda _i: seen.update(self.bk.state_check("checkpoint", checks))) \
+                if mode == "state" else None
+            rc, _ = self.bk.run_client(paths, rp, timeout=12 + len(paths) // 4,
+                                       on_checkpoint=cb)
             state = self.bk.settle()
             status = self.bk.status()
+            if mode == "state" and not status and state == "ok":
+                seen.update(self.bk.state_check("post", checks))
+            if mode == "exit" and not status and state == "ok":
+                ex = self.bk.stop(collect_exit=True)
+                return bool(ex) and "exit|" + (ex.get("stack_sig") or ex.get("summary") or "") \
+                    == target_sig
         except Exception:
+            return False
+        if mode == "state":
+            return not status and state == "ok" and target_sig[len("state|"):] in seen
+        if mode == "exit":
             return False
         if not status:
             return False
@@ -998,6 +1116,14 @@ def cmd_run(args):
         os.makedirs(os.path.join(out, "ubsan"), exist_ok=True)
     if args.rng_seed is None:
         args.rng_seed = int.from_bytes(os.urandom(4), "little") & 0x7fffffff
+    if args.state_checks != "none":
+        fn = getattr(targets.load(current_spec().target), "state_check_names", None)
+        try:
+            if fn:
+                fn(args.state_checks)
+        except ValueError as e:
+            sys.stderr.write("[engine] --state-checks: %s\n" % e)
+            sys.exit(2)
     if args.config_variants:
         if current_spec().variant:
             sys.stderr.write("[engine] --config-variants and --variant exclude each other\n")
@@ -1034,7 +1160,9 @@ def cmd_run(args):
         w = Worker(wid, args.build, out, shared, args.seeds, not args.no_cov,
                    args.restart_n, args.last_k, args.mock, run_until,
                    rng_seed=args.rng_seed, ubsan_nonfatal=args.ubsan_nonfatal,
-                   config_variants=args.config_variants)
+                   config_variants=args.config_variants,
+                   state_checks=None if args.state_checks == "none" else args.state_checks,
+                   exit_reports=args.exit_reports)
         p = mp.Process(target=w.run, name="w%d" % wid)
         p.start()
         procs.append(p)
@@ -1068,13 +1196,13 @@ def cmd_run(args):
         write_periodic(out, shared, workers)
         # stamp final occurrence counts into each crash dir's (and each
         # stack-keyed hang dir's) repro.json
-        for sub in ("crashes", "hangs"):
+        for sub in ("crashes", "hangs", "state"):
             cdir = os.path.join(out, sub)
             if not os.path.isdir(cdir):
                 continue
             for name in os.listdir(cdir):
                 rj = os.path.join(cdir, name, "repro.json")
-                if os.path.exists(rj) and (sub == "crashes" or name in shared.hits):
+                if os.path.exists(rj) and (sub != "hangs" or name in shared.hits):
                     try:
                         r = json.load(open(rj))
                         r["hits"] = shared.hits.get(name, 1)
@@ -1090,7 +1218,8 @@ def cmd_run(args):
                       "known_hits": sum(v for k, v in dict(shared.hits).items()
                                         if shared.seen_sigs.get(k) == "confirmed"
                                         and not os.path.isdir(os.path.join(out, "crashes", k))
-                                        and not os.path.isdir(os.path.join(out, "hangs", k))),
+                                        and not os.path.isdir(os.path.join(out, "hangs", k))
+                                        and not os.path.isdir(os.path.join(out, "state", k))),
                       "rng_seed": args.rng_seed}, indent=2))
     if died:
         sys.stderr.write("[engine] %d worker(s) died with an exception\n" % died)
@@ -1109,6 +1238,8 @@ def write_stats(path, shared, workers, args, final=False):
         "edge_bucket_bits": c.get("edges", 0),    # total bucket-bits retired
         "corpus": c.get("corpus", 0),
         "crashes": c.get("crashes", 0), "hangs": c.get("hangs", 0),
+        "state": c.get("state", 0), "state_violations": c.get("state_violations", 0),
+        "state_checks": getattr(args, "state_checks", None),
         "skips": c.get("skips", 0), "parse_errs": c.get("parse_errs", 0),
         "per_boot_fallback": c.get("per_boot_fallback", 0),
         "ops": c.get("ops", 0),
@@ -1252,6 +1383,8 @@ def cmd_minimize(args):
     nonfatal = bool(args.ubsan_nonfatal or repro.get("ubsan_nonfatal"))
     w = _solo_worker(build, os.path.dirname(os.path.dirname(cdir)) or cdir, shared,
                      ubsan_nonfatal=nonfatal)
+    # a state bucket (kind state, stack_sig state|V) re-runs its checks
+    w.state_checks = repro.get("state_checks")
     if not w.reproduces(progs, sig):
         print("does not reproduce; aborting minimize")
         w.bk.stop()
@@ -1261,7 +1394,7 @@ def cmd_minimize(args):
     repro["programs"] = ["programs/%03d.wlfz" % i for i in range(len(mini))]
     repro["minimized"] = True
     json.dump(repro, open(os.path.join(cdir, "repro.json"), "w"), indent=2)
-    w._write_run_sh(cdir, len(mini))
+    w._write_run_sh(cdir, len(mini), kind=repro.get("kind"))
     print("minimized to %d programs" % len(mini))
     w.bk.stop()
 
@@ -1334,7 +1467,7 @@ def _solo_worker(build, out, shared, ubsan_nonfatal=False):
 # cmin subcommand: corpus minimization preserving edge-bucket coverage
 # =========================================================================
 
-CMIN_SKIP_DIRS = {"findings", "crashes", "hangs", "ubsan", "orig", "triage_tmp"}
+CMIN_SKIP_DIRS = {"findings", "crashes", "hangs", "state", "ubsan", "orig", "triage_tmp"}
 
 
 def _cmin_inputs(dirs):
@@ -1567,6 +1700,15 @@ def main():
     r.add_argument("--x11-weight", dest="x11_weight", type=int, default=6,
                    help="mutator weight of x11 ops when the target runs an X server "
                         "(sway: an -xwl build or WLFZ_SWAY_XWAYLAND=1); 0: never")
+    r.add_argument("--state-checks", dest="state_checks", default="default",
+                   help="state invariants to check at the end of each case and after "
+                        "it, as findings under <out>/state/: the target's names "
+                        "(sway: targets/sway/statecheck.py), comma-separated, or "
+                        "default, all, none")
+    r.add_argument("--no-exit-reports", dest="exit_reports", action="store_false",
+                   help="don't classify what the compositor's sanitizers write while it "
+                        "exits on a restart (default: findings under <out>/crashes/, "
+                        "kind exit)")
     r.add_argument("--x11-input", dest="x11_input", action="store_true",
                    help="x11 ops also include input: key/pointer event masks, focus "
                         "with revert modes, keyboard and pointer grabs, pointer warps "

@@ -22,6 +22,7 @@ import struct
 
 from harness import classify
 from harness.instance import Instance
+from targets.sway import statecheck
 from targets.sway import variants
 from targets.sway import xwl
 
@@ -252,3 +253,13 @@ class SwayInstance(Instance):
     def ipc(self, msg_type, payload=b"", timeout=2.0):
         """Raw IPC request -> parsed JSON reply (or None)."""
         return ipc_request(self._env["SWAYSOCK"], msg_type, payload, timeout)
+
+    def state_check(self, phase="post", checks=None):
+        """Violated state invariants (statecheck.py) as sorted strings; []
+        if sway doesn't answer (a hang is the harness's to report).
+        `checks`: a --state-checks value (default: statecheck.DEFAULT)."""
+        snap = statecheck.snapshot(self.ipc)
+        self.last_state = snap
+        if snap is None:
+            return []
+        return statecheck.check(snap, phase, statecheck.names(checks))

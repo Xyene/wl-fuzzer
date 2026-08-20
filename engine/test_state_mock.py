@@ -1,0 +1,104 @@
+#!/usr/bin/env python3
+"""State checks and exit reports in the engine loop, on the MockBackend:
+a lasting violation (WLFZ_MOCK_STATE) and one seen only at the checkpoint
+(WLFZ_MOCK_CPSTATE) become confirmed, minimized buckets under state/; an
+ASan report at exit (WLFZ_MOCK_EXIT) becomes a confirmed crash bucket of
+kind exit; --state-checks none and --no-exit-reports turn them off."""
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+FAIL = 0
+
+
+def check(n, c, detail=""):
+    global FAIL
+    print(("ok   " if c else "FAIL ") + n + ("" if c else "  %s" % detail))
+    if not c:
+        FAIL += 1
+
+
+def prog(marker, tag):
+    lines = ["# wlfz v1", "connect c0", "bind c0 comp wl_compositor 6"]
+    for i in range(12):
+        lines.append("req comp.create_surface new:s%s_%d" % (tag, i))
+    lines.append('ctl "%s"' % marker)
+    lines.append("roundtrip c0")
+    return "\n".join(lines) + "\n"
+
+
+def campaign(extra):
+    tmp = tempfile.mkdtemp(prefix="wlfz-state-")
+    seeds = os.path.join(tmp, "seeds")
+    os.makedirs(seeds)
+    for name, marker in (("st", "WLFZ_MOCK_STATE1"), ("cp", "WLFZ_MOCK_CPSTATE2"),
+                         ("ex", "WLFZ_MOCK_EXIT3")):
+        with open(os.path.join(seeds, name + ".wlfz"), "w") as f:
+            f.write(prog(marker, name))
+    out = os.path.join(tmp, "out")
+    cmd = [sys.executable, "-I", os.path.join(HERE, "fuzz.py"), "run",
+           "--build", "mock", "--mock", "--workers", "1", "--duration", "15",
+           "--seeds", seeds, "--out", out, "--restart-n", "20"] + extra
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    sys.stderr.write(r.stderr[-1500:])
+
+    def load(sub):
+        d = os.path.join(out, sub)
+        res = {}
+        for name in os.listdir(d) if os.path.isdir(d) else []:
+            rj = os.path.join(d, name, "repro.json")
+            if os.path.exists(rj):
+                res[name] = (os.path.join(d, name), json.load(open(rj)))
+        return res
+    st = json.load(open(os.path.join(out, "stats.json")))
+    return tmp, load("state"), load("crashes"), st
+
+
+tmp, state, crashes, stats = campaign([])
+check("no_worker_died", stats.get("workers_died") == 0, stats.get("workers_died"))
+sigs = {r["stack_sig"]: (d, r) for d, r in state.values()}
+check("state_lasting_bucket", "state|tree:mock1(state)" in sigs, list(sigs))
+check("state_checkpoint_bucket", "state|tree:mock2(cpstate)" in sigs, list(sigs))
+for sig in ("state|tree:mock1(state)", "state|tree:mock2(cpstate)"):
+    if sig not in sigs:
+        continue
+    d, r = sigs[sig]
+    check(sig + " confirmed", r.get("confirmed") is True, r)
+    check(sig + " kind", r.get("kind") == "state", r.get("kind"))
+    progs = [os.path.join(d, p) for p in r["programs"]]
+    nops = sum(1 for p in progs for ln in open(p)
+               if ln.strip() and not ln.strip().startswith("#"))
+    check(sig + " minimized", r.get("minimized") is True and nops <= 2, nops)
+    run_sh = open(os.path.join(d, "run.sh")).read()
+    check(sig + " run.sh checks", "--state-checks" in run_sh, run_sh)
+    check(sig + " report", "state violation: " + sig[6:] in
+          open(os.path.join(d, "report.txt")).read())
+# the lasting violation stays on the instance: later cases don't re-report
+# it, so its bucket isn't hit by every case of the boot
+if "state|tree:mock1(state)" in sigs:
+    hits = sigs["state|tree:mock1(state)"][1].get("hits", 0)
+    check("state_lasting_not_per_case", 0 < hits < stats["execs"] / 2,
+          (hits, stats["execs"]))
+ex = [(d, r) for d, r in crashes.values() if r.get("kind") == "exit"]
+check("exit_bucket", len(ex) == 1, [r.get("stack_sig") for _d, r in crashes.values()])
+if ex:
+    d, r = ex[0]
+    check("exit_sig", r["stack_sig"] == "exit|mock_teardown3|main", r["stack_sig"])
+    check("exit_confirmed", r.get("confirmed") is True, r)
+    check("exit_run_sh", "--exit-report" in open(os.path.join(d, "run.sh")).read())
+check("stats_state", stats.get("state", 0) >= 2 and stats.get("state_violations", 0) >= 2,
+      stats)
+shutil.rmtree(tmp, ignore_errors=True)
+
+tmp, state, crashes, stats = campaign(["--state-checks", "none", "--no-exit-reports"])
+check("off_no_worker_died", stats.get("workers_died") == 0, stats.get("workers_died"))
+check("off_no_state", not state, list(state))
+check("off_no_exit", not [r for _d, r in crashes.values() if r.get("kind") == "exit"])
+shutil.rmtree(tmp, ignore_errors=True)
+
+print("\nFAILS:", FAIL)
+sys.exit(1 if FAIL else 0)

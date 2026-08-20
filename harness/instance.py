@@ -152,6 +152,10 @@ class Instance:
         self.start_time = None
         self.startup_s = None
         self._ub_offs = {}       # file name -> bytes already scanned (per boot)
+        # collect_exit: stop() classifies an ASan report the compositor
+        # writes while it exits (teardown use-after-free) into exit_status
+        self.collect_exit = False
+        self.exit_status = None
 
     # -- target hooks ------------------------------------------------------
     def argv(self):
@@ -251,6 +255,11 @@ class Instance:
 
     def stop(self):
         self._stopping = True
+        self.exit_status = None
+        # only a compositor that was running normally until now; a crash or
+        # a hang is status()'s
+        was_alive = self.proc is not None and self.proc.poll() is None and \
+            not self._hang and self._status is None
         if self.proc is not None and self.proc.poll() is None:
             try:
                 os.killpg(self.proc.pid, signal.SIGTERM)
@@ -273,6 +282,8 @@ class Instance:
         if self._log_f:
             self._log_f.close()
             self._log_f = None
+        if was_alive and self.collect_exit and self.dir:
+            self.exit_status = self._exit_status()
         if self._cov_mm is not None:
             self._cov_mm.close()
             self._cov_mm = None
@@ -284,6 +295,21 @@ class Instance:
             self._cov_path = None
         if self.dir and not self.keep_dir:
             shutil.rmtree(self.dir, ignore_errors=True)
+
+    def _exit_status(self):
+        """The classified ASan report written while exiting, or None.
+        Non-fatal UBSan reports share the asan.* files, so only an ASan
+        error counts."""
+        reps = self._read_reports()
+        if "ERROR: AddressSanitizer" not in reps:
+            return None
+        rc = self.proc.returncode
+        st = classify.classify(reps, self._read_log_tail(1 << 20),
+                               rc if rc is not None and rc >= 0 else None,
+                               -rc if rc is not None and rc < 0 else None,
+                               ubsan_fatal=False, rules=self.rules)
+        st["at_exit"] = True
+        return st
 
     def __enter__(self):
         return self
@@ -301,6 +327,13 @@ class Instance:
         if self._cov_mm is None:
             return bytes(MAP_SIZE)
         return self._cov_mm[:]
+
+    def cov_restore(self, data):
+        """Put back a map read earlier: drops what the harness's own
+        requests (state checks) added since."""
+        if self._cov_mm is not None:
+            self._cov_mm.seek(0)
+            self._cov_mm.write(data)
 
     # -- liveness ----------------------------------------------------------
     def settle(self, timeout=2.0):
