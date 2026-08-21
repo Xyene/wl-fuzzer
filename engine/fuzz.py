@@ -2,7 +2,8 @@
 """Coverage-guided Wayland protocol fuzzer -- engine CLI.
 
 Subcommands:
-    run       multi-worker coverage-guided campaign
+    run       multi-worker coverage-guided campaign (with --state-feedback
+              keep, also guided by the target's state features)
     triage    re-confirm + dedupe + minimize everything in out/<c>/crashes
     minimize  minimize a single crash dir (or state/ dir)
     cmin      corpus minimization (keep a set preserving edge-bucket coverage)
@@ -53,6 +54,8 @@ SEEDS = os.path.join(REPO, "seeds")
 MEM_WARN_BYTES = 1 * 1024 * 1024 * 1024
 HARD_MAX_WORKERS = 16
 PERIODIC_S = 30.0          # hits.json / reqstats.json / ubsan hit flush cadence
+STATE_BITS = 1 << 23       # --state-feedback: seen-state bitmap size (1 MiB)
+STATE_LOG_MAX = 5000       # new state features logged per worker (states.txt)
 
 
 # =========================================================================
@@ -113,6 +116,24 @@ def make_x11():
     w = int(os.environ.get("WLFZ_X11_WEIGHT", "6"))
     inp = os.environ.get("WLFZ_X11_INPUT") == "1"
     return X11Gen(weight=w, input=inp) if w > 0 and x11_enabled() else None
+
+
+def state_hooks(mock, force=False):
+    """(state_features, env name) of the target for --state-feedback, or
+    (None, None) when it is off (unless `force`) or the target has none.
+    The engine sets WLFZ_STATE_FB for workers."""
+    if not force and os.environ.get("WLFZ_STATE_FB", "off") == "off":
+        return None, None
+    if mock:
+        return backend_mod.mock_state_features, backend_mod.MOCK_STATE_ENV
+    t = targets.load(current_spec().target)
+    fn, env = getattr(t, "state_features", None), getattr(t, "STATE_ENV", None)
+    return (fn, env) if fn and env else (None, None)
+
+
+def state_hash(feature):
+    h = hashlib.blake2b(feature.encode(), digest_size=8).digest()
+    return int.from_bytes(h, "little") % STATE_BITS
 
 
 def backend_kind(build, mock):
@@ -250,6 +271,11 @@ class Shared:
         self.ubsan_hits = mgr.dict()       # site key -> reports seen (<= 1 per boot)
         self.counters = mgr.dict(execs=0, crashes=0, hangs=0, corpus=0,
                                  edges=0, skips=0, parse_errs=0, start=time.time())
+        # --state-feedback: one bit per state feature hash (state_hash), and
+        # one per whole-checkpoint signature (counted only)
+        self.states = mp.Array("B", STATE_BITS // 8, lock=False)
+        self.sigs = mp.Array("B", STATE_BITS // 8, lock=False)
+        self.slock = mp.Lock()
         self.clock = mp.Lock()
         self.stop = mp.Event()
         self.corpus_lock = mp.Lock()
@@ -269,6 +295,24 @@ class Shared:
             vint &= ~bint
             ctypes.memmove(self.virgin, vint.to_bytes(MAP_SIZE, "little"), MAP_SIZE)
         return gained.bit_count()
+
+    def state_novel(self, hs):
+        """The hashes in hs whose bit is not set yet."""
+        st = self.states
+        return {h for h in hs if not st[h >> 3] >> (h & 7) & 1}
+
+    def state_commit(self, hs, sigs=False):
+        """Set the bits of hs (in the signature map if `sigs`); return the
+        hashes whose bit was new."""
+        new = set()
+        with self.slock:
+            st = self.sigs if sigs else self.states
+            for h in hs:
+                b = 1 << (h & 7)
+                if not st[h >> 3] & b:
+                    st[h >> 3] |= b
+                    new.add(h)
+        return new
 
     def edges_seen(self):
         """Edge positions with at least one bucket bit retired."""
@@ -350,6 +394,20 @@ class Worker:
         self._cp_state = None          # the state they were seen in
         self._fuzz_boot = False        # the instance is a fuzzing one (not a re-run)
         self._boots = 0
+        # --state-feedback: off, observe (count states only) or keep (also
+        # keep programs that reach a new state)
+        self.state_mode = os.environ.get("WLFZ_STATE_FB", "off")
+        self.state_max_share = float(os.environ.get("WLFZ_STATE_MAX_SHARE", "0") or 0)
+        self.state_fn, self.state_env = state_hooks(getattr(self, "mock", False))
+        # client env for runs outside exec_prog (calibration, confirmation,
+        # minimization): checkpoints run, so they replay the same requests
+        self.replay_env = {self.state_env: os.devnull} if self.state_fn else None
+        self.last_states = None        # state hashes of the last exec_prog
+        self.last_sigs = set()         # signature hashes of the last exec_prog
+        self._last_feats = {}          # hash -> feature string, recent execs
+        self._states_local = set()     # hashes known to be set in the shared map
+        self._state_path = os.path.join(self.work, "cur.state")
+        self._state_logged = 0
 
     def novel(self, bucketed):
         """Return new bucket bits as an int (0 if nothing new)."""
@@ -364,6 +422,52 @@ class Worker:
         if self._per_boot:
             return self._local_virgin.commit(bucketed) if self._local_virgin else 0
         return self.sh.commit(bucketed)
+
+    def novel_states(self, hs):
+        """The state hashes in hs no program reached before."""
+        cand = hs - self._states_local
+        if not cand:
+            return set()
+        new = self.sh.state_novel(cand)
+        self._states_local |= cand - new
+        return new
+
+    def commit_states(self, hs):
+        hs = hs - self._states_local
+        if not hs:
+            return 0
+        new = self.sh.state_commit(hs)
+        self._states_local |= hs
+        if new:
+            self.bump(states=len(new))
+            self._log_states(new)
+        return len(new)
+
+    def commit_sigs(self, hs):
+        if hs:
+            new = self.sh.state_commit(hs, sigs=True)
+            if new:
+                self.bump(state_sigs=len(new))
+
+    def _log_states(self, hs):
+        """Append new state features to worker<N>/states.txt (bounded)."""
+        if self._state_logged >= STATE_LOG_MAX:
+            return
+        feats = sorted(self._last_feats.get(h, "?") for h in hs)
+        feats = feats[:STATE_LOG_MAX - self._state_logged]
+        self._state_logged += len(feats)
+        try:
+            with open(os.path.join(self.work, "states.txt"), "a") as f:
+                f.write("".join(x + "\n" for x in feats))
+        except OSError:
+            pass
+
+    def state_room(self):
+        """May another state-only program join the corpus (--state-max-share)?"""
+        if self.state_max_share <= 0:
+            return True
+        c = self.sh.counters
+        return c.get("state_kept", 0) < self.state_max_share * max(1, c.get("corpus", 0))
 
     def bump(self, **kw):
         for k, v in kw.items():
@@ -520,7 +624,8 @@ class Worker:
             path = os.path.join(self.work, "calib.wlfz")
             with open(path, "w") as f:
                 f.write(self._calib.serialize())
-            self.bk.run_client([path], os.path.join(self.work, "calib.jsonl"), timeout=8)
+            self.bk.run_client([path], os.path.join(self.work, "calib.jsonl"), timeout=8,
+                               env=self.replay_env)
             self.bk.settle()
             es = frozenset(i for i, v in enumerate(self.bk.cov_read()) if v)
         except Exception:
@@ -564,9 +669,29 @@ class Worker:
         if self.coverage:
             self.bk.cov_reset()
         self._cp_viol, self._cp_state = [], None
+        env = None
+        if self.state_fn:
+            try:
+                os.unlink(self._state_path)
+            except FileNotFoundError:
+                pass
+            env = {self.state_env: self._state_path}
         rc, results = self.bk.run_client([path], res_path, timeout=8,
                                          on_checkpoint=self._checkpoint
-                                         if self.state_checks else None)
+                                         if self.state_checks else None, env=env)
+        if self.state_fn:
+            try:
+                feats, sigs = self.state_fn(self._state_path, prog)
+            except Exception:
+                feats, sigs = set(), set()
+            if len(self._last_feats) > 4096:    # keep the previous exec's
+                self._last_feats = {h: self._last_feats[h] for h in
+                                    (self.last_states or ()) if h in self._last_feats}
+            hs = {state_hash(f): f for f in feats}
+            self._last_feats.update(hs)
+            self.last_states = set(hs)
+            self.last_sigs = {state_hash(x) for x in sigs}
+            self.commit_sigs(self.last_sigs)
         state = self.bk.settle()
         raw = self.bk.cov_read() if self.coverage else cov.ZERO
         status = self.bk.status()
@@ -646,6 +771,8 @@ class Worker:
                 self.commit_cov(bucketed)
         if self.state_checks:
             self.check_state(prog, self._cp_viol, self._cp_state)
+        if self.last_states:
+            self.commit_states(self.last_states)
         # seeds are always kept, regardless of coverage novelty
         self.save_corpus(prog, "seed%d" % i)
 
@@ -687,11 +814,14 @@ class Worker:
             return
         cp_viol, cp_state = self._cp_viol, self._cp_state
         boots = self._boots
-        # coverage novelty with one-reproduction confirmation
-        if bucketed is not None:
-            new = self.novel(bucketed)
-            if new:
-                self.confirm_and_keep(prog, bucketed)
+        # coverage (and state) novelty with one-reproduction confirmation
+        new = self.novel(bucketed) if bucketed is not None else 0
+        st1 = self.last_states or set()
+        snew = self.novel_states(st1) if st1 else set()
+        if new or (snew and self.state_mode == "keep" and self.state_room()):
+            self.confirm_and_keep(prog, bucketed, st1, snew)
+        elif snew:
+            self.commit_states(snew)    # observe mode, or no room: count only
         # (not when the re-run ended this instance: the state is a new one's)
         if self.state_checks and self._boots == boots:
             self.check_state(prog, cp_viol, cp_state)
@@ -713,8 +843,9 @@ class Worker:
         if rebooted:
             self.boot()
 
-    def confirm_and_keep(self, prog, bucketed1):
-        # re-run once; keep only bits novel in BOTH runs, but retire all seen bits
+    def confirm_and_keep(self, prog, bucketed1, st1=frozenset(), snew1=frozenset()):
+        # re-run once; keep only bits (states) novel in BOTH runs, but retire
+        # all bits (states) seen in either run
         try:
             bucketed2, rc, state, status, _ = self.exec_prog(prog)
         except Exception:
@@ -727,16 +858,27 @@ class Worker:
                                  "report": "", "log_tail": ""})
             self.boot()
             return
-        vb = self.novel(bucketed1)
-        vb2 = self.novel(bucketed2)
-        repro_new = vb & vb2
-        # retire everything seen in either run so flicker doesn't re-trigger
-        both = (int.from_bytes(bucketed1, "little") | int.from_bytes(bucketed2, "little"))
-        gained = self.commit_cov(both.to_bytes(MAP_SIZE, "little"))
-        if gained:
-            self.bump(edges=gained)
+        repro_new = 0
+        if bucketed1 is not None and bucketed2 is not None:
+            vb = self.novel(bucketed1)
+            vb2 = self.novel(bucketed2)
+            repro_new = vb & vb2
+            # retire everything seen in either run so flicker doesn't re-trigger
+            both = (int.from_bytes(bucketed1, "little") | int.from_bytes(bucketed2, "little"))
+            gained = self.commit_cov(both.to_bytes(MAP_SIZE, "little"))
+            if gained:
+                self.bump(edges=gained)
+        st2 = self.last_states or set()
+        srepro = snew1 & self.novel_states(st2) if snew1 else set()
+        if st1 or st2:
+            self.commit_states(set(st1) | st2)
         if repro_new:
             self.save_corpus(prog, "cov")
+        elif srepro and self.state_mode == "keep" and self.state_room():
+            self.save_corpus(prog, "state")
+            self.bump(state_kept=1)
+        elif snew1 and not srepro and self.state_mode == "keep":
+            self.bump(state_flaky=1)
 
     # --- findings (crashes + hangs) ---------------------------------------
 
@@ -788,6 +930,7 @@ class Worker:
             repro = {"kind": "hang", "build": self.build, "confirmed": confirmed,
                      "target_spec": json.loads(spec.to_json()), "variant": spec.variant,
                      "ubsan_nonfatal": bool(self.ubsan_nonfatal),
+                     "state_checkpoints": bool(self.replay_env),
                      "programs": ["programs/%03d.wlfz" % i for i in range(len(progs))],
                      "stack_sig": sig or "", "bucket_key": "stack" if sig else "program",
                      "program_sha": psha,
@@ -836,7 +979,8 @@ class Worker:
             pp = os.path.join(self.work, "hang.wlfz")
             with open(pp, "w") as f:
                 f.write(prog.serialize())
-            rc, _ = self.bk.run_client([pp], os.path.join(self.work, "hang.jsonl"), timeout=12)
+            rc, _ = self.bk.run_client([pp], os.path.join(self.work, "hang.jsonl"), timeout=12,
+                                       env=self.replay_env)
             state = self.bk.settle()
             status = self.bk.status() if state != "ok" else None
         except Exception:
@@ -907,6 +1051,7 @@ class Worker:
                 "programs": ["programs/%03d.wlfz" % i for i in range(len(progs))],
                 "orig_programs": orig_names,
                 "ubsan_nonfatal": bool(self.ubsan_nonfatal),
+                "state_checkpoints": bool(self.replay_env),
                 "exit_code": status.get("exit_code"), "signal": status.get("signal"),
             }
             if kind == "state":
@@ -978,11 +1123,14 @@ class Worker:
             flag += " --state-checks %s" % shlex.quote(self.state_checks or "all")
         elif kind == "exit":
             flag += " --exit-report"
+        # the client's state checkpoints (GET_TREE) ran, so replay them too
+        env = "".join("%s=%s " % (k, shlex.quote(v))
+                      for k, v in (getattr(self, "replay_env", None) or {}).items())
         sh = ("#!/bin/bash\n# Reproduce via the harness. Run from this crash dir.\n"
               "cd \"$(dirname \"$0\")\"\n"
-              "exec python3 %s %s%s --json repro_out.json %s\n" % (
-                  REPRO_PY, " ".join(shlex.quote(a) for a in spec.cli_args()),
-                  flag, progs))
+              "%sexec python3 %s %s%s --json repro_out.json %s\n" % (
+                  env and "export " + env.strip() + "\n", REPRO_PY,
+                  " ".join(shlex.quote(a) for a in spec.cli_args()), flag, progs))
         p = os.path.join(d, "run.sh")
         with open(p, "w") as f:
             f.write(sh)
@@ -1023,7 +1171,7 @@ class Worker:
             cb = (lambda _i: seen.update(self.bk.state_check("checkpoint", checks))) \
                 if mode == "state" else None
             rc, _ = self.bk.run_client(paths, rp, timeout=12 + len(paths) // 4,
-                                       on_checkpoint=cb)
+                                       on_checkpoint=cb, env=self.replay_env)
             state = self.bk.settle()
             status = self.bk.status()
             if mode == "state" and not status and state == "ok":
@@ -1124,6 +1272,10 @@ def cmd_run(args):
         except ValueError as e:
             sys.stderr.write("[engine] --state-checks: %s\n" % e)
             sys.exit(2)
+    if args.state_feedback != "off" and state_hooks(BACKEND_KIND == "mock")[0] is None:
+        sys.stderr.write("[engine] target %r has no state features (state_features)\n"
+                         % current_spec().target)
+        sys.exit(2)
     if args.config_variants:
         if current_spec().variant:
             sys.stderr.write("[engine] --config-variants and --variant exclude each other\n")
@@ -1148,11 +1300,12 @@ def cmd_run(args):
     args._known_info = kinfo
     args._known_n = len(kc)
     sys.stderr.write("[engine] rng_seed=%d known: %d crash buckets, %d ubsan sites%s "
-                     "ubsan_nonfatal=%s config_variants=%s\n" % (
+                     "ubsan_nonfatal=%s config_variants=%s state_feedback=%s\n" % (
                          args.rng_seed, len(kc), len(ku),
                          (" (name mismatch: %s)" % kinfo["name_mismatch"])
                          if kinfo["name_mismatch"] else "", args.ubsan_nonfatal,
-                         args.config_variants or current_spec().variant or False))
+                         args.config_variants or current_spec().variant or False,
+                         args.state_feedback))
     run_until = time.time() + args.duration
 
     procs = []
@@ -1254,6 +1407,12 @@ def write_stats(path, shared, workers, args, final=False):
         "config_variants": bool(getattr(args, "config_variants", False)),
         "variant": current_spec().variant,
         "workers_died": c.get("workers_died", 0),
+        "state_feedback": getattr(args, "state_feedback", "off"),
+        "states": c.get("states", 0),                  # distinct state features
+        "state_kept": c.get("state_kept", 0),          # corpus programs kept for a state
+        "state_flaky": c.get("state_flaky", 0),        # new state not seen on re-run
+        "state_sigs": c.get("state_sigs", 0),          # distinct whole-checkpoint states
+        "state_kept_per_kexec": round(1000 * c.get("state_kept", 0) / execs, 3) if execs else 0.0,
         "workers": workers, "target": current_spec().label(), "build": args.build,
         "backend": BACKEND_KIND,
         "model": MODEL_SOURCE, "final": final,
@@ -1361,7 +1520,8 @@ def cmd_triage(args):
         set_spec(spec_from_repro(repro, base_spec))
         progs = _load_crash_programs(cdir)
         nonfatal = bool(args.ubsan_nonfatal or repro.get("ubsan_nonfatal"))
-        w = _solo_worker(build, args.out, shared, ubsan_nonfatal=nonfatal)
+        w = _solo_worker(build, args.out, shared, ubsan_nonfatal=nonfatal,
+                         state_checkpoints=repro.get("state_checkpoints"))
         ok = w.reproduces(progs, sig) if progs else False
         sig_hash = hashlib.sha1((sig or name).encode()).hexdigest()[:12]
         dup = sig_hash in seen
@@ -1382,7 +1542,8 @@ def cmd_minimize(args):
     shared = _SoloShared()
     nonfatal = bool(args.ubsan_nonfatal or repro.get("ubsan_nonfatal"))
     w = _solo_worker(build, os.path.dirname(os.path.dirname(cdir)) or cdir, shared,
-                     ubsan_nonfatal=nonfatal)
+                     ubsan_nonfatal=nonfatal,
+                     state_checkpoints=repro.get("state_checkpoints"))
     # a state bucket (kind state, stack_sig state|V) re-runs its checks
     w.state_checks = repro.get("state_checks")
     if not w.reproduces(progs, sig):
@@ -1427,7 +1588,7 @@ class _Flag:
     def set(self): pass
 
 
-def _solo_worker(build, out, shared, ubsan_nonfatal=False):
+def _solo_worker(build, out, shared, ubsan_nonfatal=False, state_checkpoints=False):
     w = Worker.__new__(Worker)
     w.ubsan_nonfatal = ubsan_nonfatal
     w.wid = 99
@@ -1458,6 +1619,9 @@ def _solo_worker(build, out, shared, ubsan_nonfatal=False):
     w.rng_seed = 0
     w.config_variants = False
     w._init_extra()          # w.variant: the spec's (from repro.json)
+    if state_checkpoints:    # the finding ran with the client's checkpoints
+        env = state_hooks(w.mock, force=True)[1]
+        w.replay_env = {env: os.devnull} if env else None
     w.bk = make_backend(build, 99, False, w.mock, ubsan_halt=not ubsan_nonfatal,
                         spec=w.spec())
     return w
@@ -1713,6 +1877,15 @@ def main():
                    help="x11 ops also include input: key/pointer event masks, focus "
                         "with revert modes, keyboard and pointer grabs, pointer warps "
                         "(off: the x11 ops generated before these existed)")
+    r.add_argument("--state-feedback", dest="state_feedback", default="off",
+                   choices=("off", "observe", "keep"),
+                   help="sample the compositor's state at checkpoints in each program "
+                        "(the target's state_features; sway: GET_TREE): observe counts "
+                        "distinct states, keep also keeps programs that reach a new one "
+                        "(confirmed by a re-run, like new edges)")
+    r.add_argument("--state-max-share", dest="state_max_share", type=float, default=0.0,
+                   help="with --state-feedback keep, stop keeping programs for a new "
+                        "state once they are this share of the corpus (0: no limit)")
     r.set_defaults(func=cmd_run)
 
     t = sub.add_parser("triage")
@@ -1751,6 +1924,8 @@ def main():
     os.environ["WLFZ_CTL_GEN_RATIO"] = str(getattr(args, "ctl_gen_ratio", 0.0))
     os.environ["WLFZ_X11_WEIGHT"] = str(getattr(args, "x11_weight", 6))
     os.environ["WLFZ_X11_INPUT"] = "1" if getattr(args, "x11_input", False) else "0"
+    os.environ["WLFZ_STATE_FB"] = getattr(args, "state_feedback", "off")
+    os.environ["WLFZ_STATE_MAX_SHARE"] = str(getattr(args, "state_max_share", 0.0))
     args.func(args)
 
 
