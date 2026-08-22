@@ -51,7 +51,8 @@ regexes in `ctl_allowlist.txt` (each wrapped as `^(RE)$`). These cover:
   and inhibit_idle;
 - output enable/disable/dpms/power/transform, scale, position, and
   mode/resolution, limited to real values (see "Realistic hardware values");
-- create_output and seat cursor commands;
+- create_output, output hot-unplug (`output NAME|- unplug`, which destroys
+  the output as a pulled cable does) and seat cursor commands;
 - a `[criteria]` prefix.
 
 `create_output` is capped at 4 per program (`skip:ctl_limit`): outputs
@@ -91,9 +92,11 @@ Unchanged because they are already real: the 8 transforms, `adaptive_sync`,
 synth devices' sizes (a 290x180 mm touchscreen; a 224x148 mm tablet with
 the USB id of a Wacom Intuos Pro M, `056a:0357`, which libwacom lists at
 229x152 mm). Absolute synth positions are clamped to the
-device. `create_output` stays at 4 per program; outputs accumulate across
+device. `create_output` stays at 4 per program; outputs persist across
 programs until the instance restarts (`--restart-n`, 200 programs by
-default), so an instance can hold more outputs than a real machine.
+default) or `output ... unplug` destroys them. Headless output names count
+up and are never reused, so the generator's unplugs name the focused
+output (`output - unplug`) half the time.
 
 Modes, grouped by the highest refresh rate real panels of that size offer:
 
@@ -427,6 +430,8 @@ shim still receives every callback.
   trees and checkpoint files (no compositor).
 - `tests/test_variants.py`: config variants without a compositor
   (determinism, ctl policy, disjoint options, no overwritten bindings).
+- `tests/test_ctlgen.py`: every generated ctl command and sample passes
+  the ctl policy, and the generator reaches output unplug.
 - `tests/test_variants_live.py [--build B | --root P]`: each profile and
   random combinations pass `sway -C` and start with no new error,
   warning or overwritten-binding line in the `-d` log.
@@ -482,8 +487,8 @@ mid-touch, a tablet tool and pad on a tablet-v2 client, gestures on a
 pointer-gestures client, switches, keyboard grouping, and devices removed or
 unplugged while they hold state.
 
-Outputs made with `create_output` accumulate for the life of the
-instance (HEADLESS-2, -3, ...), so `wl_output@1` and `zwlr_output_head_v1_1`
+Outputs made with `create_output` persist for the life of the instance
+(HEADLESS-2, -3, ...) unless unplugged, so `wl_output@1` and `zwlr_output_head_v1_1`
 may be a different output in later cases.
 
 Validation of all 152 seeds (before the 7 `synth_*` seeds were added)
