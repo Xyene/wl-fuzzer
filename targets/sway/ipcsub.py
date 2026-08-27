@@ -1,0 +1,209 @@
+#!/usr/bin/env python3
+"""A passive sway IPC client, as a status bar is (swaybar, waybar).
+
+    ipcsub.py SWAYSOCK STATS_JSON
+
+Subscribes to every event type, then reads and parses each event until
+sway goes away. Like waybar's sway modules, it answers a workspace,
+window, output or input event with GET_WORKSPACES, GET_TREE, GET_OUTPUTS
+or GET_INPUTS, with at most one request in flight. sway builds an event
+only when some client listens (ipc_has_event_listeners), so without a
+subscriber none of that code runs.
+
+It never holds sway up: sway's writes to IPC clients don't block (a
+client more than 4 MB behind is dropped, and then this one reconnects and
+subscribes again), a message that fails to parse is counted and skipped,
+and one over MAX_PARSE bytes is skipped unparsed. Prints "ready" on
+stdout once the first subscription is acknowledged. On exit (sway gone,
+SIGTERM, or the parent gone) writes its counters to STATS_JSON.
+
+Python 3, stdlib only.
+"""
+import json
+import os
+import select
+import signal
+import socket
+import struct
+import sys
+import time
+
+MAGIC = b"i3-ipc"
+HDR = struct.Struct("=II")
+SUBSCRIBE = 2
+EVENTS = ["workspace", "output", "mode", "window", "barconfig_update", "binding",
+          "shutdown", "tick", "bar_state_update", "input"]
+EVENT_TYPES = {0x80000000: "workspace", 0x80000001: "output", 0x80000002: "mode",
+               0x80000003: "window", 0x80000004: "barconfig_update",
+               0x80000005: "binding", 0x80000006: "shutdown", 0x80000007: "tick",
+               0x80000014: "bar_state_update", 0x80000015: "input"}
+# GET_WORKSPACES, GET_TREE, GET_OUTPUTS, GET_INPUTS
+FOLLOW = {"workspace": 1, "window": 4, "output": 3, "input": 100}
+MAX_PARSE = 4 << 20
+MAX_RECONNECTS = 20
+
+
+def msg(t, payload=b""):
+    return MAGIC + HDR.pack(len(payload), t) + payload
+
+
+class Sub:
+    def __init__(self, path):
+        self.path = path
+        self.sock = None
+        self.inbuf = bytearray()
+        self.outbuf = bytearray()
+        self.inflight = False
+        self.ready_sent = False
+        self.st = {"events": {}, "replies": 0, "requests": 0, "parse_errors": 0,
+                   "skipped_big": 0, "reconnects": 0, "subscribed": 0,
+                   "subscribe_failed": 0, "bytes": 0, "end": None}
+
+    def connect(self):
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(2.0)
+        try:
+            s.connect(self.path)
+        except OSError:
+            s.close()
+            raise
+        s.setblocking(False)
+        self.sock = s
+        self.inbuf.clear()
+        self.outbuf[:] = msg(SUBSCRIBE, json.dumps(EVENTS).encode())
+        self.inflight = False
+
+    def close(self):
+        if self.sock is not None:
+            self.sock.close()
+            self.sock = None
+
+    def parse(self, body):
+        if len(body) > MAX_PARSE:
+            self.st["skipped_big"] += 1
+            return None
+        try:
+            return json.loads(body)
+        except (ValueError, RecursionError):
+            self.st["parse_errors"] += 1
+            return None
+
+    def handle(self, t, body):
+        if t & 0x80000000:
+            name = EVENT_TYPES.get(t, "unknown")
+            ev = self.st["events"]
+            ev[name] = ev.get(name, 0) + 1
+            self.parse(body)
+            req = FOLLOW.get(name)
+            if req is not None and not self.inflight:
+                self.outbuf += msg(req)
+                self.inflight = True
+                self.st["requests"] += 1
+            return
+        j = self.parse(body)
+        if t == SUBSCRIBE:
+            if isinstance(j, dict) and j.get("success"):
+                self.st["subscribed"] += 1
+            else:
+                self.st["subscribe_failed"] += 1
+            if not self.ready_sent:     # the instance waits for this line
+                self.ready_sent = True
+                sys.stdout.write("ready\n")
+                sys.stdout.flush()
+            return
+        self.st["replies"] += 1
+        self.inflight = False
+
+    def drain(self):
+        """Handle every complete message in inbuf; False on a bad header."""
+        while len(self.inbuf) >= 14:
+            if self.inbuf[:6] != MAGIC:
+                self.st["parse_errors"] += 1
+                return False
+            n, t = HDR.unpack_from(self.inbuf, 6)
+            if len(self.inbuf) < 14 + n:
+                break
+            body = bytes(self.inbuf[14:14 + n])
+            del self.inbuf[:14 + n]
+            self.handle(t, body)
+        return True
+
+    def step(self):
+        """One poll; False when the connection is gone."""
+        w = [self.sock] if self.outbuf else []
+        r, w, _ = select.select([self.sock], w, [], 1.0)
+        if w:
+            try:
+                k = self.sock.send(self.outbuf)
+                del self.outbuf[:k]
+            except BlockingIOError:
+                pass
+            except OSError:
+                return False
+        if r:
+            try:
+                data = self.sock.recv(1 << 16)
+            except BlockingIOError:
+                return True
+            except OSError:
+                return False
+            if not data:
+                return False
+            self.st["bytes"] += len(data)
+            self.inbuf += data
+            return self.drain()
+        return True
+
+    def run(self, ppid):
+        self.connect()
+        while os.getppid() == ppid:
+            if self.step():
+                continue
+            # sway exited or dropped this client: try again while it lives
+            self.close()
+            if self.st["reconnects"] >= MAX_RECONNECTS:
+                self.st["end"] = "max_reconnects"
+                return
+            time.sleep(min(1.0, 0.05 * (self.st["reconnects"] + 1)))
+            try:
+                self.connect()
+            except OSError:
+                self.st["end"] = "eof"
+                return
+            self.st["reconnects"] += 1
+        self.st["end"] = "parent_gone"
+
+
+def write_stats(path, st):
+    tmp = path + ".tmp"
+    try:
+        with open(tmp, "w") as f:
+            json.dump(st, f)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def main():
+    if len(sys.argv) != 3:
+        sys.stderr.write("usage: ipcsub.py SWAYSOCK STATS_JSON\n")
+        return 2
+    sub = Sub(sys.argv[1])
+
+    def term(*_):
+        sub.st["end"] = "sigterm"
+        raise SystemExit(0)
+
+    signal.signal(signal.SIGTERM, term)
+    try:
+        sub.run(os.getppid())
+    except OSError as e:
+        sub.st["end"] = "error: %s" % e
+    finally:
+        sub.close()
+        write_stats(sys.argv[2], sub.st)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

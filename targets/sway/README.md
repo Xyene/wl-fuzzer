@@ -37,6 +37,20 @@ WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1`.
 `build=asan|planted|plain[-input]` or `root=PREFIX`, and `uninstrumented_pixman=True` (see pixman below);
 `inst.ipc(type, payload)` sends a raw IPC request.
 
+Every instance also runs a passive IPC subscriber, as a status bar does
+(`ipcsub.py`, a separate process started once sway is up; off with
+`WLFZ_SWAY_IPCSUB=0`). It subscribes to all ten event types (workspace,
+output, mode, window, barconfig_update, binding, shutdown, tick,
+bar_state_update, input), reads and parses every event, and like waybar
+answers workspace, window, output and input events with `GET_WORKSPACES`,
+`GET_TREE`, `GET_OUTPUTS` or `GET_INPUTS`, one request at a time. sway builds
+event JSON only when someone listens (`ipc_has_event_listeners`), so without
+it none of that code runs. sway's IPC writes never block: a reader 4 MB
+behind is dropped, and the subscriber then reconnects. Its counters (events
+per type, replies, parse errors, reconnects) go to `ipcsub.json` in the
+instance dir and are in `inst.ipcsub_stats` after `stop()`; with
+`WLFZ_SWAY_IPCSUB_LOG=FILE` each instance appends them to FILE.
+
 ## ctl
 
 `ctl "CMD"` is an IPC `RUN_COMMAND`, one connection per program, 2 s reply
