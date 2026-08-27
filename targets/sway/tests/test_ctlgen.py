@@ -4,8 +4,8 @@
 - every generated command (gen, gen_synth) and every sample passes the
   ctl policy (ctl_policy.c's character and word denies, then
   ctl_allowlist.txt), so the mutator never drops one;
-- the generator reaches output hot-unplug (by name and as `-`) and
-  create_output.
+- the generator reaches output hot-unplug (by name and as `-`),
+  create_output and reload.
 """
 import os
 import random
@@ -30,7 +30,7 @@ def check(name, cond, detail=""):
 
 
 # ctl_policy.c deny_words
-DENY = ("exec", "exit", "reload", "bind", "include", "swaybg", "swaynag",
+DENY = ("exec", "exit", "bind", "include", "swaybg", "swaynag",
         "for_window", "bar", " bg ", "background", "input ")
 ALLOW = [re.compile("^(%s)$" % p)
          for p in targets.ctl_policy_regexes(targets.load("sway"))]
@@ -60,7 +60,8 @@ check("samples_pass_policy (%d)" % len(samples), not bad, bad)
 check("gen_unplug_focused", "output - unplug" in gen)
 check("gen_unplug_named", any(re.fullmatch(r"output HEADLESS-\d+ unplug", c) for c in gen))
 check("gen_create_output", "create_output" in gen)
-for c in ("output * unplug", "output - unplug now"):
+check("gen_reload", "reload" in gen)
+for c in ("output * unplug", "reload now", "output - unplug now", "[title=x] reload"):
     check("denied %r" % c, not policy_ok(c))
 
 sys.exit(1 if FAIL else 0)

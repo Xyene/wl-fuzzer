@@ -95,7 +95,7 @@ def ctl_samples():
         "mark m1", "unmark", "focus mode_toggle",
         "create_output", "output - unplug", "scratchpad show", "move scratchpad",
         "gaps inner all set 5", "title_format %title",
-        "nop test", "workspace prev", "workspace next",
+        "nop test", "workspace prev", "workspace next", "reload",
     ]
     return base + (SYNTH_SAMPLES if synth_enabled() else [])
 

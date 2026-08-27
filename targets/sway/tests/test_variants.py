@@ -35,7 +35,7 @@ def check(name, cond, detail=""):
         FAIL += 1
 
 
-DENY = ("exec", "exit", "reload", "bind", "include", "swaybg", "swaynag",
+DENY = ("exec", "exit", "bind", "include", "swaybg", "swaynag",
         "for_window", "bar", " bg ", "background", "input ")
 ALLOW = [re.compile("^(%s)$" % p)
          for p in targets.ctl_policy_regexes(targets.load("sway"))]

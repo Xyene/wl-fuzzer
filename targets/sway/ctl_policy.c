@@ -19,8 +19,10 @@ static regex_t *res;
 static int nres;
 static bool loaded;
 
+/* "reload" is not denied: it re-reads the instance's own config file,
+ * and the allowlist only has it as the whole command. */
 static const char *const deny_words[] = {
-	"exec", "exit", "reload", "bind", "include", "swaybg", "swaynag",
+	"exec", "exit", "bind", "include", "swaybg", "swaynag",
 	"for_window", "bar", " bg ", "background", "input ",
 };
 

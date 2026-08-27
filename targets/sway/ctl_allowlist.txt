@@ -1,10 +1,11 @@
 # sway ctl allowlist: one POSIX ERE per line, matched against the WHOLE
 # command (the client wraps each as ^(RE)$). Before matching, the client
 # rejects anything containing ';' ',' control/non-ASCII bytes, or the words
-# exec exit reload bind include swaybg swaynag for_window bar " bg "
-# background "input " (see ctl_policy.c). Never allowed by policy: exec,
-# exec_always, exit, reload, bind*, include, swaybg_command,
-# swaynag_command. Hardware values are limited to what real devices report:
+# exec exit bind include swaybg swaynag for_window bar " bg " background
+# "input " (see ctl_policy.c). Never allowed by policy: exec, exec_always,
+# exit, bind*, include, swaybg_command, swaynag_command. `reload` re-reads
+# the instance's own config file (with its variant), as Mod+Shift+c does.
+# Hardware values are limited to what real devices report:
 # output modes and refresh rates from the lists below (up to 7680x4320,
 # 540 Hz), scales 0.5-4 in steps of 0.25, and synth values in the ranges
 # libinput reports for real devices (see targets/sway/README.md).
@@ -60,6 +61,7 @@ floating_minimum_size -?[0-9]{1,4} x -?[0-9]{1,4}
 tiling_drag (enable|disable|toggle)
 show_marks (yes|no)
 popup_during_fullscreen (smart|ignore|leave_fullscreen)
+reload
 # ---- outputs (headless backend) ----
 create_output
 # hot-unplug: destroys the output (`-` is the focused output, and sway refuses `*`)
