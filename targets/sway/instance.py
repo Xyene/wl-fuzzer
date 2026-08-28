@@ -26,6 +26,7 @@ import sys
 
 from harness import classify
 from harness.instance import Instance
+from targets.sway import lockreset
 from targets.sway import statecheck
 from targets.sway import variants
 from targets.sway import xwl
@@ -81,6 +82,16 @@ IPCSUB = os.path.join(HERE, "ipcsub.py")
 
 def ipcsub_enabled():
     return os.environ.get("WLFZ_SWAY_IPCSUB", "1") != "0"
+
+
+# Programs that use the session lock may leave it locked (an abandoned
+# lock); before the next program the instance ends it (lockreset.py),
+# unless WLFZ_SWAY_LOCK_RESET=0.
+LOCK_IFACE = b"ext_session_lock_manager_v1"
+
+
+def lock_reset_enabled():
+    return os.environ.get("WLFZ_SWAY_LOCK_RESET", "1") != "0"
 
 
 IPC_MAGIC = b"i3-ipc"
@@ -190,6 +201,9 @@ class SwayInstance(Instance):
         self._xwl_status = None
         self._sub = None
         self.ipcsub_stats = None
+        self._maybe_locked = False
+        self._lock_fails = 0
+        self.lock_resets = {}
         # Use the plain build's (same version, no ASan/trace-pc) libpixman:
         # drops ~900 rendering-only edges from the map.
         self.uninstrumented_pixman = uninstrumented_pixman and self.sanitized
@@ -220,6 +234,9 @@ class SwayInstance(Instance):
 
     def start(self, timeout=10):
         super().start(timeout)
+        self._maybe_locked = False
+        self._lock_fails = 0
+        self.lock_resets = {}
         if ipcsub_enabled():
             self._ipcsub_start()
         return self
@@ -272,12 +289,42 @@ class SwayInstance(Instance):
             self.ipcsub_stats = None
         log = os.environ.get("WLFZ_SWAY_IPCSUB_LOG")
         if log:
-            rec = {"worker": self.worker_id, "rc": p.returncode, "stats": self.ipcsub_stats}
+            rec = {"worker": self.worker_id, "rc": p.returncode, "stats": self.ipcsub_stats,
+                   "lock_resets": self.lock_resets}
             try:
                 with open(log, "a") as f:
                     f.write(json.dumps(rec, sort_keys=True) + "\n")
             except OSError:
                 pass
+
+    def program_done(self, paths):
+        """After a client run: note whether its programs used the session
+        lock (and so may have left it locked)."""
+        if self._maybe_locked or not lock_reset_enabled():
+            return
+        for p in paths:
+            try:
+                with open(p, "rb") as f:
+                    if LOCK_IFACE in f.read():
+                        self._maybe_locked = True
+                        return
+            except OSError:
+                pass
+
+    def before_program(self):
+        """Before the next program: end a lock the previous one may have
+        left (lockreset.py), so later programs don't all run locked."""
+        if not self._maybe_locked or not self.alive():
+            return
+        r = lockreset.reset_retry(os.path.join(self.run_dir, self._env["WAYLAND_DISPLAY"]))
+        r = r.split(":")[0]
+        self.lock_resets[r] = self.lock_resets.get(r, 0) + 1
+        # on "busy" or an error the session may still be locked: try again
+        # before the next program, up to 3 programs in a row
+        self._lock_fails = 0 if r in ("unlocked", "no_manager") else self._lock_fails + 1
+        self._maybe_locked = 0 < self._lock_fails < 3
+        if self._lock_fails >= 3:
+            self._lock_fails = 0
 
     def lib_path(self):
         p = [os.path.join(self.root, "lib/x86_64-linux-gnu"), os.path.join(self.root, "lib")]

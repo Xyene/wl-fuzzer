@@ -313,6 +313,17 @@ class InstanceBackend:
         self.client_bin = client_bin
         self.coverage = coverage
         self.target = target
+        self._before_done = False
+
+    def _before_program(self):
+        """The instance's before_program hook (if it has one), once per
+        program and before its coverage map is cleared."""
+        if self._before_done:
+            return
+        self._before_done = True
+        fn = getattr(self.inst, "before_program", None)
+        if fn:
+            fn()
 
     def start(self, timeout=10):
         self.inst.start(timeout=timeout)
@@ -321,6 +332,7 @@ class InstanceBackend:
         return self.inst.env()
 
     def cov_reset(self):
+        self._before_program()
         if self.coverage and hasattr(self.inst, "cov_reset"):
             self.inst.cov_reset()
 
@@ -370,6 +382,22 @@ class InstanceBackend:
             return []
 
     def run_client(self, paths, result_path, timeout=8, on_checkpoint=None, env=None):
+        # an instance with program hooks runs each program in its own client,
+        # as the fuzzing loop does, so the hooks also run between them
+        if len(paths) > 1 and hasattr(self.inst, "before_program"):
+            rc, results = 0, []
+            for i, p in enumerate(paths):
+                try:
+                    os.unlink(result_path)
+                except OSError:
+                    pass
+                rc, r = self.run_client([p], result_path, timeout, on_checkpoint, env)
+                results += r
+                if rc == 5 or (i + 1 < len(paths) and self.settle() in ("dead", "hang")):
+                    break
+            return rc, results
+        self._before_program()
+        self._before_done = False
         extra = env
         env = dict(os.environ)
         env.update(self.inst.env())
@@ -392,6 +420,9 @@ class InstanceBackend:
             rc = 5
         except FileNotFoundError:
             rc = 4
+        fn = getattr(self.inst, "program_done", None)
+        if fn:
+            fn(paths)
         results = []
         try:
             with open(result_path) as f:

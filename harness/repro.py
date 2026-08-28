@@ -103,8 +103,13 @@ def repro(spec, programs, settle_timeout=2.0,
         return out, 2
     try:
         for prog in programs:
+            # target hooks between programs, as the engine's backend runs them
+            if hasattr(inst, "before_program"):
+                inst.before_program()
             entry = run_program(inst, client, prog, client_timeout, trace, keep_stderr,
                                 (lambda _i: check("checkpoint")) if state_checks else None)
+            if hasattr(inst, "program_done"):
+                inst.program_done([prog])
             entry["settle"] = inst.settle(timeout=settle_timeout)
             if state_checks and entry["settle"] == "ok" and inst.status() is None:
                 check("post")
