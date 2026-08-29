@@ -154,6 +154,18 @@ the variant it was found on, and the finding records it: `variant` and
 config lines in `variant.txt`. `--variant V` fixes one variant for a run
 or a replay.
 
+Variants and X11 can run on part of the workers.
+`--config-variant-workers N` limits variants to the last N workers, and
+`--x11-workers M` makes workers 0..M-1 fuzz the target's X11 build
+(sway: `BUILD-xwl`, Xwayland on, `x11` ops generated; see
+[targets/sway/README.md](targets/sway/README.md#xwayland)). Their
+findings record that build in `repro.json` and `run.sh`. Worker 0 primes
+the corpus from the seeds, so with M > 0 the X11 seeds run with an X
+server. With `N + M <= --workers` the two sets don't overlap. All
+workers share one coverage map, so the X11 build must have the same
+coverage layout as the build: the target's `x11_build` returns it only
+then.
+
 `--state-feedback keep` also keeps a program that reaches a new
 compositor state, not only new edges. The client samples the state at
 checkpoints in each program (for sway, `GET_TREE` over IPC; see

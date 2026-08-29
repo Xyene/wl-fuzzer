@@ -1,9 +1,10 @@
 """sway target: see README.md."""
+import hashlib
 import json
 import os
 
 from targets.sway.instance import (SwayInstance as Instance, RULES,  # noqa: F401
-                                   has_synth_input, has_xwayland)
+                                   build_root, has_synth_input, has_xwayland)
 from targets.sway import ctlgen
 from targets.sway import variants
 from targets.sway.state import state_features  # noqa: F401
@@ -49,6 +50,41 @@ def x11_enabled():
     except ValueError:
         spec = {}
     return has_xwayland(build=spec.get("build"), root=spec.get("root"))
+
+
+def x11_build(build):
+    """The build with Xwayland on, for the engine's --x11-workers: BUILD-xwl,
+    or None unless it is installed (inst-BUILD-xwl) with the same sway
+    binary and shared libraries as BUILD, since all workers share one
+    coverage map."""
+    if build.endswith("-xwl"):
+        return None
+    x = build + "-xwl"
+    try:
+        return x if _same_install(build_root(build), build_root(x)) else None
+    except OSError:
+        return None
+
+
+def _same_install(a, b):
+    """bin/sway and every lib/**/*.so* of prefix a are the same files (or
+    contents) in prefix b."""
+    rels = ["bin/sway"]
+    for d, _, files in os.walk(os.path.join(a, "lib")):
+        rels += sorted(os.path.relpath(os.path.join(d, f), a) for f in files if ".so" in f)
+    for rel in rels:
+        fa, fb = os.path.join(a, rel), os.path.join(b, rel)
+        if not (os.path.samefile(fa, fb) or _digest(fa) == _digest(fb)):
+            return False
+    return True
+
+
+def _digest(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.digest()
 
 
 def ctl_gen(rng):

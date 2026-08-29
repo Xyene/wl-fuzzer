@@ -369,6 +369,13 @@ Off by default. It is on for `*-xwl` builds (`build.json` has
   `WL_SURFACE_SERIAL`), configure requests, focus, reparenting and
   selections. Values are what an X client can send: X11's own CARD16 and
   INT16 ranges, mostly ordinary ones.
+- `fuzz.py run --x11-workers N` runs Xwayland on workers 0..N-1 only:
+  they boot `BUILD-xwl` (`x11_build`), which must be installed like any
+  build, e.g. `inst-asan-input-xwl`, and be the same sway binary as
+  `BUILD` (all workers share one coverage map). Except for `planted*`, a
+  build whose wlroots already has Xwayland compiled in
+  (`WLR_HAS_XWAYLAND` in `wlr/config.h`) is the same binary as its `-xwl`
+  build, so its install may be linked under that name.
 - `--x11-input` (off by default; without it the generated x11 ops are
   the same as before it existed) adds what X clients do with input: key
   and pointer event masks, `focus` with each revert mode, keyboard and
