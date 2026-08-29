@@ -94,6 +94,21 @@ def lock_reset_enabled():
     return os.environ.get("WLFZ_SWAY_LOCK_RESET", "1") != "0"
 
 
+# Outputs outlive the program that made them (create_output), so without a
+# bound an instance gathers dozens over its 200 programs. After a program
+# that runs create_output, the instance unplugs the newest outputs beyond
+# WLFZ_SWAY_MAX_OUTPUTS (default 4, as on a desk with a laptop and three
+# monitors; 0: no limit) before the next program.
+CREATE_OUTPUT = b"create_output"
+
+
+def max_outputs():
+    try:
+        return max(0, int(os.environ.get("WLFZ_SWAY_MAX_OUTPUTS", "4")))
+    except ValueError:
+        return 4
+
+
 IPC_MAGIC = b"i3-ipc"
 IPC_GET_VERSION = 7
 
@@ -204,6 +219,8 @@ class SwayInstance(Instance):
         self._maybe_locked = False
         self._lock_fails = 0
         self.lock_resets = {}
+        self._maybe_outputs = False
+        self.outputs_unplugged = 0
         # Use the plain build's (same version, no ASan/trace-pc) libpixman:
         # drops ~900 rendering-only edges from the map.
         self.uninstrumented_pixman = uninstrumented_pixman and self.sanitized
@@ -237,6 +254,8 @@ class SwayInstance(Instance):
         self._maybe_locked = False
         self._lock_fails = 0
         self.lock_resets = {}
+        self._maybe_outputs = False
+        self.outputs_unplugged = 0
         if ipcsub_enabled():
             self._ipcsub_start()
         return self
@@ -290,7 +309,7 @@ class SwayInstance(Instance):
         log = os.environ.get("WLFZ_SWAY_IPCSUB_LOG")
         if log:
             rec = {"worker": self.worker_id, "rc": p.returncode, "stats": self.ipcsub_stats,
-                   "lock_resets": self.lock_resets}
+                   "lock_resets": self.lock_resets, "outputs_unplugged": self.outputs_unplugged}
             try:
                 with open(log, "a") as f:
                     f.write(json.dumps(rec, sort_keys=True) + "\n")
@@ -299,23 +318,46 @@ class SwayInstance(Instance):
 
     def program_done(self, paths):
         """After a client run: note whether its programs used the session
-        lock (and so may have left it locked)."""
-        if self._maybe_locked or not lock_reset_enabled():
-            return
+        lock (and so may have left it locked) or created outputs."""
         for p in paths:
             try:
                 with open(p, "rb") as f:
-                    if LOCK_IFACE in f.read():
-                        self._maybe_locked = True
-                        return
+                    text = f.read()
             except OSError:
-                pass
+                continue
+            if LOCK_IFACE in text and lock_reset_enabled():
+                self._maybe_locked = True
+            if CREATE_OUTPUT in text and max_outputs():
+                self._maybe_outputs = True
 
     def before_program(self):
         """Before the next program: end a lock the previous one may have
-        left (lockreset.py), so later programs don't all run locked."""
-        if not self._maybe_locked or not self.alive():
+        left (lockreset.py), so later programs don't all run locked, and
+        unplug outputs beyond max_outputs."""
+        if not self.alive():
             return
+        if self._maybe_outputs:
+            self._maybe_outputs = False
+            self._unplug_extra_outputs(max_outputs())
+        if self._maybe_locked:
+            self._lock_reset()
+
+    def _unplug_extra_outputs(self, keep):
+        """Unplug the newest headless outputs (highest HEADLESS-N) beyond
+        the oldest `keep`, enabled or not."""
+        names = []
+        for o in self.ipc(3) or []:
+            m = re.fullmatch(r"HEADLESS-(\d+)", str(o.get("name")))
+            if m:
+                names.append((int(m.group(1)), m.group(0)))
+        for _, name in sorted(names)[keep:]:
+            r = self.ipc(0, ("output %s unplug" % name).encode())
+            if r is None:
+                break           # no answer: the next program finds out why
+            if r and r[0].get("success"):
+                self.outputs_unplugged += 1
+
+    def _lock_reset(self):
         r = lockreset.reset_retry(os.path.join(self.run_dir, self._env["WAYLAND_DISPLAY"]))
         r = r.split(":")[0]
         self.lock_resets[r] = self.lock_resets.get(r, 0) + 1

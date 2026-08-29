@@ -61,6 +61,13 @@ and `harness/repro.py` both call the `before_program` / `program_done`
 hooks, and the backend runs a multi-program replay one client per program,
 as fuzzing does, so the hooks run between them there too.
 
+Outputs outlive the program that made them, so an instance would gather
+dozens of them over its 200 programs (a measured campaign-like run started
+more than half of its programs with 20 or more). After a program that runs
+`create_output`, the instance unplugs the newest outputs (highest
+`HEADLESS-N`) beyond the oldest 4 before the next program, as on a desk
+with a laptop and three monitors (`WLFZ_SWAY_MAX_OUTPUTS=N`, 0: no limit).
+
 ## ctl
 
 `ctl "CMD"` is an IPC `RUN_COMMAND`, one connection per program, 2 s reply
@@ -120,7 +127,8 @@ the USB id of a Wacom Intuos Pro M, `056a:0357`, which libwacom lists at
 229x152 mm). Absolute synth positions are clamped to the
 device. `create_output` stays at 4 per program; outputs persist across
 programs until the instance restarts (`--restart-n`, 200 programs by
-default) or `output ... unplug` destroys them. Headless output names count
+default) or `output ... unplug` destroys them, and between programs the
+instance keeps at most 4 (see above). Headless output names count
 up and are never reused, so the generator's unplugs name the focused
 output (`output - unplug`) half the time.
 
@@ -514,7 +522,8 @@ pointer-gestures client, switches, keyboard grouping, and devices removed or
 unplugged while they hold state.
 
 Outputs made with `create_output` persist for the life of the instance
-(HEADLESS-2, -3, ...) unless unplugged, so `wl_output@1` and `zwlr_output_head_v1_1`
+(HEADLESS-2, -3, ...) unless unplugged (at most 4 between programs), so
+`wl_output@1` and `zwlr_output_head_v1_1`
 may be a different output in later cases.
 
 Validation of all 152 seeds (before the 7 `synth_*` seeds were added)
