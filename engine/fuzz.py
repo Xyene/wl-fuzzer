@@ -379,6 +379,7 @@ class Worker:
         self._calib_ref = None         # edge set from first boot
         self._per_boot = False         # fell back to per-boot virgin?
         self._local_virgin = None      # cov.Virgin used only in per-boot mode
+        self._seed_progs = None        # parsed seeds, until the corpus has programs
         self._init_extra()
 
     def _init_extra(self):
@@ -745,14 +746,14 @@ class Worker:
             self.mut.x11 = make_x11()
         try:
             self.boot()
-            seed_progs = self._load_seeds()
-            if not seed_progs:
-                seed_progs = [self.mut.generate() for _ in range(4)]
+            self._seed_progs = self._load_seeds()
+            if not self._seed_progs:
+                self._seed_progs = [self.mut.generate() for _ in range(4)]
             # worker 0 primes the corpus from seeds (kept unconditionally)
             if self.wid == 0:
-                for i, sp in enumerate(seed_progs):
+                for i, sp in enumerate(self._seed_progs):
                     self.consider_seed(sp, i)
-            self._loop(seed_progs)
+            self._loop()
         except Exception:
             sys.stderr.write("[worker %d] fatal:\n%s\n" % (self.wid, traceback.format_exc()))
             self.sh.bump(workers_died=1)   # surfaced in stats + exit code
@@ -797,9 +798,15 @@ class Worker:
         # seeds are always kept, regardless of coverage novelty
         self.save_corpus(prog, "seed%d" % i)
 
-    def _loop(self, seed_progs):
+    def _loop(self):
         while not self.sh.stop.is_set() and time.time() < self.run_until:
-            corpus = self.load_corpus() or seed_progs
+            corpus = self.load_corpus()
+            if corpus:
+                # the seeds are only a fallback until the corpus has
+                # programs; the corpus cache parses its own copies, so
+                # keeping them would hold every seed twice
+                self._seed_progs = None
+            corpus = corpus or self._seed_progs or []
             self.mut.corpus = corpus
             if self.rng.random() < 0.08 or not corpus:
                 prog = self.mut.generate()
