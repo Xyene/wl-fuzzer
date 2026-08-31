@@ -557,7 +557,10 @@ plain`):
 `repro.py --state-checks` check, and the sweep's `tree_check`. It reads
 `GET_TREE`, `GET_WORKSPACES` and `GET_SEATS` once and reports each
 violated invariant as `kind:name(detail)`, e.g.
-`tree:container_left(view,ws)`. The detail never holds ids, names or
+`tree:container_left(view,ws)`. One check, `lock_leak`, is the
+client's: input to a client while another one's session lock is in
+effect (`lock_leaks` in the client's result) is a `lock:leak(EVENT)`
+violation. The detail never holds ids, names or
 geometry: the engine buckets by the whole string. `CHECKS` lists them
 with what each one means; `--state-checks` takes their names (`all`,
 `default`, `none`, `a,b`, or `default,-a`).

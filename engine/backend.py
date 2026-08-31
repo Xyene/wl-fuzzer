@@ -201,6 +201,7 @@ class MockInstance:
         executed = 0
         flagged = None
         state_title = None
+        lock_leaks = []
         scale = {}
         role = set()
         for ln in text.splitlines():
@@ -249,6 +250,12 @@ class MockInstance:
                         "loc": loc, "type": "mock overflow",
                         "summary": "UBSan: mock overflow", "stack_sig": "mock_ubsan|main",
                         "report": loc + ": runtime error: mock overflow"})
+            # WLFZ_MOCK_LOCK<n>: the client saw input to it during another
+            # client's session lock (lock_leaks)
+            if "WLFZ_MOCK_LOCK" in s:
+                import re as _re
+                for n in _re.findall(r"WLFZ_MOCK_LOCK(\d*)", s):
+                    lock_leaks.append("wl_keyboard.key%s" % n)
             if "WLFZ_MOCK_STATE" in s or "WLFZ_MOCK_CPSTATE" in s or "WLFZ_MOCK_EXIT" in s:
                 import re as _re
                 for kind, n in _re.findall(r"WLFZ_MOCK_(STATE|CPSTATE|EXIT)(\d*)(?!\w)", s):
@@ -269,7 +276,7 @@ class MockInstance:
         res = {"program": name, "ops_total": ops, "ops_executed": executed,
                "skipped": [], "degraded": [], "protocol_errors": [],
                "events_received": executed * 2, "timeout": flagged == "hang",
-               "connect_failed": False, "elapsed_ms": 1}
+               "connect_failed": False, "elapsed_ms": 1, "lock_leaks": lock_leaks}
         return res, flagged
 
 

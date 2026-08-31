@@ -676,6 +676,24 @@ class Worker:
         return Program.parse("\n".join(lines) + "\n")
 
     # --- one execution; returns (bucketed|None, rc, status)
+    def lock_violations(self, results):
+        """The client's lock_leaks: input a client got while another
+        client's session lock was in effect, as state violations: the
+        client sees them on any compositor, so a target without named
+        checks always gets them; one with them, if lock_leak is on."""
+        if not self.state_checks:
+            return []
+        if not hasattr(self, "_lock_on"):
+            fn = getattr(targets.load(current_spec().target), "state_check_names", None)
+            try:
+                self._lock_on = fn is None or "lock_leak" in fn(self.state_checks)
+            except ValueError:
+                self._lock_on = False
+        if not self._lock_on:
+            return []
+        return sorted({"lock:leak(%s)" % e for r in results or [] if isinstance(r, dict)
+                       for e in (r.get("lock_leaks") or [])})
+
     def exec_prog(self, prog):
         path = os.path.join(self.work, "cur.wlfz")
         with open(path, "w") as f:
@@ -713,6 +731,9 @@ class Worker:
         bucketed = classify(raw) if self.coverage else None
         # before any reboot (which deletes the instance dir and its logs)
         self.collect_ubsan(prog)
+        lv = self.lock_violations(results)
+        if lv:
+            self._cp_viol = sorted(set(self._cp_viol) | set(lv))
         if results:
             try:
                 self.rq.account(prog, results[0], self.model)
@@ -1198,8 +1219,10 @@ class Worker:
             rp = os.path.join(self.work, "rep.jsonl")
             cb = (lambda _i: seen.update(self.bk.state_check("checkpoint", checks))) \
                 if mode == "state" else None
-            rc, _ = self.bk.run_client(paths, rp, timeout=12 + len(paths) // 4,
-                                       on_checkpoint=cb, env=self.replay_env)
+            rc, res = self.bk.run_client(paths, rp, timeout=12 + len(paths) // 4,
+                                         on_checkpoint=cb, env=self.replay_env)
+            if mode == "state":
+                seen.update(self.lock_violations(res))
             state = self.bk.settle()
             status = self.bk.status()
             if mode == "state" and not status and state == "ok":
