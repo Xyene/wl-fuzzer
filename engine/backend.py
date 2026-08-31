@@ -75,7 +75,8 @@ class MockInstance:
         self._map = bytearray(MAP_SIZE)
         self._ub_pending = []
         self._ub_seen = set()      # like libubsan: one report per location per boot
-        # WLFZ_MOCK_STATE<n>: a state violation that stays (like a leaked
+        # WLFZ_MOCK_STATE<n> (not WLFZ_MOCK_STATE_<WORD>, a state-feedback
+        # feature): a state violation that stays (like a leaked
         # workspace); WLFZ_MOCK_CPSTATE<n>: one only while the program's
         # windows are up; WLFZ_MOCK_EXIT<n>: an ASan report at exit
         self._state = {"checkpoint": set(), "post": set()}
@@ -250,7 +251,7 @@ class MockInstance:
                         "report": loc + ": runtime error: mock overflow"})
             if "WLFZ_MOCK_STATE" in s or "WLFZ_MOCK_CPSTATE" in s or "WLFZ_MOCK_EXIT" in s:
                 import re as _re
-                for kind, n in _re.findall(r"WLFZ_MOCK_(STATE|CPSTATE|EXIT)(\d*)", s):
+                for kind, n in _re.findall(r"WLFZ_MOCK_(STATE|CPSTATE|EXIT)(\d*)(?!\w)", s):
                     if kind == "EXIT":
                         self._exit = n
                     else:
