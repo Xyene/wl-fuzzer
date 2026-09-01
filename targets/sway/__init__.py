@@ -15,7 +15,8 @@ CTL_POLICY = os.path.join(HERE, "ctl_allowlist.txt")
 CTL_ENV = "SWAYSOCK"
 # file the client's checkpoints write GET_TREE replies to (state_features)
 STATE_ENV = "WLFZ_STATE_OUT"
-INSTANCE_ARGS = "build=asan|planted|plain[-input][-xwl] (or root=PREFIX), variant=PROFILES"
+INSTANCE_ARGS = ("build=asan|planted|plain[-input][-ndebug][-xwl] (or root=PREFIX), "
+                 "variant=PROFILES")
 # programs with `x11` ops, loaded next to the other seeds when X11 is on
 X11_SEEDS = os.path.join(HERE, "seeds-xwl")
 
