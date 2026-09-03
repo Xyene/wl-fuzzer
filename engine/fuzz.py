@@ -123,6 +123,19 @@ def x11_spec(spec):
     return TargetSpec(**d)
 
 
+def ndebug_spec(spec):
+    """`spec` with the target's NDEBUG build (sway: the -ndebug name of the
+    build), or None when the target has no such hook, the spec names no
+    build or that build is not installed."""
+    f = getattr(targets.load(spec.target), "ndebug_build", None)
+    b = f(spec.build) if f and spec.build and not spec.root else None
+    if not b:
+        return None
+    d = {k: getattr(spec, k) for k in spec.FIELDS}
+    d["build"] = b
+    return TargetSpec(**d)
+
+
 def make_x11():
     """X11 op source for the mutator, or None (weight 0 or no X server)."""
     w = int(os.environ.get("WLFZ_X11_WEIGHT", "6"))
@@ -279,6 +292,7 @@ class Shared:
         mgr = mp.Manager()
         self.seen_sigs = mgr.dict()        # stack_sig_hash -> attempts|"confirmed"
         self.hits = mgr.dict()             # stack_sig_hash -> occurrences
+        self.build_hits = mgr.dict()       # (stack_sig_hash, build, kind) -> occurrences
         self.ubsan_sites = mgr.dict()      # site key -> "known" | "new"
         self.ubsan_hits = mgr.dict()       # site key -> reports seen (<= 1 per boot)
         self.counters = mgr.dict(execs=0, crashes=0, hangs=0, corpus=0,
@@ -344,10 +358,11 @@ class Worker:
     def __init__(self, wid, build, out, shared, seeds, coverage, restart_n,
                  last_k, mock, run_until, rng_seed=1234, ubsan_nonfatal=False,
                  config_variants=False, state_checks=None, exit_reports=False,
-                 x11_spec=None):
+                 x11_spec=None, ndebug_spec=None):
         self.wid = wid
         self.config_variants = config_variants
         self.x11_spec = x11_spec       # --x11-workers: this worker's X11 spec
+        self.ndebug_spec = ndebug_spec  # --ndebug-workers: this worker's NDEBUG spec
         self.state_checks = state_checks
         self.exit_reports = exit_reports
         self.build = build
@@ -570,6 +585,8 @@ class Worker:
         return progs
 
     def save_corpus(self, prog, tag):
+        if getattr(self, "ndebug_spec", None) is not None:
+            return None    # an NDEBUG worker only reads the corpus
         # monotonic per-worker counter avoids an O(n) listdir on every save
         self._save_seq = getattr(self, "_save_seq", 0) + 1
         os.makedirs(self.corpus_dir, exist_ok=True)
@@ -712,6 +729,7 @@ class Worker:
         rc, results = self.bk.run_client([path], res_path, timeout=8,
                                          on_checkpoint=self._checkpoint
                                          if self.state_checks else None, env=env)
+        self.bump(**{"execs_build:" + str(self.build): 1})
         if self.state_fn:
             try:
                 feats, sigs = self.state_fn(self._state_path, prog)
@@ -763,6 +781,18 @@ class Worker:
             # run.sh) and mutator use the X11 build
             set_spec(self.x11_spec)
             self.build = self.x11_spec.build
+            self.mut.ctl = make_ctl()
+            self.mut.x11 = make_x11()
+        if self.ndebug_spec is not None:
+            # this process only: the NDEBUG build, a consumer of the corpus.
+            # Its binaries differ from the main build's, so their edges
+            # would be noise in the shared coverage map: no coverage, no
+            # state feedback, nothing saved to the corpus (save_corpus).
+            set_spec(self.ndebug_spec)
+            self.build = self.ndebug_spec.build
+            self.coverage = False
+            self.state_mode = "off"
+            self.state_fn = self.state_env = self.replay_env = None
             self.mut.ctl = make_ctl()
             self.mut.x11 = make_x11()
         try:
@@ -931,6 +961,17 @@ class Worker:
 
     # --- findings (crashes + hangs) ---------------------------------------
 
+    def count_build_hit(self, key, kind):
+        """One more occurrence of bucket `key`, as a `kind` finding, on this
+        worker's build (hits_by_build.json; caller holds vlock). The kind
+        tells a build that asserts from one that crashes on in the same
+        frames: one bucket (same stack_sig), kind assert on the asserting
+        build and asan on the NDEBUG one."""
+        bh = getattr(self.sh, "build_hits", None)
+        if bh is not None:
+            k = (key, str(self.build), kind or "")
+            bh[k] = bh.get(k, 0) + 1
+
     def handle_finding(self, prog, rc, state, status):
         is_hang = (state == "hang") or (rc == 5) or (status and status.get("kind") == "hang")
         if is_hang and not (status and status.get("kind") not in ("hang", None)):
@@ -952,6 +993,7 @@ class Worker:
             key = hang_key(sig)
             with self.sh.vlock:
                 self.sh.hits[key] = self.sh.hits.get(key, 0) + 1
+                self.count_build_hit(key, "hang")
                 st = self.sh.seen_sigs.get(key)
                 if st == "confirmed":
                     return
@@ -1067,6 +1109,7 @@ class Worker:
         # may be retried a few times (a later hit might reproduce).
         with self.sh.vlock:
             self.sh.hits[sig_hash] = self.sh.hits.get(sig_hash, 0) + 1  # every occurrence
+            self.count_build_hit(sig_hash, kind)
             st = self.sh.seen_sigs.get(sig_hash)
             if st == "confirmed":
                 return
@@ -1340,6 +1383,21 @@ def cmd_run(args):
                              "and its X11 build installed with the same coverage layout "
                              "(target x11_build)\n" % workers)
             sys.exit(2)
+    # --ndebug-workers: the N workers before the --config-variant-workers
+    # ones (after the X11 ones; never worker 0, which primes the corpus)
+    nspec, nd_lo, nd_hi = None, workers, workers
+    if args.ndebug_workers:
+        nspec = ndebug_spec(current_spec())
+        nd_hi = workers - (args.config_variant_workers or 0)
+        nd_lo = nd_hi - args.ndebug_workers
+        if nspec is None or args.ndebug_workers < 0 or nd_lo < max(1, args.x11_workers or 0):
+            sys.stderr.write("[engine] --ndebug-workers needs the target's NDEBUG build "
+                             "installed (target ndebug_build) and room next to worker 0, "
+                             "--x11-workers and --config-variant-workers (%d workers)\n"
+                             % workers)
+            sys.exit(2)
+        sys.stderr.write("[engine] workers %d..%d: %s (no coverage, corpus read-only)\n"
+                         % (nd_lo, nd_hi - 1, nspec.build))
     if args.config_variants:
         if current_spec().variant:
             sys.stderr.write("[engine] --config-variants and --variant exclude each other\n")
@@ -1381,6 +1439,7 @@ def cmd_run(args):
                        args.config_variant_workers is None
                        or wid >= workers - args.config_variant_workers),
                    x11_spec=xspec if wid < (args.x11_workers or 0) else None,
+                   ndebug_spec=nspec if nd_lo <= wid < nd_hi else None,
                    state_checks=None if args.state_checks == "none" else args.state_checks,
                    exit_reports=args.exit_reports)
         p = mp.Process(target=w.run, name="w%d" % wid)
@@ -1416,6 +1475,7 @@ def cmd_run(args):
         write_periodic(out, shared, workers)
         # stamp final occurrence counts into each crash dir's (and each
         # stack-keyed hang dir's) repro.json
+        hbb = hits_by_build(shared)
         for sub in ("crashes", "hangs", "state"):
             cdir = os.path.join(out, sub)
             if not os.path.isdir(cdir):
@@ -1426,6 +1486,7 @@ def cmd_run(args):
                     try:
                         r = json.load(open(rj))
                         r["hits"] = shared.hits.get(name, 1)
+                        r["hits_by_build"] = hbb.get(name, {})
                         atomic_json(rj, r, indent=2)
                     except Exception:
                         pass
@@ -1474,6 +1535,9 @@ def write_stats(path, shared, workers, args, final=False):
         "config_variants": bool(getattr(args, "config_variants", False)),
         "config_variant_workers": getattr(args, "config_variant_workers", None),
         "x11_workers": getattr(args, "x11_workers", None),
+        "ndebug_workers": getattr(args, "ndebug_workers", None),
+        "execs_by_build": {k.split(":", 1)[1]: v for k, v in sorted(c.items())
+                           if k.startswith("execs_build:")},
         "variant": current_spec().variant,
         "workers_died": c.get("workers_died", 0),
         "state_feedback": getattr(args, "state_feedback", "off"),
@@ -1489,11 +1553,22 @@ def write_stats(path, shared, workers, args, final=False):
     atomic_json(path, data, indent=2)
 
 
+def hits_by_build(shared):
+    """bucket -> {build: {kind: occurrences}}"""
+    out = {}
+    for (key, build, kind), n in sorted(dict(shared.build_hits).items()):
+        out.setdefault(key, {}).setdefault(build, {})[kind] = n
+    return out
+
+
 def write_periodic(out, shared, workers):
-    """hits.json, ubsan_hits.json, site.json hit counts, merged reqstats.json.
-    Parent-only writer (workers create site dirs once), all atomic."""
+    """hits.json, hits_by_build.json, ubsan_hits.json, site.json hit counts,
+    merged reqstats.json. Parent-only writer (workers create site dirs
+    once), all atomic."""
     try:
         atomic_json(os.path.join(out, "hits.json"), dict(sorted(dict(shared.hits).items())))
+        atomic_json(os.path.join(out, "hits_by_build.json"),
+                    dict(sorted(hits_by_build(shared).items())))
     except Exception:
         pass
     try:
@@ -1636,6 +1711,7 @@ class _SoloShared:
         self.vlock = _Nop()
         self.seen_sigs = {}
         self.hits = {}
+        self.build_hits = {}
         self.ubsan_sites = {}
         self.ubsan_hits = {}
         import collections
@@ -1941,6 +2017,14 @@ def main():
                         "Worker 0 primes the corpus, so the X11 seeds run with an X "
                         "server. --config-variant-workers takes the last workers, so the "
                         "two sets don't overlap while their sum <= --workers")
+    r.add_argument("--ndebug-workers", dest="ndebug_workers", type=int, default=None,
+                   metavar="N",
+                   help="N workers fuzz the target's NDEBUG build (sway: BUILD-ndebug, "
+                        "built with -Db_ndebug=true as distributions ship it): the N "
+                        "before the --config-variant-workers ones, after the "
+                        "--x11-workers ones, never worker 0. They mutate the corpus "
+                        "without coverage and never add to it; findings record that "
+                        "build, hits_by_build.json counts each bucket's hits per build")
     r.add_argument("--x11-weight", dest="x11_weight", type=int, default=6,
                    help="mutator weight of x11 ops when the target runs an X server "
                         "(sway: an -xwl build or WLFZ_SWAY_XWAYLAND=1); 0: never")

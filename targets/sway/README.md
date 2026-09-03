@@ -459,6 +459,27 @@ a failed assertion is not where the run ends:
 
 So an asserting build stops at the first broken invariant, and a crash
 that users of a release build hit past it never shows up.
+`fuzz.py run --ndebug-workers K` runs K workers on `BUILD-ndebug`
+(`ndebug_build`), e.g. `asan-input-ndebug` next to `asan-input`, built
+from the same source.
+
+Triage: a bucket found on an `-ndebug` build (`repro.json` `build`,
+`hits_by_build.json`) is release-only when it does not reproduce with
+`--build` set to the asserting build. If that replay aborts in an
+assertion (kind `assert`: `_sway_assert`, or `Assertion ... failed`)
+that the `-ndebug` crash's stack or log passes (`[ERROR] [FILE:LINE]
+FUNC:` before the crash in `report.txt`), it is a "past the assert"
+finding: the assertion names the broken invariant, and the `-ndebug`
+crash is what users hit. When the crash is in the assertion's own
+frames, both share one bucket (same `stack_sig`): `hits_by_build.json`
+then shows kind `assert` on the asserting build and e.g. `asan` on the
+`-ndebug` one. Example: `assert(sway_keyboard)` in
+`seat_keyboard_notify_enter` (`sway/input/seat.c`) aborts; on the
+`-ndebug` build the same programs give a UBSan "member access within
+null pointer" and an ASan SEGV two lines later.
+A tripped assertion no longer ends the instance, so the crash can come
+several programs later; replay an unconfirmed `-ndebug` bucket from its
+`orig/` programs.
 
 ### Planted bugs (validation only)
 
