@@ -112,6 +112,32 @@ for n in os.listdir(os.path.join(out, "crashes"))[:1]:
     rj = json.load(open(os.path.join(out, "crashes", n, "repro.json")))
     check("final_stamp_hits_by_build", rj.get("hits_by_build") == hb.get(n), (rj, hb))
 
+# a second run into the same out dir adds to the per-build hits, and a
+# bucket it doesn't hit keeps its stamp
+fake = {"0000feedbeef": {"mock-ndebug": {"asan": 3}}}
+with open(os.path.join(out, "hits_by_build.json"), "w") as f:
+    json.dump(dict(hb, **fake), f)
+old = os.path.join(out, "crashes", "0000deadbeef")
+os.makedirs(old)
+with open(os.path.join(old, "repro.json"), "w") as f:
+    json.dump({"confirmed": True, "kind": "asan", "stack_sig": "x",
+               "hits_by_build": {"mock-ndebug": {"asan": 2}}}, f)
+r = run(out, "--workers", "3", "--ndebug-workers", "1", duration="4")
+check("rerun_ok", r.returncode == 0, r.stderr[-800:])
+hb2 = json.load(open(os.path.join(out, "hits_by_build.json")))
+check("rerun_keeps_old_hits", hb2.get("0000feedbeef") == fake["0000feedbeef"], hb2)
+check("rerun_counts_kept", all(hb2.get(n, {}).get(b, {}).get(k, 0) >= c
+                               for n, v in hb.items() for b, ks in v.items()
+                               for k, c in ks.items()), (hb, hb2))
+check("rerun_counts_grow", sum(c for v in hb2.values() for ks in v.values() for c in ks.values())
+      > sum(c for v in dict(hb, **fake).values() for ks in v.values() for c in ks.values()),
+      (hb, hb2))
+check("unhit_stamp_kept", json.load(open(os.path.join(old, "repro.json"))).get("hits_by_build")
+      == {"mock-ndebug": {"asan": 2}})
+for n in hb:
+    now = json.load(open(os.path.join(out, "crashes", n, "repro.json"))).get("hits_by_build")
+    check("rerun_stamp_%s" % n, now == hb2.get(n), (hb2.get(n), now))
+
 # placement: before the config-variant workers, never worker 0
 r = run(os.path.join(tmp, "o2"), "--workers", "4", "--ndebug-workers", "1", "--config-variants",
         "--config-variant-workers", "2", duration="3")
