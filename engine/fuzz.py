@@ -42,6 +42,7 @@ from wlfz import Program, Line
 from model import Model
 from mutate import Mutator, Ctl
 from x11gen import X11Gen
+from bufgen import UploadFailGen
 import backend as backend_mod
 from reqstats import ReqStats, merge as rq_merge, atomic_json
 import targets
@@ -141,6 +142,12 @@ def make_x11():
     w = int(os.environ.get("WLFZ_X11_WEIGHT", "6"))
     inp = os.environ.get("WLFZ_X11_INPUT") == "1"
     return X11Gen(weight=w, input=inp) if w > 0 and x11_enabled() else None
+
+
+def make_upload(model):
+    """Failing-upload buffer source for the mutator, or None (weight 0)."""
+    w = int(os.environ.get("WLFZ_UPLOAD_FAIL_WEIGHT", "0"))
+    return UploadFailGen(weight=w, globals=model.globals) if w > 0 else None
 
 
 def state_hooks(mock, force=False):
@@ -377,7 +384,8 @@ class Worker:
         self.rng = random.Random(rng_seed + wid)
         self.ubsan_nonfatal = ubsan_nonfatal
         self.model = load_model(mock)
-        self.mut = Mutator(self.model, make_ctl(), corpus=[], rng=self.rng, x11=make_x11())
+        self.mut = Mutator(self.model, make_ctl(), corpus=[], rng=self.rng, x11=make_x11(),
+                           upload=make_upload(self.model))
         self.corpus_dir = os.path.join(out, "corpus")
         self.crash_dir = os.path.join(out, "crashes")
         self.hang_dir = os.path.join(out, "hangs")
@@ -2066,6 +2074,11 @@ def main():
                    help="x11 ops also include input: key/pointer event masks, focus "
                         "with revert modes, keyboard and pointer grabs, pointer warps "
                         "(off: the x11 ops generated before these existed)")
+    r.add_argument("--upload-fail-weight", dest="upload_fail_weight", type=int, default=0,
+                   help="mutator weight of client buffers that wl_shm accepts but the "
+                        "renderer can't upload (16-bit, odd width, tight stride), "
+                        "alternated with good ones on each surface role "
+                        "(engine/bufgen.py); 0: never")
     r.add_argument("--state-feedback", dest="state_feedback", default="off",
                    choices=("off", "observe", "keep"),
                    help="sample the compositor's state at checkpoints in each program "
@@ -2113,6 +2126,7 @@ def main():
     os.environ["WLFZ_CTL_GEN_RATIO"] = str(getattr(args, "ctl_gen_ratio", 0.0))
     os.environ["WLFZ_X11_WEIGHT"] = str(getattr(args, "x11_weight", 6))
     os.environ["WLFZ_X11_INPUT"] = "1" if getattr(args, "x11_input", False) else "0"
+    os.environ["WLFZ_UPLOAD_FAIL_WEIGHT"] = str(getattr(args, "upload_fail_weight", 0))
     os.environ["WLFZ_STATE_FB"] = getattr(args, "state_feedback", "off")
     os.environ["WLFZ_STATE_MAX_SHARE"] = str(getattr(args, "state_max_share", 0.0))
     args.func(args)
