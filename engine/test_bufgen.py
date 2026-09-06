@@ -63,6 +63,9 @@ def verify(lines):
             for ref in re.findall(r"\$ev!?:([A-Za-z0-9_]+)\.", tok):
                 if ref not in defined:
                     probs.append("undefined $ev host %s" % ref)
+        for nm in names_defined(ln):
+            if nm in defined:
+                probs.append("%s defined twice" % nm)
         defined.update(names_defined(ln))
         if ln.kind != "req":
             continue
