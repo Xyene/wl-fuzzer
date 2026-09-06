@@ -1,0 +1,27 @@
+# wlfz v1
+# An X client calls XKillClient on the window manager while two X11
+# toplevels are mapped, the newer one focused: the window manager is torn
+# down as when Xwayland crashes. Another X client then maps a window on
+# the unmanaged X server; once the program's X clients are gone,
+# Xwayland exits and the compositor restarts it.
+x11 connect x0
+x11 create x0 w0 root 0 0 640 480
+x11 prop w0 WM_NAME STRING 8 s:"x-a"
+x11 map w0
+x11 sync x0
+x11 create x0 w1 root 0 0 640 480
+x11 prop w1 WM_NAME STRING 8 s:"x-b"
+x11 map w1
+x11 sync x0
+wait 100
+x11 sync x0
+x11 killwm x0
+x11 connect x1
+x11 create x1 w2 root 0 0 640 480
+x11 prop w2 WM_NAME STRING 8 s:"x-c"
+x11 map w2
+x11 sync x1
+wait 100
+wait 100
+x11 sync x1
+x11 getprop w2 WM_STATE

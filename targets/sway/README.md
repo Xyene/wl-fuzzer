@@ -383,6 +383,34 @@ Off by default. It is on for `*-xwl` builds (`build.json` has
   pointer `warp`, and override-redirect menus without a window type that
   take the focus and grab the keyboard. Keys and clicks come from the
   `synth` ctl commands of `-input` builds.
+- `--x11-kill` (off by default; without it the generated x11 ops are the
+  same as before it existed) makes the X server die while X toplevels
+  are mapped, as when Xwayland crashes under a user's open X windows
+  (sway issue 9321): `x11 killserver segv|kill` signals the instance's
+  Xwayland, `x11 killwm X` is an X client's XKillClient on the window
+  manager (Xwayland, started with `-terminate`, exits once the program's
+  X clients are gone). wlroots restarts an Xwayland that lived more than
+  5 s, and the program goes on with new X clients on the restarted one.
+  Pass `--seeds targets/sway/seeds-xwl-kill` too (two seeds: two
+  toplevels, the newer one focused, then each kill). To keep this
+  working:
+  - The client skips a kill of an Xwayland younger than 6.1 s
+    (`x11_server_young`: it would not come back). A replay (anything but
+    the fuzzing loop's first run of a program: the novelty re-run,
+    confirmation and minimization boots, `cmin`, `harness/repro.py`)
+    first waits until Xwayland is that old (`before_client`), so the
+    op runs as it did while fuzzing.
+  - The ops write `kill WRAPPER PID` / `killwm WRAPPER PID` to
+    `xwayland.status` (the client's `WLFZ_XWL_STATUS`) before acting.
+    That Xwayland's exit (after killwm: with status 0) is not an
+    `xwayland` finding; a later death is classified from its own
+    Xwayland's output (the wrapper marks each start in `xwayland.log`).
+  - After such a program the instance waits (3 s at most) until the
+    restarted Xwayland is managed (a WM owns `WM_S0`); if it is not, the
+    engine reboots the instance (`needs_restart`, `target_restarts` in
+    `stats.json`), which is not a finding.
+  - `stats.json` counts kills done (`x11_kills`), skipped as too young
+    (`x11_kills_young`) and servers back within the op (`x11_kills_back`).
 - `sweeps/gen_sweep.py --x11` adds X states (an override-redirect window
   holding the keyboard over a layout or on an empty workspace, a menu, a
   managed X window, a locked session over a grabbing window) and X
@@ -390,10 +418,13 @@ Off by default. It is on for `*-xwl` builds (`build.json` has
   grab, click, warp, destroy while grabbed). x0 logs its events (`x11 log`), so
   results show which X window got which key.
 
-`tests/test_xwl_live.py seeds|kill|planted` checks the seeds (each has a
-positive check: `[criteria] mark` ctl commands that must match or fail,
-expected X events, `getprop`/`getgeom` reads), the attribution of an
-Xwayland killed with SIGSEGV, and the planted X1 bug.
+`tests/test_xwl_live.py seeds|kill|killops|planted` checks the seeds
+(each has a positive check: `[criteria] mark` ctl commands that must
+match or fail, expected X events, `getprop`/`getgeom` reads), the
+attribution of an Xwayland killed with SIGSEGV, the kill ops (the
+`seeds-xwl-kill` seeds as replays: sway restarts Xwayland, no finding,
+the next program gets a managed Xwayland; skipped on a young one), and
+the planted X1 bug.
 
 ## Builds
 

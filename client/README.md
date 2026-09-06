@@ -244,6 +244,10 @@ x11 selown X SELECTION W|none     SetSelectionOwner
 x11 convsel W SELECTION TARGET PROPERTY
 x11 getprop W ATOM                read a property into the result (x11.read)
 x11 getgeom W                     read the geometry into the result (x11.read)
+x11 killserver segv|kill          the X server dies (SIGSEGV or SIGKILL), as when
+                                  Xwayland crashes; then wait (bounded) until a new
+                                  one has started
+x11 killwm X                      XKillClient on the window manager (WM_S0's owner)
 ```
 
 MASK is `none` or event names joined by commas: `key` (KeyPress,
@@ -252,6 +256,18 @@ KeyRelease), `button` (ButtonPress, ButtonRelease), `motion`, `enter`
 `property`, `exposure`. `grab` waits for the reply and records its status
 in the result as `WINDOW.grab_kbd` / `WINDOW.grab_ptr`: `success`,
 `already_grabbed`, `invalid_time`, `not_viewable`, `frozen`, or `error`.
+
+`killserver` and `killwm` act on the Xwayland whose first argument is
+`$WLFZ_DISPLAY` (wlroots starts it as `Xwayland :N ...`), and only on
+one older than 6.1 s: wlroots restarts an Xwayland that dies only if it
+lived more than 5 s (else `x11_server_young`). Before acting they append
+`kill WRAPPER PID` or `killwm WRAPPER PID` to `$WLFZ_XWL_STATUS` (if
+set; the sway target's attribution of Xwayland deaths,
+`targets/sway/xwl.py`). After `killserver` every connection is gone:
+the slots are free for a new `connect`, and the windows' names are
+forgotten. After `killwm` the server and the connections live on, with
+no window manager; Xwayland, started with `-terminate`, exits once its
+last client has gone, and wlroots restarts it.
 
 Window ops use the connection that created the window. A destroyed
 window's name still resolves to its old XID. Atoms are interned by name.
@@ -266,7 +282,10 @@ The result line gets an `"x11"` object when the program used x11 ops:
 (connections the server closed, e.g. a WM's `XKillClient`), `read`
 (`getprop`/`getgeom` values by `WINDOW.ATOM` / `WINDOW.geometry`, `.2`,
 `.3` for later reads; `grab` statuses too) and `no_wm` (connections that
-saw no WM). With
+saw no WM). When a `killserver` or `killwm` ran or was skipped as too young, it
+also has `kill`: how many
+`server` and `wm` kills ran, were skipped as too `young`, and after how
+many the X server was `back` within the op. With
 `x11 log X`, it also has `log`: one line per event or error read on a
 logged connection, in the order read, `"OP CONN EVENT WINDOW FIELDS"` (and
 `log_dropped` past 512 lines). OP is the index of the op that read it (a
@@ -303,7 +322,9 @@ reasons: `x11_unsupported` (client built with `X11=0`), `x11_no_display`,
 `x11_connect_failed`, `x11_already_connected`, `x11_no_conn`,
 `x11_conn_dead`, `x11_unknown_name`, `x11_name_taken`, `x11_syntax`,
 `x11_limit` (4 connections, 256 windows, 64 KiB per property),
-`x11_x_error` (an atom could not be interned), `x11_timeout`.
+`x11_x_error` (an atom could not be interned), `x11_timeout`,
+`x11_no_server` (no Xwayland of `$WLFZ_DISPLAY` to kill),
+`x11_server_young`, `x11_no_wm` (nobody owns WM_S0).
 
 ## Exit codes / skip reasons
 

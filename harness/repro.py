@@ -112,6 +112,8 @@ def repro(spec, programs, settle_timeout=2.0,
             # target hooks between programs, as the engine's backend runs them
             if hasattr(inst, "before_program"):
                 inst.before_program()
+            if hasattr(inst, "before_client"):
+                inst.before_client([prog], replay=True)
             entry = run_program(inst, client, prog, client_timeout, trace, keep_stderr,
                                 (lambda _i: check("checkpoint")) if state_checks else None)
             if hasattr(inst, "program_done"):
