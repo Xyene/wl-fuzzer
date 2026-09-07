@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """A passive sway IPC client, as a status bar is (swaybar, waybar).
 
-    ipcsub.py SWAYSOCK STATS_JSON
+    ipcsub.py SWAYSOCK STATS_JSON [INVALID_TXT]
 
 Subscribes to every event type, then reads and parses each event until
 sway goes away. Like waybar's sway modules, it answers a workspace,
@@ -17,9 +17,17 @@ and one over MAX_PARSE bytes is skipped unparsed. Prints "ready" on
 stdout once the first subscription is acknowledged. On exit (sway gone,
 SIGTERM, or the parent gone) writes its counters to STATS_JSON.
 
+Parsing is strict, as statecheck.loads: a NaN or Infinity (which Python's
+json takes, but JSON doesn't) or bytes that aren't UTF-8 are counted
+under "invalid_json", by the field holding the constant, "utf8" or
+"syntax" (a message that isn't JSON at all, also a parse error), and
+each such detail is appended to INVALID_TXT as a line the first time it
+is seen, for the instance's state checks (ipc:invalid_json).
+
 Python 3, stdlib only.
 """
 import json
+import math
 import os
 import select
 import signal
@@ -43,13 +51,35 @@ MAX_PARSE = 4 << 20
 MAX_RECONNECTS = 20
 
 
+class NonFinite(ValueError):
+    pass
+
+
+def reject(const):
+    raise NonFinite(const)
+
+
+def nonfinite_keys(o, out):
+    stack = [(o, "?")]
+    while stack:
+        o, key = stack.pop()
+        if isinstance(o, float):
+            if not math.isfinite(o):
+                out.add(key)
+        elif isinstance(o, dict):
+            stack.extend((v, k) for k, v in o.items())
+        elif isinstance(o, list):
+            stack.extend((v, key) for v in o)
+
+
 def msg(t, payload=b""):
     return MAGIC + HDR.pack(len(payload), t) + payload
 
 
 class Sub:
-    def __init__(self, path):
+    def __init__(self, path, invalid_path=None):
         self.path = path
+        self.invalid_path = invalid_path
         self.sock = None
         self.inbuf = bytearray()
         self.outbuf = bytearray()
@@ -82,11 +112,40 @@ class Sub:
         if len(body) > MAX_PARSE:
             self.st["skipped_big"] += 1
             return None
+        bad = set()
         try:
-            return json.loads(body)
-        except (ValueError, RecursionError):
+            try:
+                text = body.decode("utf-8")
+            except UnicodeDecodeError:
+                bad.add("utf8")
+                text = body.decode("utf-8", "replace")
+            try:
+                v = json.loads(text, parse_constant=reject)
+            except NonFinite:
+                v = json.loads(text)
+                nonfinite_keys(v, bad)
+        except ValueError:
             self.st["parse_errors"] += 1
-            return None
+            bad.add("syntax")
+            v = None
+        except RecursionError:
+            self.st["parse_errors"] += 1
+            v = None
+        if bad:
+            self.invalid(bad)
+        return v
+
+    def invalid(self, details):
+        inv = self.st.setdefault("invalid_json", {})
+        new = [d for d in sorted(details) if d not in inv]
+        for d in details:
+            inv[d] = inv.get(d, 0) + 1
+        if new and self.invalid_path:
+            try:
+                with open(self.invalid_path, "a", encoding="utf-8") as f:
+                    f.write("".join(d + "\n" for d in new))
+            except OSError:
+                pass
 
     def handle(self, t, body):
         if t & 0x80000000:
@@ -185,10 +244,10 @@ def write_stats(path, st):
 
 
 def main():
-    if len(sys.argv) != 3:
-        sys.stderr.write("usage: ipcsub.py SWAYSOCK STATS_JSON\n")
+    if len(sys.argv) not in (3, 4):
+        sys.stderr.write("usage: ipcsub.py SWAYSOCK STATS_JSON [INVALID_TXT]\n")
         return 2
-    sub = Sub(sys.argv[1])
+    sub = Sub(sys.argv[1], sys.argv[3] if len(sys.argv) == 4 else None)
 
     def term(*_):
         sub.st["end"] = "sigterm"

@@ -47,9 +47,13 @@ answers workspace, window, output and input events with `GET_WORKSPACES`,
 event JSON only when someone listens (`ipc_has_event_listeners`), so without
 it none of that code runs. sway's IPC writes never block: a reader 4 MB
 behind is dropped, and the subscriber then reconnects. Its counters (events
-per type, replies, parse errors, reconnects) go to `ipcsub.json` in the
-instance dir and are in `inst.ipcsub_stats` after `stop()`; with
-`WLFZ_SWAY_IPCSUB_LOG=FILE` each instance appends them to FILE.
+per type, replies, parse errors, reconnects, invalid JSON) go to
+`ipcsub.json` in the instance dir and are in `inst.ipcsub_stats` after
+`stop()`; with `WLFZ_SWAY_IPCSUB_LOG=FILE` each instance appends them to
+FILE. It parses strictly, as the state checks do (`statecheck.loads`): a
+`NaN` or `Infinity` in an event or reply, or bytes that aren't UTF-8, is
+an `ipc:invalid_json(FIELD)` or `ipc:invalid_utf8` violation at the next
+state check (see [State checks](#state-checks)).
 
 Session locks don't outlive the program that made them: a program whose
 lock client exits while locked leaves an abandoned lock, and the instance
@@ -711,6 +715,18 @@ Each check holds on a correct sway in any state a program can leave:
 - Hidden scratchpad containers may be fullscreen, one per container
   (`disable_hidden_fullscreen_workspace`), and a seat may focus one
   that is global fullscreen.
+
+- sway's IPC replies and events must be JSON (RFC 8259). Python's
+  `json` takes `NaN`, `Infinity` and `-Infinity`, which json-c writes for
+  a non-finite double and which IPC clients in other languages reject, so
+  every reply the target reads (`instance.ipc_request`, `ipcsub.py`,
+  `state.py`) goes through `statecheck.loads`: the value still parses,
+  and the field holding it is reported, `ipc:invalid_json(percent)`. A
+  non-finite `percent` is how a NaN size shows (swaywm/sway#7076: a 0/0
+  width fraction from `resize` behind a fullscreen window spreads to
+  every sibling, whose rects become INT_MIN). A reply that doesn't parse
+  at all is `ipc:invalid_json(syntax)`, and bytes that aren't UTF-8 (a
+  client's title passed through) `ipc:invalid_utf8`.
 
 Not checked: a tiled container with a negative size. Tabs or stacks
 nested in too little space give one, and sway clamps the view

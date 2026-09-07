@@ -203,6 +203,57 @@ s["seats"] = None
 check("no_seats_no_ws_report", "tree:empty_hidden_workspace" not in run(s, "post"),
       run(s, "post"))
 
+# strict IPC JSON: NaN and Infinity parse, but are reported by field
+bad = set()
+v = S.loads(b'{"a": [{"percent": NaN, "rect": {"x": 1}}], "b": -Infinity, "c": 1.5}', bad)
+check("loads_nonfinite_parses", v["a"][0]["rect"]["x"] == 1 and v["c"] == 1.5, v)
+check("loads_nonfinite_fields", bad == {"percent", "b"}, bad)
+bad = set()
+S.loads(b'{"name": "ok \\u00e9", "percent": 0.5, "n": null}', bad)
+check("loads_valid_clean", bad == set(), bad)
+bad = set()
+v = S.loads(b'{"name": "\xff"}', bad)
+check("loads_utf8", bad == {"utf8"} and v["name"] == "\ufffd", (bad, v))
+bad = set()
+try:
+    S.loads(b'{"a": ', bad)
+    check("loads_syntax_raises", False)
+except ValueError:
+    check("loads_syntax_raises", bad == {"syntax"}, bad)
+bad = set()
+try:
+    S.loads(b'{"percent": NaN, "a": ', bad)
+    check("loads_nonfinite_and_syntax_raises", False)
+except ValueError:
+    check("loads_nonfinite_and_syntax_raises", bad == {"syntax"}, bad)
+
+
+def fake_ipc(bodies):
+    """instance.ipc_request on canned reply bodies"""
+    def ipc(t, timeout=None, problems=None):
+        try:
+            return S.loads(bodies[t], problems)
+        except (KeyError, ValueError):
+            return None
+    return ipc
+
+
+sn = S.snapshot(fake_ipc({S.IPC_GET_TREE: b'{"id": 1, "type": "root", "percent": NaN}',
+                          S.IPC_GET_WORKSPACES: b"[]", S.IPC_GET_SEATS: b"[]"}))
+check("snapshot_invalid_json", sn["invalid_json"] == ["percent"] and
+      "ipc:invalid_json(percent)" in run(sn), sn)
+sn = S.snapshot(fake_ipc({S.IPC_GET_TREE: b'{"id": 1, "nodes": [', S.IPC_GET_WORKSPACES: b"[]",
+                          S.IPC_GET_SEATS: b"[]"}))
+check("snapshot_syntax_only", sn["tree"] is None and run(sn) == ["ipc:invalid_json(syntax)"],
+      sn)
+check("snapshot_no_reply", S.snapshot(fake_ipc({})) is None)
+s = snap([ws(10, "1", "HEADLESS-1")])
+s["invalid_json"] = ["utf8"]
+check("invalid_utf8", run(s) == ["ipc:invalid_utf8"], run(s))
+check("invalid_json_off", run(s, enabled=S.names("-invalid_utf8")) == [],
+      run(s, enabled=S.names("-invalid_utf8")))
+
+
 # selection
 check("names_default", S.names("default") == S.DEFAULT)
 check("names_none", S.names("none") == frozenset())

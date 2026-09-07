@@ -39,7 +39,7 @@ of F is the closest a program can see of them. Input held by an earlier
 program on the same instance is not seen.
 """
 import hashlib
-import json
+from targets.sway import statecheck
 
 LAYOUT = {"splith": "h", "splitv": "v", "tabbed": "t", "stacked": "s"}
 CHILD_SHAPES = 2   # distinct child shapes kept per level
@@ -299,7 +299,9 @@ def state_features(path, prog=None):
                 op = int(op)
                 if js.strip() != "=":    # "=": the previous tree again
                     tree = None
-                    tree = json.loads(js)
+                    # NaN etc. are statecheck's to report, not a reason
+                    # to drop the tree
+                    tree = statecheck.loads(js)
             except ValueError:
                 continue
             if not isinstance(tree, dict):
