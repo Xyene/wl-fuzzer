@@ -606,6 +606,8 @@ several programs later; replay an unconfirmed `-ndebug` bucket from its
   harness checks against real builds.
 - `tests/test_ubsan_live.py CRASHES_DIR`: non-fatal UBSan on the asan build,
   using three recorded crash buckets.
+- `tests/test_startup_sweep.py`: the startup sweep's condition table,
+  socket discovery, and that its buckets load with `--known` (no compositor).
 
 Results measured on the asan/planted/plain builds of sway master:
 
@@ -722,3 +724,42 @@ transient seat had focused is left after the seat goes away.
 
 `sweeps/` holds a layout-state x input-sequence sweep for `-input`
 builds; see `sweeps/README.md`.
+
+## Startup sweep
+
+Campaigns always start sway in a working environment, leaving startup,
+error-refusal, and teardown paths unexercised. `startup_sweep.py`
+starts one fresh sway per condition and buckets what breaks.
+
+```sh
+targets/sway/startup_sweep.py --build asan-input --out DIR --jobs 4
+targets/sway/startup_sweep.py --root PREFIX --out DIR --only a,b,xwl_*
+targets/sway/startup_sweep.py --list
+```
+
+- **Conditions**: `XDG_RUNTIME_DIR` (unset/missing/ro/file/root/`0755`/long),
+  Wayland display (taken, `wayland-0..32` locked, stale, nested + outer exit),
+  `SWAYSOCK` (missing/ro dir, existing file), XKB (missing/empty root, bad
+  layout/variant/rules/options/`xkb_file`), config & `-C` (missing/dir/empty,
+  include cycles, bad `output`/commands/blocks, failing `exec`), exit races
+  (`SIGTERM`/`SIGINT`/IPC `exit` at 0..2 s, subscriber, config errors), and
+  Xwayland (`force`/`enable` with missing/failing/crashing/hung binaries).
+- **Findings**: sway's own ASan/assert, non-fatal UBSan sites, unexpected
+  signals, and startup/exit hangs (gdb-sampled), confirmed by one re-run.
+  Clean non-zero exits are expected refusals, not findings; child reports
+  (`swaymsg`, `swaynag`, `swaybar`) are counted only in `results.jsonl`.
+- **Output**: engine format (`crashes/`, `hangs/`, `ubsan/`, `run.sh`,
+  usable with `--known`). `repro.json` has no programs and records
+  `condition`/`conditions`; `results.jsonl` records `reached` and
+  `self_exit`; `logs/` keeps each sway log.
+
+**Results** (111 conditions, 4 jobs on an ASan+UBSan build with
+Xwayland): 3 confirmed buckets — `wlr_backend_finish` assert on
+`rt_missing`/`rt_ro`/`rt_file`/`rt_root_ro`/`wl_locked` (no Wayland socket,
+backend destroyed with `new_output` listener attached); ASan SEGV in
+`ipc_has_event_listeners|ipc_event_shutdown|sway_terminate` on
+`xkb_root_empty_validate` (`sway_abort` before `ipc_init`, sway #8583);
+and a hang in `xwm_create|xwayland_mark_ready|xserver_handle_ready` on
+`xwl_hang_ready` (blocking `xcb_connect_to_fd` in the event loop,
+`SIGTERM` unhandled). Nested sway stays up when the outer sway exits;
+everything else exited cleanly.
