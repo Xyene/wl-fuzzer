@@ -67,12 +67,39 @@ CHECKS = {
     "invalid_utf8": ("post checkpoint",
                      "sway sent a string that isn't UTF-8 (a client's title or "
                      "app_id bytes, passed through)"),
+    # (the main thing that brings out huge rects is a NaN width or height; that
+    # node is then invalid_json(percent), not this)
+    "rect_range": ("post checkpoint",
+                   "a node's rect has a coordinate or size of 2^30 or more, or "
+                   "INT_MIN in a floating container (a NaN or an overflowing "
+                   "double converted to int)"),
+    # percent is (width / parent width) * (height / parent height), of the
+    # pending sizes (ipc_json_describe_container). Only for laid-out tiling:
+    # not floating or fullscreen containers, not tiling behind a fullscreen
+    # container (arrange_workspace skips it), on a powered-off output
+    # (arrange_output skips it) or anywhere while a container is global
+    # fullscreen (arrange_root lays out only that one, even from the
+    # scratchpad), and not with a size <= 0 (too little space, see above)
+    "percent_range": ("post checkpoint",
+                      "a laid-out tiled container's percent is below 0 or above 1: "
+                      "it is not inside its parent (detail: the parent's layout)"),
+    "percent_sum": ("post checkpoint",
+                    "the percents of a laid-out split's children add up to more "
+                    "than 1: they overlap"),
     # seen by wlfz-client (its lock_leaks), not over IPC: lock:leak(EVENT)
     "lock_leak": ("client", "a client got input while another client's session "
                   "lock was in effect"),
 }
 
 DEFAULT = frozenset(CHECKS)
+
+# percent rounding slack
+PERCENT_EPS = 1e-6
+# rect values at or past this are no real geometry (outputs are at most a
+# few thousand pixels, and commands move or size by at most 99999)
+RECT_MAX = 1 << 30
+# what x86 gives for a NaN or out-of-range double converted to int
+INT_MIN = -(1 << 31)
 
 
 class _NonFinite(ValueError):
@@ -143,6 +170,15 @@ def snapshot(ipc, timeout=3.0):
             "invalid_json": sorted(bad)}
 
 
+def _finite(v):
+    """`percent` is absent (null) or finite."""
+    return not isinstance(v, float) or math.isfinite(v)
+
+
+def _int(v):
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
 def _children(n):
     return (n.get("nodes") or []) + (n.get("floating_nodes") or [])
 
@@ -200,6 +236,54 @@ def _ptype(p):
     return t
 
 
+def _percent(n):
+    v = n.get("percent")
+    if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v):
+        return v
+    return None
+
+
+def _check_percent(nodes, outputs, add):
+    """percent_range and percent_sum, on workspaces (not the scratchpad)
+    without a fullscreen container, on a powered output; the caller has
+    made sure no container is global fullscreen."""
+    stale = {ws.get("id") for n, _p, ws, _s, _t, _g in nodes
+             if ws is not None and n.get("type") in ("con", "floating_con")
+             and n.get("fullscreen_mode")}
+    # arrange_output skips an output that is powered off (wlr_output
+    # disabled), and what moves to its workspaces keeps its old size
+    for o in outputs:
+        if o.get("power") is False:
+            stale |= {w.get("id") for w in o.get("nodes") or []}
+
+    def laid_out(n, p):
+        w, h = _size(n, p)
+        return w > 0 and h > 0
+    for n, p, ws, scratch, _top, _g in nodes:
+        t = n.get("type")
+        if t == "workspace":
+            ws = n
+        if scratch or ws is None or ws.get("name") == "__i3_scratch" or \
+                ws.get("id") in stale or p is None:
+            continue
+        if t == "con" and not n.get("fullscreen_mode"):
+            v = _percent(n)
+            if v is not None and laid_out(n, p) and laid_out(p, None) and \
+                    (v < -PERCENT_EPS or v > 1 + PERCENT_EPS):
+                add("tree", "percent_range", p.get("layout"))
+        # tiling children only: a workspace's floating ones are in
+        # floating_nodes
+        kids = n.get("nodes") or []
+        # (a workspace says fullscreen_mode 1)
+        if (t == "workspace" or t in ("con", "floating_con") and not n.get("fullscreen_mode")) \
+                and n.get("layout") in ("splith", "splitv") and kids and laid_out(n, p):
+            # (a child that is itself out of range is percent_range)
+            vs = [_percent(k) for k in kids]
+            if all(v is not None and -PERCENT_EPS <= v <= 1 + PERCENT_EPS for v in vs) and \
+                    all(laid_out(k, n) for k in kids) and sum(vs) > 1 + PERCENT_EPS:
+                add("tree", "percent_sum")
+
+
 def check(snap, phase="post", enabled=DEFAULT):
     if snap is None:
         return ["tree:no_reply"]
@@ -255,6 +339,14 @@ def check(snap, phase="post", enabled=DEFAULT):
     for n, p, ws, scratch, top, gfs in nodes:
         if scratch and top is not None:
             hidden[n.get("id")] = not gfs
+        if _finite(n.get("percent")):
+            # a floating container takes the size its client asks for
+            # (with floating_maximum_size -1 x -1): only INT_MIN there
+            floating = top is not None and top.get("type") == "floating_con"
+            r = n.get("rect") or {}
+            if any(_int(r.get(k)) and (r[k] == INT_MIN or not floating and abs(r[k]) >= RECT_MAX)
+                   for k in ("x", "y", "width", "height")):
+                add("tree", "rect_range", n.get("type"))
         t = n.get("type")
         # parent/child links: a node's focus list is seat0's focus-stack
         # entries whose parent is that node (ipc-json focus iterator). The
@@ -303,6 +395,8 @@ def check(snap, phase="post", enabled=DEFAULT):
             add("tree", "floating_size")
     if any(v > 1 for v in fs_ws.values()):
         add("tree", "fullscreen_ws_multi")
+    if not fs_global:
+        _check_percent(nodes, outputs, add)
     if fs_global > 1:
         add("tree", "fullscreen_global_multi")
     if any(v > 1 for v in fs_scratch.values()):
