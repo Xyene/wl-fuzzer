@@ -52,13 +52,14 @@ class Ctl:
 class Mutator:
     def __init__(self, model: Model, ctl: Ctl | None = None,
                  corpus: list[Program] | None = None, rng: random.Random | None = None,
-                 x11=None, upload=None):
+                 x11=None, upload=None, txn=None):
         self.model = model
         self.rng = rng or random.Random()
         self.corpus = corpus or []
         self.ctl = ctl
         self.x11 = x11              # x11gen.X11Gen when the target runs an X server
         self.upload = upload        # bufgen.UploadFailGen (--upload-fail-weight)
+        self.txn = txn              # txngen.TxnGen with --txn-weight
         # (weight, method)
         self._weighted = [
             (10, self.m_insert_request),       # valid lifecycle — highest
@@ -83,6 +84,8 @@ class Mutator:
             (2,  self.m_bind_bad_version),
             (2,  self.m_rawreq_garbage),
             (1,  self.m_raw_bytes),            # pure garbage — lowest
+            # last, so that weight 0 draws exactly what it drew before
+            (txn.weight if txn else 0, self.m_txn),
         ]
 
     # -- entry points -------------------------------------------------------
@@ -422,6 +425,12 @@ class Mutator:
         alternated with good ones (engine/bufgen.py)."""
         if self.upload:
             self.upload.mutate(prog, self.rng, self)
+
+    def m_txn(self, prog):
+        """A toplevel whose client is slow to ack its configures while the
+        tree changes (engine/txngen.py)."""
+        if self.txn:
+            self.txn.mutate(prog, self.rng, self._ctl_ok if self.ctl else None)
 
     def m_op_insert_roundtrip(self, prog):
         st = self._state(prog)

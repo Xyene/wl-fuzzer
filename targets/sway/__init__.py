@@ -6,6 +6,7 @@ import os
 from targets.sway.instance import (SwayInstance as Instance, RULES,  # noqa: F401
                                    build_root, has_synth_input, has_xwayland)
 from targets.sway import ctlgen
+from targets.sway import txncmds
 from targets.sway import variants
 from targets.sway.state import state_features  # noqa: F401
 
@@ -103,6 +104,12 @@ def ctl_gen(rng):
     if synth_enabled() and rng.random() < SYNTH_GEN_RATIO:
         return ctlgen.gen_synth(rng)
     return ctlgen.gen(rng)
+
+
+
+def txn_ctl(rng, kind):
+    """Commands for engine/txngen.py (--txn-weight): see txncmds.py."""
+    return txncmds.cmds(rng, kind, synth_enabled())
 
 
 SYNTH_SAMPLES = [

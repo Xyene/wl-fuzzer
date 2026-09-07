@@ -351,6 +351,36 @@
   ],
   "persistent": null
  },
+ "valid/txn_slow_ack_other_quits.wlfz": {
+  "allow_errors": false,
+  "desc": "a resized window does not ack while the other app quits; the 200 ms transaction timeout applies the layout, then a late ack of the old configure",
+  "expect": [
+   "xdg_toplevel.configure"
+  ],
+  "experr": null,
+  "ifaces": [
+   "wl_compositor",
+   "wl_shm",
+   "xdg_wm_base",
+   "zxdg_decoration_manager_v1"
+  ],
+  "persistent": null
+ },
+ "valid/txn_slow_ack_reaped_split.wlfz": {
+  "allow_errors": false,
+  "desc": "while a window has not acked a resize, the focused window is split twice and closes (the splits are reaped) and another goes to the scratchpad; the pointer clicks and drags where the old layout still shows",
+  "expect": [
+   "xdg_toplevel.configure"
+  ],
+  "experr": null,
+  "ifaces": [
+   "wl_compositor",
+   "wl_shm",
+   "xdg_wm_base",
+   "zxdg_decoration_manager_v1"
+  ],
+  "persistent": "synth devices are reset at the end; outputs made with create_output accumulate"
+ },
  "valid/xdg_activation.wlfz": {
   "allow_errors": false,
   "desc": "xdg-activation tokens: with serial/seat/app_id/surface, activate another client's window, bogus token",

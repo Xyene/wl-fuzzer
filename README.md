@@ -191,6 +191,15 @@ with no texture. The mutator alternates such buffers with good ones on a
 toplevel, popup, layer surface, cursor or input-method popup, or on a
 subsurface of one, with and without a viewport, or on a surface the
 program already has ([engine/bufgen.py](engine/bufgen.py)).
+`--txn-weight W` (default 0) adds a mutator, `engine/txngen.py`, for
+clients that are slow to answer configures. One mapped toplevel gets a
+configure and then acks it after the compositor's transaction timeout,
+acks only a newer one, never acks while staying connected, or acks at
+once and commits late. Meanwhile other windows close or their clients
+quit, and the target's commands change the tree (sway: moves, scratchpad,
+reaped splits, synth drags held across the wait; see
+[targets/sway/README.md](targets/sway/README.md#transaction-timing)).
+Waiting past a timeout costs wall time, so keep W low.
 
 `--state-feedback keep` also keeps a program that reaches a new
 compositor state, not only new edges. The client samples the state at
