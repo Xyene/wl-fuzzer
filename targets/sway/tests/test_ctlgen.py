@@ -17,6 +17,7 @@ REPO = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))
 sys.path.insert(0, REPO)
 
 from targets.sway import ctlgen  # noqa: E402
+from targets.sway import ctlgen_cov  # noqa: E402
 import targets  # noqa: E402
 
 FAIL = 0
@@ -30,20 +31,37 @@ def check(name, cond, detail=""):
 
 
 # ctl_policy.c deny_words
-DENY = ("exec", "exit", "bind", "include", "swaybg", "swaynag",
-        "for_window", "bar", " bg ", "background", "input ")
+DENY = ("exec", "exit", "include", "swaybg", "swaybar", "status_command",
+        "swaynag", "for_window", "xkb_file")
+CHAIN_MAX = 3
 ALLOW = [re.compile("^(%s)$" % p)
          for p in targets.ctl_policy_regexes(targets.load("sway"))]
 
 
+def split_commands(cmd):
+    """sway's command list: split at ',' and ';' outside double quotes;
+    [] when the quotes are unbalanced."""
+    parts, cur, quoted = [], "", False
+    for ch in cmd:
+        if ch == '"':
+            quoted = not quoted
+        if ch in ",;" and not quoted:
+            parts.append(cur)
+            cur = ""
+        else:
+            cur += ch
+    return [] if quoted else parts + [cur]
+
+
 def policy_ok(cmd):
     """ctl_policy.c target_ctl_allowed in Python."""
-    if not cmd or len(cmd) > 1024 or any(ord(c) < 0x20 or ord(c) >= 0x7f or c in ";,"
-                                         for c in cmd):
+    if not cmd or len(cmd) > 1024 or any(ord(c) < 0x20 or ord(c) >= 0x7f for c in cmd):
         return False
     if any(w in cmd for w in DENY):
         return False
-    return any(r.match(cmd) for r in ALLOW)
+    parts = split_commands(cmd)
+    return 0 < len(parts) <= CHAIN_MAX and all(any(r.match(c.strip(" ")) for r in ALLOW)
+                                           for c in parts)
 
 
 r = random.Random(1)
@@ -61,7 +79,34 @@ check("gen_unplug_focused", "output - unplug" in gen)
 check("gen_unplug_named", any(re.fullmatch(r"output HEADLESS-\d+ unplug", c) for c in gen))
 check("gen_create_output", "create_output" in gen)
 check("gen_reload", "reload" in gen)
-for c in ("output * unplug", "reload now", "output - unplug now", "[title=x] reload"):
+for c in ("output * unplug", "reload now", "output - unplug now", "[title=x] reload",
+          "kill, exec foot", "kill; kill; kill; kill", "kill,", ", kill", "kill;; kill",
+          "bindsym Mod4+Control+k exec foot", "input type:keyboard xkb_file /etc/passwd",
+          "bar bar-0 swaybar_command foot", "bar bar-0 status_command date",
+          "bar bar-0 mode toggle", "bar wlfz-new hidden_state show",
+          "output * bg /etc/passwd fill", "for_window [app_id=x] kill", 'mode "resize',
+          'mode "resize; kill', "unbindsym Mod4+Return", "unbindswitch lid:on",
+          "input type:keyboard xkb_options altwin:swap_lalt_lwin"):
     check("denied %r" % c, not policy_ok(c))
+for c in ("kill, kill", "[app_id=\"x\"] floating enable, move scratchpad; focus left",
+          "focus left;focus right", "input type:keyboard xkb_switch_layout next",
+          "bar mode toggle bar-0", "mode default", "output * bg #222222 solid_color",
+          "bindsym --locked Mod4+Control+k nop wlfz_rt0"):
+    check("allowed %r" % c, policy_ok(c))
+
+cov = [ctlgen_cov.gen(r, xwl=i % 2 == 0) for i in range(20000)]
+XWL_ONLY = r"\[[^]]*\b(class|instance|window_role|window_type|id)="
+check("cov_no_xwayland_criteria_without_xwl",
+      not any(re.search(XWL_ONLY, ctlgen_cov.gen(r)) for _ in range(5000)))
+bad = sorted({c for c in cov if not policy_ok(c)})
+check("cov_commands_pass_policy (%d)" % len(cov), not bad, bad[:10])
+for fam, pat in (("chain_comma", r".*, ?\S.*"), ("chain_semicolon", r".*; ?\S.*"),
+                 ("input", r"input .*"), ("bar", r"bar .*"), ("mode", r"mode .*"),
+                 ("bindsym", r"bindsym .*"), ("unbind", r"unbind.*"),
+                 ("bg", r"output .* (bg|background) .*"), ("criteria_class", r"\[.*class=.*")):
+    check("cov_gen_%s" % fam, any(re.fullmatch(pat, c) for c in cov))
+check("cov_chain_max", max(len(split_commands(c)) for c in cov) == CHAIN_MAX)
+check("quoted_list_value", policy_ok('input type:keyboard xkb_layout "us,de"')
+      and not policy_ok("input type:keyboard xkb_layout us,de"))
 
 sys.exit(1 if FAIL else 0)

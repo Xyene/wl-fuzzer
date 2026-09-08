@@ -76,10 +76,12 @@ with a laptop and three monitors (`WLFZ_SWAY_MAX_OUTPUTS=N`, 0: no limit).
 
 `ctl "CMD"` is an IPC `RUN_COMMAND`, one connection per program, 2 s reply
 timeout; a reply with `"success": false` is listed in `ctl_failed`. The
-policy rejects commands containing `;`, `,`, control or non-ASCII bytes, or
-any of exec, exit, bind, include, swaybg, swaynag, for_window, bar,
-` bg `, background, `input `; then the command must match one of the
-regexes in `ctl_allowlist.txt` (each wrapped as `^(RE)$`). These cover:
+policy rejects control or non-ASCII bytes and any of exec, exit, include,
+swaybg, swaybar, status_command, swaynag, for_window, xkb_file (`bind*`,
+`bar`, `input`, and `output bg` are allowed only in the fixed allowlisted
+forms). A command may be a list of up to 3 commands joined by `,` or `;`
+outside double quotes; each must match one of the regexes in
+`ctl_allowlist.txt` (wrapped as `^(RE)$`) on its own. These cover:
 
 - focus, move, layout, split, fullscreen, floating, sticky, kill,
   scratchpad, workspace, mark/unmark, swap, resize, border, opacity, gaps
@@ -99,6 +101,14 @@ persist across programs, and each costs a swapchain in /dev/shm. Without
 The engine inserts ctl ops with weight 4 from 45 fixed samples by default;
 `--ctl-weight 14 --ctl-gen-ratio 0.85` draws most of them from `ctlgen.py`
 instead, which found most of the tree-state bugs.
+
+`ctlgen_cov.py` supplies 30% of non-synth generated commands
+(`WLFZ_SWAY_CTLGEN_COV=RATIO`, `0` turns it off): command lists, runtime
+`input` commands for the synth devices, `bar mode|hidden_state VALUE [ID]`,
+`mode NAME`, runtime `bind*`/`unbind*`, output `bg ... solid_color`,
+`color_profile srgb`, `hdr`, `subpixel vrgb`/`vbgr` and `pos`, more
+criteria tokens, and `font`, `client.*`, `title_format`, `titlebar_*`,
+`mouse_warping`, `workspace_auto_back_and_forth` and `seat` idle settings.
 
 ### Realistic hardware values
 
@@ -608,8 +618,9 @@ several programs later; replay an unconfirmed `-ndebug` bucket from its
   trees and checkpoint files (no compositor).
 - `tests/test_variants.py`: config variants without a compositor
   (determinism, ctl policy, disjoint options, no overwritten bindings).
-- `tests/test_ctlgen.py`: every generated ctl command and sample passes
-  the ctl policy, and the generator reaches output unplug and `reload`.
+- `tests/test_ctlgen.py`: every generated ctl command (`ctlgen.py` and
+  `ctlgen_cov.py`) and sample passes the ctl policy, the generator reaches
+  output unplug and `reload`, and chain/deny cases are checked.
 - `tests/test_variants_live.py [--build B | --root P]`: each profile and
   random combinations pass `sway -C` and start with no new error,
   warning or overwritten-binding line in the `-d` log.

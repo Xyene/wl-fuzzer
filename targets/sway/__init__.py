@@ -6,6 +6,7 @@ import os
 from targets.sway.instance import (SwayInstance as Instance, RULES,  # noqa: F401
                                    build_root, has_synth_input, has_xwayland)
 from targets.sway import ctlgen
+from targets.sway import ctlgen_cov
 from targets.sway import txncmds
 from targets.sway import variants
 from targets.sway.state import state_features  # noqa: F401
@@ -23,6 +24,12 @@ X11_SEEDS = os.path.join(HERE, "seeds-xwl")
 
 # share of generated ctl commands that are `synth` input when the build has it
 SYNTH_GEN_RATIO = 0.5
+# share of the other generated commands drawn from ctlgen_cov (input, bar,
+# mode, bind*, more criteria, command lists); WLFZ_SWAY_CTLGEN_COV=RATIO
+# overrides (0 turns it off)
+COV_GEN_RATIO = float(os.environ.get("WLFZ_SWAY_CTLGEN_COV", "0.3"))
+# sway command lists: up to 3 commands joined by ',' or ';' (ctl_policy.c)
+CTL_CHAIN_MAX = 3
 _synth = None
 
 
@@ -103,6 +110,8 @@ def _digest(path):
 def ctl_gen(rng):
     if synth_enabled() and rng.random() < SYNTH_GEN_RATIO:
         return ctlgen.gen_synth(rng)
+    if rng.random() < COV_GEN_RATIO:
+        return ctlgen_cov.gen(rng, xwl=x11_enabled())
     return ctlgen.gen(rng)
 
 
