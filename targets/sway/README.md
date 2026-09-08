@@ -718,7 +718,13 @@ Each check holds on a correct sway in any state a program can leave:
   seat's focus is not a node (a session lock, a layer surface or an
   unmanaged Xwayland surface), so the default seat's kept workspace is
   read from the tree's focus lists; for any other seat in that state
-  the check is skipped.
+  the check is skipped. An output's active workspace (and
+  `GET_WORKSPACES` `visible`) is the *current* seat's, which is
+  whichever seat ran the last command: a binding run from another
+  seat's device leaves it on that seat. With several outputs a seat may
+  keep an empty workspace as its active one on an output it doesn't
+  focus, which IPC doesn't show, so with several seats and several
+  outputs the check is skipped.
 - Hidden scratchpad containers may be fullscreen, one per container
   (`disable_hidden_fullscreen_workspace`), and a seat may focus one
   that is global fullscreen.

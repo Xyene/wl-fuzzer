@@ -28,7 +28,8 @@ IPC_GET_SEATS = 101
 CHECKS = {
     "container_left": ("post", "a container is left after every client is gone"),
     "empty_hidden_workspace": ("post checkpoint",
-                               "an empty, hidden workspace that no seat focuses is left"),
+                               "an empty, hidden workspace that no seat focuses is left "
+                               "(not with several seats and outputs)"),
     "focused_count": ("post checkpoint", "more than one node says it is focused"),
     "focus_not_in_tree": ("post checkpoint", "a seat's focus is not a node in the tree"),
     "dup_id": ("post checkpoint", "a node is listed twice"),
@@ -424,17 +425,28 @@ def check(snap, phase="post", enabled=DEFAULT):
         elif s.get("name") != "seat0":
             unknown_hold = True
 
-    # an empty workspace is kept while it is visible or a seat's
-    # focus-inactive node (workspace_consider_destroy). seat0's is the top
-    # of its focus stack: the root's first focused output, that output's
-    # first focused workspace (even when has_focus is false). Other seats
-    # are known only by their GET_SEATS focus.
+    # an empty workspace is kept while it is a seat's focus-inactive node,
+    # or its output's active workspace (workspace_consider_destroy).
+    # seat0's focus-inactive node is the top of its focus stack: the root's
+    # first focused output, that output's first focused workspace (even
+    # when has_focus is false). Other seats are known only by their
+    # GET_SEATS focus.
     held = set(seat_focus)
     rf = tree.get("focus") or []
     if rf:
         out0 = next((o for o in outputs if o.get("id") == rf[0]), None)
         if out0 is not None and out0.get("focus"):
             held.add(out0["focus"][0])
+    # An output's active workspace, and GET_WORKSPACES "visible", are the
+    # *current* seat's (output_get_active_workspace), and the current seat
+    # is whichever seat ran the last command: a binding on another seat's
+    # device leaves config->handler_context.seat on that seat. With one
+    # output, a seat's active workspace there is that of its focus; with
+    # more, a seat may keep an empty workspace as its active one on an
+    # output it doesn't focus, which IPC doesn't show for other seats than
+    # seat0 and may not show as "visible" even for seat0: skipped.
+    if len(seats or []) > 1 and len(outputs) > 1:
+        unknown_hold = True
     if isinstance(wss, list) and len(seats or []) == 1 and \
             any(w.get("focused") and not w.get("visible") for w in wss):
         add("tree", "focused_ws_hidden")
