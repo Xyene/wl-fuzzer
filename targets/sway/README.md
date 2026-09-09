@@ -290,6 +290,8 @@ appended to the config above:
 | `input` | `input type:touch map_to_output`/`calibration_matrix`, `type:tablet_tool map_to_output`/`map_to_region`/`map_from_region`/`tool_mode`, `type:pointer` accel, scroll factor, natural scroll, left-handed, `type:keyboard` repeat and xkb layout/options, per-device lines for the synth devices |
 | `seats` | `seat seat0 hide_cursor`, `seat * fallback`, grouping, cursor theme size, idle inhibit, shortcuts inhibitor, pointer constraints; a second seat `seat1` with synth devices attached |
 | `outputs` | mode, scale, transform, position, subpixel, scale filter for HEADLESS-1 and for outputs `create_output` makes later (HEADLESS-2, -3), `output *` adaptive sync, `max_render_time`, tearing, bit depth |
+| `bar` | one-line `bar ID ...` settings, `swaybar_command /bin/true` |
+| `modes` | `resize` and `nav` binding modes; `Escape` returns to default |
 
 A variant is `profile:seed` joined by `+`, e.g.
 `bindings:412+rules:77+outputs:9`; the seed picks which lines and values
@@ -303,9 +305,10 @@ drawn from the engine's `--rng-seed` with a per-worker rng of its own.
   rates the ctl allowlist has, the synth devices' identifiers, common
   key combos. Most keys are ones `ctlgen.gen_synth` presses.
 - Every command a binding or rule runs is one the ctl policy allows (no
-  exec, reload, exit, mode). Profiles set disjoint options and repeat no
-  binding of `INPUT_CONFIG`/`GESTURE_CONFIG`, so all combinations are
-  valid. `tests/test_variants.py` checks all three.
+  exec, reload, exit; `modes` bindings only switch to `default`). Profiles
+  set disjoint options and repeat no binding of
+  `INPUT_CONFIG`/`GESTURE_CONFIG`, so all combinations are valid.
+  `tests/test_variants.py` checks all three.
 - A finding records its variant (`repro.json`: `variant` and
   `target_spec.variant`; `run.sh`: `--variant V`; `variant.txt`: the
   config lines). Every tool takes `--variant V` (`harness/repro.py`,

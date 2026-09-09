@@ -96,8 +96,21 @@ def split_rule(line):
     return (m.group(1), m.group(2)) if m else (None, None)
 
 
+def mode_binding(line):
+    """mode [--pango_markup] NAME bind* ... -> (name, bind* line)."""
+    t = line.split()[1:]
+    if t[0] == "--pango_markup":
+        t = t[1:]
+    return t[0], " ".join(t[1:])
+
+
 def option_key(line):
     t = line.split()
+    if t[0] == "mode":
+        name, b = mode_binding(line)
+        return ("mode", name) + split_binding(b)[0]
+    if t[0] == "bar":
+        return tuple(t[:4]) if t[2] in ("colors", "bindsym", "bindcode") else tuple(t[:3])
     if t[0] in BIND:
         return split_binding(line)[0]
     if t[0] in ("for_window", "assign", "no_focus"):
@@ -165,6 +178,8 @@ for name, lines in per_profile.items():
         t = ln.split()[0]
         if t in BIND:
             cmd = split_binding(ln)[1]
+        elif t == "mode":
+            cmd = split_binding(mode_binding(ln)[1])[1]
         elif t == "for_window":
             cmd = split_rule(ln)[1]
         else:
