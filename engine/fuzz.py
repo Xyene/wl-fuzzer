@@ -44,6 +44,7 @@ from mutate import Mutator, Ctl
 from x11gen import X11Gen
 from bufgen import UploadFailGen
 from txngen import TxnGen
+from protogen import ProtoGen
 import backend as backend_mod
 from reqstats import ReqStats, merge as rq_merge, atomic_json
 import targets
@@ -160,6 +161,17 @@ def make_txn():
         return None
     t = targets.load(current_spec().target)
     return TxnGen(weight=w, cmds=getattr(t, "txn_ctl", None), wait_budget=Mutator.MAX_WAIT_MS)
+
+
+def make_proto(model):
+    """Multi-step protocol flow source for the mutator (--proto-weight), or
+    None (weight 0)."""
+    w = int(os.environ.get("WLFZ_PROTO_WEIGHT", "0"))
+    if w <= 0:
+        return None
+    t = targets.load(current_spec().target)
+    return ProtoGen(weight=w, globals=model.globals, input=getattr(t, "proto_input", None),
+                    x11=x11_enabled())
 
 
 def state_hooks(mock, force=False):
@@ -438,7 +450,7 @@ class Worker:
         self.model = load_model(mock)
         self.mut = Mutator(self.model, make_ctl(), corpus=[], rng=self.rng, x11=make_x11(),
                            upload=make_upload(self.model),
-                           txn=make_txn())
+                           txn=make_txn(), proto=make_proto(self.model))
         self.corpus_dir = os.path.join(out, "corpus")
         self.crash_dir = os.path.join(out, "crashes")
         self.hang_dir = os.path.join(out, "hangs")
@@ -1624,6 +1636,7 @@ def write_stats(path, shared, workers, args, final=False):
         "x11_kills_back": c.get("x11_kills_back", 0),  # server back within the op
         "target_restarts": c.get("target_restarts", 0),  # reboots the target asked for
         "txn_weight": getattr(args, "txn_weight", 0),
+        "proto_weight": getattr(args, "proto_weight", 0),
         "variant": current_spec().variant,
         "workers_died": c.get("workers_died", 0),
         "state_feedback": getattr(args, "state_feedback", "off"),
@@ -2164,6 +2177,13 @@ def main():
                         "toplevel acks late, only its newest configure, never, or "
                         "commits late while the tree changes; the waits past the "
                         "compositor's transaction timeout cost time (default 0: off)")
+    r.add_argument("--proto-weight", dest="proto_weight", type=int, default=0,
+                   help="mutator weight of multi-step protocol flows "
+                        "(engine/protogen.py): sandboxed clients of a security "
+                        "context, touch and pointer drag and drop with icons, tablet "
+                        "tool cursors, wl_fixes, screencopy with the cursor overlaid, "
+                        "and on X11 workers clipboard and drag and drop across "
+                        "Xwayland (default 0: off)")
     r.add_argument("--state-feedback", dest="state_feedback", default="off",
                    choices=("off", "observe", "keep"),
                    help="sample the compositor's state at checkpoints in each program "
@@ -2214,6 +2234,7 @@ def main():
     os.environ["WLFZ_UPLOAD_FAIL_WEIGHT"] = str(getattr(args, "upload_fail_weight", 0))
     os.environ["WLFZ_X11_KILL"] = "1" if getattr(args, "x11_kill", False) else "0"
     os.environ["WLFZ_TXN_WEIGHT"] = str(getattr(args, "txn_weight", 0))
+    os.environ["WLFZ_PROTO_WEIGHT"] = str(getattr(args, "proto_weight", 0))
     os.environ["WLFZ_STATE_FB"] = getattr(args, "state_feedback", "off")
     os.environ["WLFZ_STATE_MAX_SHARE"] = str(getattr(args, "state_max_share", 0.0))
     args.func(args)

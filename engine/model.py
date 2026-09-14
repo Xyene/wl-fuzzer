@@ -139,6 +139,15 @@ def analyze(prog: Program, model: Model, upto: int | None = None) -> State:
                 st.objs[name] = Obj(name, client, iface, v)
             elif k == "req" and f:
                 _apply_req(st, model, line)
+            elif k == "name" and len(f) == 2 and f[1].startswith("o:$ev:"):
+                # name NAME o:$ev:OBJ.EVENT.IDX: the object in that event arg
+                obj, ev, idx = f[1][6:].rsplit(".", 2)
+                host = st.objs.get(obj)
+                it = model.iface(host.iface) if host and host.iface else None
+                evd = next((e for e in it.events if e["name"] == ev), None) if it else None
+                iface = evd["args"][int(idx)].get("interface") if evd else None
+                if host:
+                    st.objs[f[0]] = Obj(f[0], host.client, iface, host.version)
             elif k == "rawreq":
                 for nm in names_defined(line):
                     # untyped new via rawreq: best effort

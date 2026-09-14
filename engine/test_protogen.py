@@ -1,0 +1,185 @@
+#!/usr/bin/env python3
+"""Tests for engine/protogen.py (multi-step protocol flows) and its mutator
+hook, without a compositor: every flow parses, defines each name before
+using it, uses only clients and X connections the program leaves free,
+only binds globals the compositor has, and (with sway's input) every ctl
+command passes sway's ctl policy."""
+import os
+import random
+import re
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.dirname(HERE)
+sys.path.insert(0, HERE)
+sys.path.append(REPO)
+
+from wlfz import Program, names_defined, names_used  # noqa: E402
+from model import Model, analyze  # noqa: E402
+from mutate import Mutator, prune_dangling  # noqa: E402
+import protogen  # noqa: E402
+from protogen import ProtoGen  # noqa: E402
+
+PASS = FAIL = 0
+
+
+def check(name, cond, detail=""):
+    global PASS, FAIL
+    if cond:
+        PASS += 1
+        print("ok   %s" % name)
+    else:
+        FAIL += 1
+        print("FAIL %s  %s" % (name, detail))
+
+
+def sway_globals():
+    out = {}
+    for ln in open(os.path.join(REPO, "targets", "sway", "globals.txt")):
+        p = ln.split()
+        if len(p) == 2:
+            out[p[0]] = int(p[1])
+    return out
+
+
+try:
+    import targets
+    from targets.sway import protocmds
+    ALLOW = [re.compile("^(%s)$" % p) for p in targets.ctl_policy_regexes(targets.load("sway"))]
+    INPUT = protocmds.cmd
+except Exception as e:          # no target package: a stand-in
+    print("note: sway target not importable (%s); no policy check" % e)
+    ALLOW = None
+
+    def INPUT(action, *a):
+        return "input %s" % action
+
+GL = sway_globals()
+MODEL = Model.load(os.path.join(HERE, "testdata_protocols.json"))
+
+
+def verify(lines, free, xfree):
+    """Problems of one snippet."""
+    probs = []
+    defined = set()
+    text = "\n".join(l.render() for l in lines)
+    prog = Program.parse("# wlfz v1\n" + text + "\n")
+    if len([l for l in prog.lines if l.is_op]) != len(lines):
+        probs.append("reparse")
+    for ln in prog.lines:
+        if not ln.is_op:
+            continue
+        f = ln.fields
+        if ln.kind in ("connect", "disconnect", "roundtrip", "dispatch", "sendsize", "bind"):
+            if f[0] not in free:
+                probs.append("client %s not free" % f[0])
+        if ln.kind == "bind" and f[2] not in GL:
+            probs.append("global %s" % f[2])
+        if ln.kind == "x11":
+            for t in f[1:3]:
+                if re.match(r"^x[0-3]$", t) and t not in xfree:
+                    probs.append("x11 conn %s not free" % t)
+        if ln.kind == "ctl" and ALLOW is not None:
+            cmd = ln.fields[0][1:-1]
+            if not any(a.match(cmd) for a in ALLOW):
+                probs.append("ctl denied: %s" % cmd)
+        for nm in names_used(ln):
+            if nm not in defined:
+                probs.append("use before def: %s in %s" % (nm, ln.raw if ln.raw else f))
+        for nm in names_defined(ln):
+            if nm in defined and ln.kind != "connect":
+                probs.append("defined twice: %s" % nm)
+        defined.update(names_defined(ln))
+        if ln.kind == "req" and ln.fields[0].endswith(".set_actions") and "offer" in ln.fields[0]:
+            acts, pref = int(f[1][2:]), int(f[2][2:])
+            if pref and not pref & acts:
+                probs.append("preferred action not offered: %s" % ln.render())
+    return probs
+
+
+def main():
+    g = ProtoGen(weight=2, globals=GL, input=INPUT, x11=True)
+    kinds = [k for k, _ in g.kinds()]
+    check("all kinds available with sway globals, input and X11",
+          sorted(kinds) == sorted(k[0] for k in protogen.KINDS), kinds)
+    check("no input: no input kinds",
+          sorted(k for k, _ in ProtoGen(2, GL, None, True).kinds()) == ["fixes", "secctx"])
+    check("no X11: no X11 kinds",
+          not {"xsel", "xdnd"} & {k for k, _ in ProtoGen(2, GL, INPUT, False).kinds()})
+    for kind in kinds:
+        bad = []
+        sizes = []
+        for seed in range(150):
+            rng = random.Random(seed)
+            free = ["c1", "c2", "c3"]
+            lines = g.snippet(rng, kind, "p0_", free, ["x2", "x3"])
+            sizes.append(len(lines))
+            p = verify(lines, free, ["x2", "x3"])
+            if p:
+                bad.append((seed, p[:3]))
+        check("%s: 150 flows valid (%d-%d ops)" % (kind, min(sizes), max(sizes)), not bad, bad[:2])
+
+    # the mutator hook: insertion into a program, fresh clients and prefix
+    base = Program.parse(
+        "# wlfz v1\nconnect c0\nbind c0 comp wl_compositor 6\n"
+        "req comp.create_surface new:p0_s\nroundtrip c0\nx11 connect x0\n")
+    mut = Mutator(MODEL, rng=random.Random(1), proto=g)
+    for i in range(60):
+        prog = base.copy()
+        mut.rng = random.Random(i)
+        mut.m_proto(prog)
+        ops = [l for l in prog.lines if l.is_op]
+        if len(ops) == 5:
+            check("m_proto inserted something (%d)" % i, False)
+            break
+        defs = [n for l in ops for n in names_defined(l)]
+        dup = {n for n in defs if defs.count(n) > 1 and not n.endswith(("_display", "_registry"))}
+        conns = [l.fields[0] for l in ops if l.kind == "connect"]
+        if dup or len(conns) != len(set(conns)):
+            check("m_proto keeps names and clients fresh (%d)" % i, False, dup)
+            break
+        if prune_dangling(prog, MODEL):
+            check("m_proto: nothing dangling (%d)" % i, False)
+            break
+        analyze(prog, MODEL)
+    else:
+        check("m_proto: 60 insertions with fresh clients and names, nothing dangling", True)
+    # weight 0 changes no draws
+    a = Mutator(MODEL, rng=random.Random(7))
+    b = Mutator(MODEL, rng=random.Random(7), proto=ProtoGen(0, GL, INPUT, True))
+    pa, pb = base.copy(), base.copy()
+    for _ in range(30):
+        pa = a.mutate(pa)
+        pb = b.mutate(pb)
+    check("weight 0 draws what no generator draws", pa.serialize() == pb.serialize())
+    # the model learns names given by `name`
+    prog = Program.parse(
+        "# wlfz v1\nconnect c0\nbind c0 seat wl_seat 9\nbind c0 ddm wl_data_device_manager 3\n"
+        "req ddm.get_data_device new:dd o:seat\nroundtrip c0\nname off o:$ev:dd.enter.4\n")
+    a = lambda n, t, i=None: {"name": n, "type": t, "interface": i}
+    dm = Model({"interfaces": {
+        "wl_seat": {"version": 9, "requests": [], "events": []},
+        "wl_data_device_manager": {"version": 3, "events": [], "requests": [
+            {"name": "get_data_device", "args": [a("id", "new_id", "wl_data_device"),
+                                                 a("seat", "object", "wl_seat")]}]},
+        "wl_data_device": {"version": 3, "requests": [], "events": [
+            {"name": "enter", "args": [a("serial", "uint"), a("surface", "object", "wl_surface"),
+                                       a("x", "fixed"), a("y", "fixed"),
+                                       a("id", "object", "wl_data_offer")]}]},
+        "wl_data_offer": {"version": 3, "requests": [], "events": []}}})
+    st = analyze(prog, dm)
+    o = st.objs.get("off")
+    check("model: name gives the event arg's interface", o is not None and o.iface == "wl_data_offer",
+          o and o.iface)
+    # a `name` whose host is gone names nothing (skip:unresolved): pruned
+    # with the ops that use its name
+    prog = Program.parse(
+        "# wlfz v1\nconnect c0\nname off o:$ev:gone.enter.4\nreq off.destroy\nroundtrip c0\n")
+    check("prune_dangling drops a name without its host and its users",
+          prune_dangling(prog, MODEL) == 2 and [l.kind for l in prog.lines if l.is_op] == ["connect", "roundtrip"])
+    print("%d passed, %d failed" % (PASS, FAIL))
+    return 1 if FAIL else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

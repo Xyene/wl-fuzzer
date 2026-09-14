@@ -167,14 +167,15 @@ for seed in range(3000):
 check("issue_9443_shape (%d/3000)" % shape, shape > 0)
 
 # weight 0: the same programs as the mutator before m_txn existed (its
-# weight list without the trailing m_txn entry)
+# weight list without m_txn and the generators appended after it)
 model = Model.load(os.path.join(REPO, "engine", "testdata_protocols.json"))
 ctl = Ctl(allow=[p.pattern for p in ALLOW], samples=["layout tabbed", "kill"], weight=4)
 same = True
 for seed in range(200):
     a = Mutator(model, ctl, rng=random.Random(seed))
-    assert a._weighted[-1][1].__name__ == "m_txn"
-    a._weighted.pop()
+    k = [m.__name__ for _, m in a._weighted].index("m_txn")
+    assert all(w == 0 for w, _ in a._weighted[k:])
+    del a._weighted[k:]
     b = Mutator(model, ctl, rng=random.Random(seed), txn=TxnGen(weight=0, cmds=tcmds))
     pa, pb = progs[seed % len(progs)], progs[seed % len(progs)]
     for _ in range(5):

@@ -7,6 +7,7 @@ from targets.sway.instance import (SwayInstance as Instance, RULES,  # noqa: F40
                                    build_root, has_synth_input, has_xwayland)
 from targets.sway import ctlgen
 from targets.sway import ctlgen_cov
+from targets.sway import protocmds
 from targets.sway import txncmds
 from targets.sway import variants
 from targets.sway.state import state_features  # noqa: F401
@@ -119,6 +120,12 @@ def ctl_gen(rng):
 def txn_ctl(rng, kind):
     """Commands for engine/txngen.py (--txn-weight): see txncmds.py."""
     return txncmds.cmds(rng, kind, synth_enabled())
+
+
+def proto_input(action, *args):
+    """Input for engine/protogen.py (--proto-weight): a synth command, or
+    None without synth input; see protocmds.py."""
+    return protocmds.cmd(action, *args) if synth_enabled() else None
 
 
 SYNTH_SAMPLES = [

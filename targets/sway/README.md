@@ -386,6 +386,11 @@ on two clients. Every command passes the ctl policy
 shape of swaywm/sway#8782) and `txn_slow_ack_reaped_split` (#9443) do the
 same by hand.
 
+`proto_input` (`protocmds.py`) gives `engine/protogen.py`
+(`--proto-weight`) its input: a touch point, the left pointer button and
+tablet tools in, moving and out of proximity, all as `synth` commands
+on the windows the flow maps (`@focused`, `@view:N`).
+
 The snippet acks with `$ev!`, once per configure, and turns the
 program's other `$ev` acks of the same toplevels into `$ev!` too, so no
 serial is acked twice (a protocol error that would end the client).
