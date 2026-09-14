@@ -76,6 +76,10 @@ def xml_sources(extra):
     wp = pkg_datadir("wayland-protocols")
     if wp:
         out += expand(wp)
+    # fallback-*.xml (e.g. wl_fixes for a system wayland.xml older than
+    # 1.24) come last: any other copy of their interfaces wins
+    fb = [p for p in out if os.path.basename(p).startswith("fallback-")]
+    out = [p for p in out if p not in fb] + fb
     seen, uniq = set(), []
     for p in out:
         r = os.path.realpath(p)

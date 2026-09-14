@@ -1,0 +1,68 @@
+# wlfz v1
+# The ops for multi-step flows (client/README.md): c0 owns the selection
+# through wlr-data-control and writes 70000 bytes into each send fd
+# (sendsize); c1's focused toplevel gets the offer of the selection,
+# names it (name) and reads it all through a pipe. c2 makes a security
+# context and c3 connects through it as a sandboxed client, which doesn't
+# see screencopy. c2's wl_fixes destroys a second registry and then its
+# own, so its later bind is skip:dead.
+connect c1
+bind c1 comp wl_compositor 6
+bind c1 shm wl_shm 1
+bind c1 wm xdg_wm_base 5
+bind c1 seat wl_seat 9
+bind c1 ddm wl_data_device_manager 3
+req ddm.get_data_device new:dd o:seat
+req comp.create_surface new:surf
+req wm.get_xdg_surface new:xs o:surf
+req xs.get_toplevel new:top
+req top.set_app_id s:"wlfz.data"
+req surf.commit
+roundtrip c1
+req xs.ack_configure u:$ev:xs.configure.0
+req shm.create_pool new:pool h:shm:16384:ff i:16384
+req pool.create_buffer new:buf i:0 i:64 i:64 i:256 u:0
+req surf.attach o:buf i:0 i:0
+req surf.commit
+roundtrip c1
+connect c0
+bind c0 seat0 wl_seat 9
+bind c0 dcm zwlr_data_control_manager_v1 2
+sendsize c0 70000
+req dcm.create_data_source new:src
+req src.offer s:"text/plain"
+req dcm.get_data_device new:dcd o:seat0
+req dcd.set_selection o:src
+roundtrip c0
+roundtrip c1
+name off o:$ev:dd.selection.0
+req off.receive s:"text/plain" h:pipe_w
+roundtrip c1
+roundtrip c0
+roundtrip c1
+roundtrip c0
+roundtrip c1
+roundtrip c0
+roundtrip c1
+req off.destroy
+connect c2
+bind c2 secm wp_security_context_manager_v1 1
+req secm.create_listener new:ctx h:listen_sock h:pipe_r
+req ctx.set_sandbox_engine s:"org.flatpak"
+req ctx.set_app_id s:"org.example.App"
+req ctx.set_instance_id s:"1234"
+req ctx.commit
+roundtrip c2
+connect c3 sec
+bind c3 scm zwlr_screencopy_manager_v1 3
+bind c3 comp3 wl_compositor 6
+req comp3.create_surface new:surf3
+roundtrip c3
+bind c2 fixes wl_fixes 1
+req c2_display.get_registry new:reg2
+roundtrip c2
+req fixes.destroy_registry o:reg2
+req fixes.destroy_registry o:c2_registry
+bind c2 late wl_output 4
+req fixes.destroy
+roundtrip c2

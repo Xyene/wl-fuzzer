@@ -27,6 +27,9 @@ One operation per line. `#` starts a comment.
 | `dispatch c0` | read and dispatch pending events |
 | `wait 20` | sleep 20 ms |
 | `disconnect c0` | close the connection |
+| `connect c1 sec` | connect as a sandboxed client, through the last `h:listen_sock` given to a security context |
+| `name off o:$ev:dd.enter.4` | name the object in an event arg (here a drag's `wl_data_offer`) |
+| `sendsize c0 4000` | c0's data sources write 4000 bytes into each `send` fd |
 | `ctl "COMMAND"` | hand COMMAND to the target, e.g. a sway IPC command; skipped when the target has none or its policy denies it (`ipc "COMMAND"`, its old name in programs from earlier campaigns, is accepted too) |
 | `x11 SUBCOMMAND ...` | act as an X11 client of the compositor's X server (Xwayland), e.g. `x11 create x0 w0 root 0 0 640 480`; see [client/README.md](client/README.md#x11-ops) |
 

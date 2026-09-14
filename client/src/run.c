@@ -24,6 +24,12 @@ extern const struct wl_interface wlfz_wl_callback_interface;
 extern const struct wl_interface wlfz_wl_registry_interface;
 
 #define MAX_KEEP_FDS 256
+/* data transfers: source send fds being written (sendsize), receive pipe
+ * read ends being drained */
+#define MAX_XFER_FDS 64
+/* registry roundtrip of `connect cN sec`: a listener that isn't committed
+ * yet never accepts, so don't wait the full roundtrip timeout for it */
+#define SEC_CONNECT_MS 300
 #define TAINTED_PROBE_MS 300
 /* implicit syncs (disconnect / program end); raw garbage often desyncs the
  * stream for good, so tainted clients only get a short grace period */
@@ -86,6 +92,14 @@ struct client {
 	bool salvaged;          /* peeked a wl_display.error (see peek_error) */
 	uint32_t sv_id, sv_code;
 	char sv_msg[512];
+	int sendsize;           /* bytes written into each data source send fd */
+};
+
+/* a data transfer fd: a source's send fd we write `left` more bytes into,
+ * or (left < 0) a receive pipe's read end we drain */
+struct xfer {
+	int fd;
+	int left, off;
 };
 
 struct htent { char *key; struct obj *o; };
@@ -107,6 +121,12 @@ struct ctx {
 	uint64_t shm_total;
 	int keep[MAX_KEEP_FDS];
 	int nkeep;
+	struct xfer xfer[MAX_XFER_FDS];
+	int nxfer;
+	uint64_t data_sent, data_received;
+	/* the newest h:listen_sock's address, for connect cN sec */
+	struct sockaddr_un sec_addr;
+	socklen_t sec_addrlen;
 	int ops_executed;
 	unsigned tainted_mask;
 	bool responsive;        /* deadline hit, but compositor answered */
@@ -374,6 +394,9 @@ static struct obj *find_by_id(struct ctx *x, int ci, uint32_t id)
 
 /* ---- event dispatch ---- */
 
+static bool xfer_add(struct ctx *x, int fd, int left);
+static void xfer_pump(struct ctx *x);
+
 static int dispatcher(const void *data, void *target, uint32_t opcode,
 		      const struct wl_message *msg, union wl_argument *args);
 
@@ -581,6 +604,24 @@ static int dispatcher(const void *data, void *target, uint32_t opcode,
 	if (c && o == c->registry)
 		registry_event(c, opcode, args);
 
+	/* a data source's send(mime_type, fd): with `sendsize cN BYTES` the
+	 * client writes BYTES into the fd (from xfer_pump, non-blocking) and
+	 * then closes it, as a real clipboard source does; else just closes */
+	int keep_h = -1;
+	if (c && c->sendsize > 0 && o && o->meta && mm && !strcmp(mm->name, "send") &&
+	    (!strcmp(o->meta->name, "wl_data_source") ||
+	     !strcmp(o->meta->name, "zwp_primary_selection_source_v1") ||
+	     !strcmp(o->meta->name, "zwlr_data_control_source_v1") ||
+	     !strcmp(o->meta->name, "ext_data_control_source_v1")) &&
+	    msg->signature[strcspn(msg->signature, "h")] == 'h') {
+		int hi = 0;
+		for (const char *s = msg->signature; *s && *s != 'h'; s++)
+			if (!((*s >= '0' && *s <= '9') || *s == '?'))
+				hi++;
+		if (hi < MAX_ARGS && args[hi].h >= 0 && xfer_add(x, args[hi].h, c->sendsize))
+			keep_h = hi;
+	}
+
 	/* fds are ours to close; new_id proxies get our dispatcher */
 	int si = 0;
 	for (const char *s = msg->signature; *s; s++) {
@@ -588,7 +629,7 @@ static int dispatcher(const void *data, void *target, uint32_t opcode,
 			continue;
 		if (si >= MAX_ARGS)
 			break;
-		if (*s == 'h' && args[si].h >= 0)
+		if (*s == 'h' && args[si].h >= 0 && si != keep_h)
 			close(args[si].h);
 		else if (*s == 'n' && args[si].o && ci >= 0)
 			adopt_server_obj(x, ci, (struct wl_proxy *)args[si].o, msg->types[si]);
@@ -704,6 +745,7 @@ static bool past_deadline(struct ctx *x)
 static int read_events(struct ctx *x, int ci, int timeout_ms)
 {
 	struct client *c = &x->c[ci];
+	xfer_pump(x);
 	log_client = c;
 	if (wl_display_dispatch_pending(c->d) < 0)
 		return -1;
@@ -729,6 +771,7 @@ static int read_events(struct ctx *x, int ci, int timeout_ms)
 		trace("    dispatch_pending: %s\n", strerror(errno));
 		return -1;
 	}
+	xfer_pump(x);   /* send fds that just arrived get their first bytes */
 	return 1;
 }
 
@@ -892,6 +935,70 @@ static void keep_fd(struct ctx *x, int fd)
 		close(fd);
 }
 
+static const char xfer_text[] = "wlfz clipboard text 0123456789 \xc3\xa9\xe2\x82\xac\n";
+
+/* left > 0: write that many bytes into fd, then close it; left < 0:
+ * read and drop what arrives until EOF. False if the table is full. */
+static bool xfer_add(struct ctx *x, int fd, int left)
+{
+	if (x->nxfer >= MAX_XFER_FDS)
+		return false;
+	int fl = fcntl(fd, F_GETFL);
+	if (fl >= 0)
+		fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+	x->xfer[x->nxfer++] = (struct xfer){.fd = fd, .left = left};
+	return true;
+}
+
+/* move data on every transfer fd without blocking: called before each
+ * Wayland read, i.e. only while the program syncs or dispatches */
+static void xfer_pump(struct ctx *x)
+{
+	static char buf[65536];
+	for (int i = 0; i < x->nxfer; i++) {
+		struct xfer *f = &x->xfer[i];
+		bool done = false;
+		for (int round = 0; round < 16 && !done; round++) {
+			ssize_t n;
+			if (f->left > 0) {
+				size_t want = f->left < (int)sizeof buf ? (size_t)f->left : sizeof buf;
+				size_t tl = sizeof xfer_text - 1;
+				for (size_t k = 0; k < want; k++)
+					buf[k] = xfer_text[(f->off + k) % tl];
+				n = write(f->fd, buf, want);
+				if (n > 0) {
+					f->left -= (int)n;
+					f->off += (int)n;
+					x->data_sent += (uint64_t)n;
+				}
+				done = f->left == 0 || (n < 0 && errno != EINTR && errno != EAGAIN &&
+							errno != EWOULDBLOCK);
+				if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+					break;
+			} else {
+				n = read(f->fd, buf, sizeof buf);
+				if (n > 0)
+					x->data_received += (uint64_t)n;
+				done = n == 0 || (n < 0 && errno != EINTR && errno != EAGAIN &&
+						  errno != EWOULDBLOCK);
+				if (n < 0)
+					break;
+			}
+		}
+		if (done) {
+			close(f->fd);
+			x->xfer[i--] = x->xfer[--x->nxfer];
+		}
+	}
+}
+
+static void xfer_close_all(struct ctx *x)
+{
+	for (int i = 0; i < x->nxfer; i++)
+		close(x->xfer[i].fd);
+	x->nxfer = 0;
+}
+
 static int make_fd(struct ctx *x, const struct arg *t, const char **why)
 {
 	int fd = -1, p[2];
@@ -953,7 +1060,10 @@ static int make_fd(struct ctx *x, const struct arg *t, const char **why)
 			keep_fd(x, p[1]);
 			return p[0];
 		}
-		keep_fd(x, p[0]);
+		/* the write end goes to a data offer's receive (or the like):
+		 * read what arrives, as the receiving client would */
+		if (!xfer_add(x, p[0], -1))
+			keep_fd(x, p[0]);
 		return p[1];
 	case FD_LISTEN_SOCK: {
 		fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
@@ -965,6 +1075,10 @@ static int make_fd(struct ctx *x, const struct arg *t, const char **why)
 			close(fd);
 			return -1;
 		}
+		/* remember the address: connect cN sec connects to it */
+		x->sec_addrlen = sizeof x->sec_addr;
+		if (getsockname(fd, (struct sockaddr *)&x->sec_addr, &x->sec_addrlen) < 0)
+			x->sec_addrlen = 0;
 		return fd;
 	}
 	case FD_CLOSED:
@@ -1157,7 +1271,31 @@ static int op_connect(struct ctx *x, const struct op *op)
 		add_skip(x, "already_connected");
 		return 1;
 	}
-	struct wl_display *d = wl_display_connect(NULL);
+	struct wl_display *d;
+	if (op->sec) {
+		/* a sandboxed client: connect to the listening socket the program
+		 * handed to wp_security_context_v1.create_listener. A listener
+		 * the compositor closed refuses; that's a skip, not a failure. */
+		if (!x->sec_addrlen) {
+			add_skip(x, "sec_no_listener");
+			return 1;
+		}
+		int sfd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+		if (sfd < 0 || connect(sfd, (struct sockaddr *)&x->sec_addr, x->sec_addrlen) < 0) {
+			if (sfd >= 0)
+				close(sfd);
+			add_skip(x, "sec_refused");
+			return 1;
+		}
+		d = wl_display_connect_to_fd(sfd);
+		if (!d) {
+			close(sfd);
+			add_skip(x, "sec_refused");
+			return 1;
+		}
+	} else {
+		d = wl_display_connect(NULL);
+	}
 	if (!d) {
 		x->connect_failed = true;
 		trace("    !! connect failed: %s\n", strerror(errno));
@@ -1187,7 +1325,7 @@ static int op_connect(struct ctx *x, const struct op *op)
 	wl_proxy_add_dispatcher(reg, dispatcher, x, c->registry);
 	snprintf(nm, sizeof nm, "c%d_registry", ci);
 	name_obj(x, c->registry, nm, true);
-	int r = do_sync(x, ci, ROUNDTRIP_TIMEOUT_MS);
+	int r = do_sync(x, ci, op->sec ? SEC_CONNECT_MS : ROUNDTRIP_TIMEOUT_MS);
 	if (r == -2)
 		return 2;
 	if (r == 1)
@@ -1558,6 +1696,18 @@ static int op_req(struct ctx *x, const struct op *op)
 	}
 	if (mm->destructor)
 		obj_kill(x, o);
+	/* wl_fixes.destroy_registry destroys its argument, a wl_registry:
+	 * the server deletes the id, so the client forgets it as well (a
+	 * later bind on this client is skip:dead) */
+	if (!strcmp(o->meta->name, "wl_fixes") && !strcmp(op->reqname, "destroy_registry") &&
+	    mm->nargs == 1 && op->args[0].kind == A_OBJ) {
+		bool isnull;
+		struct obj *reg = resolve_obj(x, ci, &op->args[0], &isnull);
+		if (reg && reg->proxy && reg->client == ci) {
+			wl_proxy_destroy(reg->proxy);
+			obj_kill(x, reg);
+		}
+	}
 	if (newm) {
 		if (np) {
 			struct obj *no = new_obj(x, ci, newm, wl_proxy_get_id(np), newver, np);
@@ -2035,6 +2185,38 @@ static int op_x11(struct ctx *x, const struct op *op)
 	return 1;
 }
 
+/* name NAME o:$ev:OBJ.EVENT.IDX: the live object in that event arg gets
+ * the program name NAME (e.g. the wl_data_offer of a drag's enter) */
+static int op_name(struct ctx *x, const struct op *op)
+{
+	bool isnull;
+	struct obj *o = resolve_obj(x, 0, &op->args[0], &isnull);
+	x->degraded_cur = false;
+	if (!o || !o->alive || !o->proxy) {
+		add_skip(x, "unresolved");
+		return 1;
+	}
+	const char *st = obj_state(x, o);
+	if (st) {
+		add_skip(x, st);
+		return 1;
+	}
+	name_obj(x, o, op->name, true);
+	trace("    named %s#%u %s\n", o->meta ? o->meta->name : "?", o->id, op->name);
+	return 0;
+}
+
+static int op_sendsize(struct ctx *x, const struct op *op)
+{
+	const char *st = client_state(x, op->client);
+	if (st) {
+		add_skip(x, st);
+		return 1;
+	}
+	x->c[op->client].sendsize = op->ms;
+	return 0;
+}
+
 static int op_wait(struct ctx *x, const struct op *op)
 {
 	int64_t rem = x->deadline - now_ms();
@@ -2049,7 +2231,7 @@ static int op_wait(struct ctx *x, const struct op *op)
 
 static const char *op_names[] = {
 	"connect", "disconnect", "bind", "req", "rawreq", "raw", "roundtrip", "dispatch", "ctl", "wait",
-	"x11",
+	"x11", "name", "sendsize",
 };
 
 /* ---- program driver ---- */
@@ -2113,6 +2295,9 @@ static void write_result(struct ctx *x, const struct program *p, FILE *out)
 		}
 	jb_raw(&b, "], \"target\": ");
 	jb_cstr(&b, target_name);
+	if (x->data_sent || x->data_received)
+		jb_fmt(&b, ", \"data\": {\"sent\": %llu, \"received\": %llu}",
+		       (unsigned long long)x->data_sent, (unsigned long long)x->data_received);
 	if (x11_used()) {
 		static char xj[131072];
 		x11_result_json(xj, sizeof xj);
@@ -2221,6 +2406,8 @@ int run_program(const struct program *p, const struct run_opts *ro)
 		case OP_CTL: r = op_ctl(x, op); break;
 		case OP_WAIT: r = op_wait(x, op); break;
 		case OP_X11: r = op_x11(x, op); break;
+		case OP_NAME: r = op_name(x, op); break;
+		case OP_SENDSIZE: r = op_sendsize(x, op); break;
 		}
 		if (r != 1 && !x->connect_failed)
 			x->ops_executed++;
@@ -2262,6 +2449,7 @@ int run_program(const struct program *p, const struct run_opts *ro)
 	/* X connections: a bounded final sync, then hang up */
 	x11_set_op(p->nops);
 	x11_program_end(now_ms() + (x->timed_out ? 100 : 500));
+	xfer_close_all(x);
 	for (int ci = 0; ci < MAX_CLIENTS; ci++)
 		teardown_client(x, ci);
 	alarm(0);

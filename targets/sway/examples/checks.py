@@ -8,4 +8,9 @@ CHECKS = {
         and not r["protocol_errors"] and not r["client_dead"]
         and r["ctl_failed"] in ([36, 37, 38],
                                 [4, 5, 6] + list(range(21, 32)) + [36, 37, 38, 39]),
+    # sendsize / name / connect sec / wl_fixes: all 70000 bytes arrive; the
+    # sandboxed client has no screencopy; the bind after destroy_registry
+    "data_flows": lambda r: skips(r) == ["skip:no_global", "skip:dead"]
+        and not r["protocol_errors"] and not r["client_dead"]
+        and r.get("data") == {"sent": 70000, "received": 70000},
 }

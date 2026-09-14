@@ -286,6 +286,18 @@ def parse_program(path):
             if k in ("connect", "disconnect", "roundtrip", "dispatch"):
                 op.kind = k
                 op.client = parse_client(toks[1])
+                op.sec = k == "connect" and len(toks) > 2 and toks[2] == "sec"
+            elif k == "sendsize":
+                op.kind = k
+                op.client = parse_client(toks[1])
+                op.ms = parse_num(toks[2], 0, 1 << 20)
+            elif k == "name":
+                # name NEW o:$ev:OBJ.EVENT.IDX
+                op.kind = k
+                op.name = toks[1]
+                op.args = [parse_arg(toks[2])]
+                if op.args[0].src != "ev":
+                    raise ParseError("name NAME o:$ev:OBJ.EVENT.IDX")
             elif k in ("bind", "bind!"):
                 op.kind = "bind"
                 op.bang = k == "bind!"
@@ -403,6 +415,14 @@ class Transpiler:
             return m.group(1)
         return None
 
+    def ev_arg_iface(self, iface, ev, idx):
+        """Interface of argument idx of event ev of iface (for `name`)."""
+        d = self.ifaces.get(iface) if iface else None
+        for e in (d or {}).get("events", []):
+            if e["name"] == ev and idx < len(e["args"]):
+                return e["args"][idx].get("interface")
+        return None
+
     # ---- first pass: object -> interface typing + interface sets ----
     def type_pass(self, programs):
         for ops in programs:
@@ -431,6 +451,13 @@ class Transpiler:
                     for arg in op.args:
                         if arg.objname and arg.src in ("newobj",):
                             self.meta_set.add(arg.objname)
+                elif op.kind == "name":
+                    a = op.args[0]
+                    it = self.ev_arg_iface(otype.get(a.objname) or self.iface_from_name(a.objname),
+                                           a.ev_event, a.ev_idx)
+                    if it:
+                        otype[op.name] = it
+                        self.need_header(it)
                 elif op.kind == "rawreq":
                     for arg in op.args:
                         if arg.kind == "new" and arg.new_iface:
@@ -570,7 +597,17 @@ class Transpiler:
     def emit_op(self, op, otype, L):
         src = self.src_comment(op)
         if op.kind == "connect":
-            L.append("\trt_connect(%d);%s" % (op.client, src))
+            L.append("\trt_connect%s(%d);%s" % ("_sec" if op.sec else "", op.client, src))
+        elif op.kind == "sendsize":
+            L.append("\trt_sendsize_set(%d, %d);%s" % (op.client, op.ms, src))
+        elif op.kind == "name":
+            a = op.args[0]
+            L.append('\trt_name("%s", 0, "%s", "%s", %d);%s'
+                     % (op.name, a.objname, a.ev_event, a.ev_idx, src))
+            it = self.ev_arg_iface(otype.get(a.objname) or self.iface_from_name(a.objname),
+                                   a.ev_event, a.ev_idx)
+            if it:
+                otype[op.name] = it
         elif op.kind == "disconnect":
             L.append("\trt_disconnect(%d);%s" % (op.client, src))
         elif op.kind == "roundtrip":
@@ -665,6 +702,9 @@ class Transpiler:
             L.append("\t\t\t%s(%s);" % (fn, params))
         if rm["type"] == "destructor":
             L.append('\t\t\trt_killed("%s");' % op.name)
+        if iface == "wl_fixes" and op.reqname == "destroy_registry" and op.args and \
+                op.args[0].objname and op.args[0].src not in ("null", "rawid", "ev", "newobj"):
+            L.append('\t\t\trt_destroyed_by_server(%d, "%s");' % (ci, op.args[0].objname))
         for q in post:
             L.append("\t\t\t" + q)
         L.append("\t\t}")

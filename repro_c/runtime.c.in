@@ -99,6 +99,63 @@ static int rt_keep[256];
 static int rt_nkeep;
 static uint64_t rt_shm_total;
 
+/* data transfers, as client/src/run.c: data source send fds being
+ * written (`sendsize`), and the read ends of h:pipe_w drained to EOF */
+#define RT_MAX_XFER 64
+struct rt_xfer { int fd, left, off; };
+static struct rt_xfer rt_xfers[RT_MAX_XFER];
+static int rt_nxfer;
+static int rt_sendsize[RT_MAX_CLIENTS];
+static const char rt_xfer_text[] = "wlfz clipboard text 0123456789 \xc3\xa9\xe2\x82\xac\n";
+
+static int rt_xfer_add(int fd, int left)
+{
+	if (rt_nxfer >= RT_MAX_XFER) return 0;
+	int fl = fcntl(fd, F_GETFL);
+	if (fl >= 0) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+	rt_xfers[rt_nxfer++] = (struct rt_xfer){.fd = fd, .left = left};
+	return 1;
+}
+
+static void rt_xfer_pump(void)
+{
+	static char buf[65536];
+	for (int i = 0; i < rt_nxfer; i++) {
+		struct rt_xfer *f = &rt_xfers[i];
+		int done = 0;
+		for (int round = 0; round < 16 && !done; round++) {
+			ssize_t n;
+			if (f->left > 0) {
+				size_t want = f->left < (int)sizeof buf ? (size_t)f->left : sizeof buf;
+				size_t tl = sizeof rt_xfer_text - 1;
+				for (size_t k = 0; k < want; k++)
+					buf[k] = rt_xfer_text[(f->off + k) % tl];
+				n = write(f->fd, buf, want);
+				if (n > 0) { f->left -= (int)n; f->off += (int)n; }
+				done = f->left == 0 || (n < 0 && errno != EINTR && errno != EAGAIN &&
+						  errno != EWOULDBLOCK);
+				if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+			} else {
+				n = read(f->fd, buf, sizeof buf);
+				done = n == 0 || (n < 0 && errno != EINTR && errno != EAGAIN &&
+						  errno != EWOULDBLOCK);
+				if (n < 0) break;
+			}
+		}
+		if (done) { close(f->fd); rt_xfers[i--] = rt_xfers[--rt_nxfer]; }
+	}
+}
+
+static void rt_xfer_close_all(void)
+{
+	for (int i = 0; i < rt_nxfer; i++) close(rt_xfers[i].fd);
+	rt_nxfer = 0;
+}
+
+/* the socket of the last h:listen_sock, for `connect cN sec` */
+static struct sockaddr_un rt_sec_addr;
+static socklen_t rt_sec_addrlen;
+
 /* keymap (same build as the reference client) */
 static char *rt_keymap_str;
 static size_t rt_keymap_len;        /* including NUL */
@@ -323,12 +380,28 @@ static int rt_dispatcher(const void *data, void *target, uint32_t opcode,
 		}
 	}
 
+	/* a data source's send(mime_type, fd): with sendsize, write that
+	 * many bytes into the fd (rt_xfer_pump), then close it */
+	int keep_h = -1;
+	if (c && rt_sendsize[ci] > 0 && o && o->meta && !strcmp(msg->name, "send") &&
+	    (!strcmp(o->meta->name, "wl_data_source") ||
+	     !strcmp(o->meta->name, "zwp_primary_selection_source_v1") ||
+	     !strcmp(o->meta->name, "zwlr_data_control_source_v1") ||
+	     !strcmp(o->meta->name, "ext_data_control_source_v1")) &&
+	    msg->signature[strcspn(msg->signature, "h")] == 'h') {
+		int hi = 0;
+		for (const char *s = msg->signature; *s && *s != 'h'; s++)
+			if (!((*s >= '0' && *s <= '9') || *s == '?')) hi++;
+		if (hi < RT_MAX_ARGS && args[hi].h >= 0 && rt_xfer_add(args[hi].h, rt_sendsize[ci]))
+			keep_h = hi;
+	}
+
 	/* fds are ours to close; adopt server-created new_id proxies */
 	int si = 0;
 	for (const char *s = msg->signature; *s; s++) {
 		if ((*s >= '0' && *s <= '9') || *s == '?') continue;
 		if (si >= RT_MAX_ARGS) break;
-		if (*s == 'h' && args[si].h >= 0) close(args[si].h);
+		if (*s == 'h' && args[si].h >= 0 && si != keep_h) close(args[si].h);
 		else if (*s == 'n' && args[si].o && ci >= 0)
 			rt_adopt_server(ci, (struct wl_proxy *)args[si].o, msg->types[si]);
 		si++;
@@ -346,6 +419,7 @@ static int rt_dispatcher(const void *data, void *target, uint32_t opcode,
 static int rt_read_events(int ci, int timeout_ms)
 {
 	struct rt_client *c = &rt_c[ci];
+	rt_xfer_pump();
 	if (wl_display_dispatch_pending(c->d) < 0) return -1;
 	int guard = 0;
 	while (wl_display_prepare_read(c->d) != 0) {
@@ -357,6 +431,7 @@ static int rt_read_events(int ci, int timeout_ms)
 	if (r <= 0) { wl_display_cancel_read(c->d); return 0; }
 	if (wl_display_read_events(c->d) < 0) return -1;
 	if (wl_display_dispatch_pending(c->d) < 0) return -1;
+	rt_xfer_pump();   /* send fds that just arrived get their first bytes */
 	return 1;
 }
 
@@ -434,12 +509,10 @@ void rt_wait(int ms)
 }
 
 /* ---- connect / disconnect ---- */
-void rt_connect(int ci)
+static void rt_connect_d(int ci, struct wl_display *d)
 {
 	struct rt_client *c = &rt_c[ci];
-	if (c->connected) return;
-	struct wl_display *d = wl_display_connect(NULL);
-	if (!d) { fprintf(stderr, "repro: cannot connect to compositor\n"); exit(3); }
+	rt_sendsize[ci] = 0;
 	int gen = ++rt_gen_counter;
 	memset(c, 0, sizeof *c);
 	c->connected = 1; c->d = d; c->fd = wl_display_get_fd(d);
@@ -455,6 +528,29 @@ void rt_connect(int ci)
 	snprintf(nm, sizeof nm, "c%d_registry", ci); rt_name_obj(c->registry, nm, 1);
 	rt_roundtrip(ci);       /* collect globals */
 }
+
+void rt_connect(int ci)
+{
+	if (rt_c[ci].connected) return;
+	struct wl_display *d = wl_display_connect(NULL);
+	if (!d) { fprintf(stderr, "repro: cannot connect to compositor\n"); exit(3); }
+	rt_connect_d(ci, d);
+}
+
+/* a sandboxed client: connect through the last wp_security_context_v1
+ * listening socket (skipped when there is none or it refuses) */
+void rt_connect_sec(int ci)
+{
+	if (rt_c[ci].connected || !rt_sec_addrlen) return;
+	int sfd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+	if (sfd < 0) return;
+	if (connect(sfd, (struct sockaddr *)&rt_sec_addr, rt_sec_addrlen) < 0) { close(sfd); return; }
+	struct wl_display *d = wl_display_connect_to_fd(sfd);
+	if (!d) { close(sfd); return; }
+	rt_connect_d(ci, d);
+}
+
+void rt_sendsize_set(int ci, int bytes) { rt_sendsize[ci] = bytes; }
 
 void rt_disconnect(int ci);
 
@@ -485,6 +581,8 @@ void rt_reset(void)
 	for (int i = 0; i < rt_nkeep; i++)
 		close(rt_keep[i]);
 	rt_nkeep = 0;
+	rt_xfer_close_all();
+	rt_sec_addrlen = 0;
 	rt_shm_total = 0;
 	target_program_end();
 	target_program_begin();
@@ -547,6 +645,17 @@ void rt_killed(const char *name)
 	if (o) { o->alive = 0; o->proxy = NULL; }
 }
 
+/* wl_fixes.destroy_registry destroyed this registry of client ci (the
+ * server deleted its id): forget it, as the reference client does */
+void rt_destroyed_by_server(int ci, const char *name)
+{
+	struct rt_obj *o = rt_lookup(name);
+	if (o && o->ci == ci && o->proxy && !o->is_display) {
+		wl_proxy_destroy(o->proxy);
+		o->alive = 0; o->proxy = NULL;
+	}
+}
+
 /* ---- value resolution for generated code ---- */
 uint32_t rt_serial(int ci) { return rt_c[ci].have_serial ? rt_c[ci].serial : 0; }
 
@@ -599,6 +708,17 @@ struct wl_proxy *rt_ev_obj(int ci, const char *name, const char *ev, int idx)
 	if (!r || !src || (am->type != 'o' && am->type != 'n') || !r->v[idx]) return NULL;
 	struct rt_obj *o = rt_find_by_id(src->ci, r->v[idx]);
 	return o ? o->proxy : NULL;
+}
+
+/* `name NEW o:$ev:OBJ.EV.IDX`: NEW also names the object in that arg */
+void rt_name(const char *newname, int ci, const char *name, const char *ev, int idx)
+{
+	const struct rt_argm *am;
+	struct rt_evrec *r = rt_ev_lookup(ci, name, ev, idx, &am);
+	struct rt_obj *src = rt_lookup(name);
+	if (!r || !src || (am->type != 'o' && am->type != 'n') || !r->v[idx]) return;
+	struct rt_obj *o = rt_find_by_id(src->ci, r->v[idx]);
+	if (o && o->alive) rt_name_obj(o, newname, 1);
 }
 
 struct wl_proxy *rt_new_srv(int ci, const char *iface, int k)
@@ -689,7 +809,8 @@ int rt_fd_pipe(int want_w)
 	int p[2];
 	if (pipe2(p, O_CLOEXEC | O_NONBLOCK) < 0) return -1;
 	if (!want_w) { rt_keep_fd(p[1]); return p[0]; }
-	rt_keep_fd(p[0]); return p[1];
+	if (!rt_xfer_add(p[0], -1)) rt_keep_fd(p[0]);   /* drained to EOF */
+	return p[1];
 }
 
 int rt_fd_listen(void)
@@ -700,6 +821,8 @@ int rt_fd_listen(void)
 	if (bind(fd, (struct sockaddr *)&sa, sizeof(sa_family_t)) < 0 || listen(fd, 4) < 0) {
 		close(fd); return -1;
 	}
+	rt_sec_addrlen = sizeof rt_sec_addr;
+	if (getsockname(fd, (struct sockaddr *)&rt_sec_addr, &rt_sec_addrlen) < 0) rt_sec_addrlen = 0;
 	return fd;
 }
 
