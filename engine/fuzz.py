@@ -302,6 +302,46 @@ def load_known(dirs):
 # shared campaign state
 # =========================================================================
 
+class LazyPrograms:
+    """Programs kept as file paths and parsed when picked.
+
+    A parsed Program takes about twelve times its source text, and every
+    worker used to keep the whole corpus (and its seeds) parsed, so each
+    worker grew by its parsed copy of every new corpus program. The files
+    are read again on each pick (from the page cache, shared by all
+    workers); only the paths stay in memory. A sequence for rng.choice."""
+
+    __slots__ = ("paths",)
+
+    def __init__(self, paths=()):
+        self.paths = list(paths)
+
+    def __len__(self):
+        return len(self.paths)
+
+    def __getitem__(self, i):
+        with open(self.paths[i]) as f:
+            return Program.parse(f.read())
+
+    def __delitem__(self, i):
+        del self.paths[i]
+
+    def append(self, path):
+        self.paths.append(path)
+
+
+def pick_program(rng, progs):
+    """A random program of progs (a list or LazyPrograms), dropping the
+    files that can't be read or parsed; None once none is left."""
+    while len(progs):
+        i = rng.randrange(len(progs))
+        try:
+            return progs[i]
+        except Exception:
+            del progs[i]
+    return None
+
+
 class Shared:
     """Objects shared across worker processes."""
 
@@ -408,14 +448,15 @@ class Worker:
         self.history = []     # programs run since the last compositor start
         self.cases_since_start = 0
         self.bk = None
-        self._corpus_cache = {}        # filename -> Program
+        self._corpus_names = set()     # corpus file names in self._corpus
+        self._corpus = LazyPrograms()  # the corpus, parsed when picked
         self._local = {}               # batched counters
         self._last_flush = time.time()
         self._calib = None             # fixed calibration program (coverage mode)
         self._calib_ref = None         # edge set from first boot
         self._per_boot = False         # fell back to per-boot virgin?
         self._local_virgin = None      # cov.Virgin used only in per-boot mode
-        self._seed_progs = None        # parsed seeds, until the corpus has programs
+        self._seed_progs = None        # seeds (LazyPrograms), until the corpus has programs
         self._init_extra()
 
     def _init_extra(self):
@@ -579,19 +620,16 @@ class Worker:
             f.write(site.get("report", ""))
         self._write_variant(d, self.variant)
 
-    # --- corpus access (cached; only new files are parsed)
+    # --- corpus access (file paths; only new files are added)
     def load_corpus(self):
-        progs = list(self._corpus_cache.values())
         if os.path.isdir(self.corpus_dir):
             for fn in os.listdir(self.corpus_dir):
-                if fn.endswith(".wlfz") and fn not in self._corpus_cache:
-                    try:
-                        p = Program.parse(open(os.path.join(self.corpus_dir, fn)).read())
-                        self._corpus_cache[fn] = p
-                        progs.append(p)
-                    except Exception:
-                        pass
-        return progs
+                # ".id_*" files are saves in progress (save_corpus)
+                if (fn.endswith(".wlfz") and not fn.startswith(".")
+                        and fn not in self._corpus_names):
+                    self._corpus_names.add(fn)
+                    self._corpus.append(os.path.join(self.corpus_dir, fn))
+        return self._corpus
 
     def _load_corpus_OLD(self):
         progs = []
@@ -616,7 +654,9 @@ class Worker:
         with open(tmp, "w") as f:
             f.write(prog.serialize())
         os.replace(tmp, os.path.join(self.corpus_dir, fn))  # atomic; readers skip partials
-        self._corpus_cache[fn] = prog
+        if fn not in self._corpus_names:
+            self._corpus_names.add(fn)
+            self._corpus.append(os.path.join(self.corpus_dir, fn))
         self.bump(corpus=1)
         return fn
 
@@ -830,7 +870,11 @@ class Worker:
                 self._seed_progs = [self.mut.generate() for _ in range(4)]
             # worker 0 primes the corpus from seeds (kept unconditionally)
             if self.wid == 0:
-                for i, sp in enumerate(self._seed_progs):
+                for i in range(len(self._seed_progs)):
+                    try:
+                        sp = self._seed_progs[i]
+                    except Exception:
+                        continue
                     self.consider_seed(sp, i)
             self._loop()
         except Exception:
@@ -845,17 +889,15 @@ class Worker:
                 self.bk.stop()
 
     def _load_seeds(self):
-        """Recursively load *.wlfz under each seed dir, skipping findings/ dirs."""
-        out = []
+        """Recursively list *.wlfz under each seed dir, skipping findings/ dirs
+        (LazyPrograms: parsed when used)."""
+        out = LazyPrograms()
         for top in self.seeds or []:
             for root, dirs, files in os.walk(top):
                 dirs[:] = sorted(d for d in dirs if d != "findings")
                 for fn in sorted(files):
                     if fn.endswith(".wlfz"):
-                        try:
-                            out.append(Program.parse(open(os.path.join(root, fn)).read()))
-                        except Exception:
-                            pass
+                        out.append(os.path.join(root, fn))
         return out
 
     def consider_seed(self, prog, i):
@@ -881,16 +923,16 @@ class Worker:
         while not self.sh.stop.is_set() and time.time() < self.run_until:
             corpus = self.load_corpus()
             if corpus:
-                # the seeds are only a fallback until the corpus has
-                # programs; the corpus cache parses its own copies, so
-                # keeping them would hold every seed twice
+                # the seeds are only a fallback until the corpus has programs
                 self._seed_progs = None
             corpus = corpus or self._seed_progs or []
             self.mut.corpus = corpus
-            if self.rng.random() < 0.08 or not corpus:
+            parent = None
+            if self.rng.random() >= 0.08:
+                parent = pick_program(self.rng, corpus)
+            if parent is None:
                 prog = self.mut.generate()
             else:
-                parent = self.rng.choice(corpus)
                 prog = self.mut.mutate(parent)
             self.one_case(prog)
             self.flush_counters()
@@ -1819,7 +1861,8 @@ def _solo_worker(build, out, shared, ubsan_nonfatal=False, state_checkpoints=Fal
     w.history = []
     w.cases_since_start = 0
     w.run_until = time.time() + 1e9
-    w._corpus_cache = {}
+    w._corpus_names = set()
+    w._corpus = LazyPrograms()
     w._local = {}
     w._last_flush = time.time()
     w._calib = None
