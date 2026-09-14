@@ -42,17 +42,21 @@ Every instance also runs a passive IPC subscriber, as a status bar does
 `WLFZ_SWAY_IPCSUB=0`). It subscribes to all ten event types (workspace,
 output, mode, window, barconfig_update, binding, shutdown, tick,
 bar_state_update, input), reads and parses every event, and like waybar
-answers workspace, window, output and input events with `GET_WORKSPACES`,
-`GET_TREE`, `GET_OUTPUTS` or `GET_INPUTS`, one request at a time. sway builds
-event JSON only when someone listens (`ipc_has_event_listeners`), so without
-it none of that code runs. sway's IPC writes never block: a reader 4 MB
-behind is dropped, and the subscriber then reconnects. Its counters (events
-per type, replies, parse errors, reconnects, invalid JSON) go to
-`ipcsub.json` in the instance dir and are in `inst.ipcsub_stats` after
-`stop()`; with `WLFZ_SWAY_IPCSUB_LOG=FILE` each instance appends them to
-FILE. It parses strictly, as the state checks do (`statecheck.loads`): a
-`NaN` or `Infinity` in an event or reply, or bytes that aren't UTF-8, is
-an `ipc:invalid_json(FIELD)` or `ipc:invalid_utf8` violation at the next
+answers workspace, window, output, input, mode and bar events with
+`GET_WORKSPACES`, `GET_TREE`, `GET_OUTPUTS`, `GET_INPUTS`,
+`GET_BINDING_STATE` or `GET_BAR_CONFIG`, one request at a time. Every 4th
+event it instead sends the next of `GET_MARKS`, `GET_BAR_CONFIG` (then each
+bar id), `GET_VERSION`, `GET_BINDING_MODES`, `GET_CONFIG`, `SYNC`,
+`GET_BINDING_STATE`, `GET_SEATS` and `SEND_TICK`. sway builds event JSON
+only when someone listens (`ipc_has_event_listeners`), so without it none
+of that code runs. sway's IPC writes never block: a reader 4 MB behind is
+dropped, and the subscriber then reconnects. Its counters (events per type,
+replies, parse errors, reconnects, invalid JSON) go to `ipcsub.json` in
+the instance dir and are in `inst.ipcsub_stats` after `stop()`; with
+`WLFZ_SWAY_IPCSUB_LOG=FILE` each instance appends them to FILE. It parses
+strictly, as the state checks do (`statecheck.loads`): a `NaN` or
+`Infinity` in an event or reply, or bytes that aren't UTF-8, is an
+`ipc:invalid_json(FIELD)` or `ipc:invalid_utf8` violation at the next
 state check (see [State checks](#state-checks)).
 
 Session locks don't outlive the program that made them: a program whose
