@@ -448,9 +448,7 @@ class Worker:
         self.rng = random.Random(rng_seed + wid)
         self.ubsan_nonfatal = ubsan_nonfatal
         self.model = load_model(mock)
-        self.mut = Mutator(self.model, make_ctl(), corpus=[], rng=self.rng, x11=make_x11(),
-                           upload=make_upload(self.model),
-                           txn=make_txn(), proto=make_proto(self.model))
+        self.mut = self._make_mutator()
         self.corpus_dir = os.path.join(out, "corpus")
         self.crash_dir = os.path.join(out, "crashes")
         self.hang_dir = os.path.join(out, "hangs")
@@ -854,15 +852,23 @@ class Worker:
         if snap is not None:
             self.bk.cov_restore(snap)
 
-    def run(self):
-        signal.signal(signal.SIGTERM, lambda *a: self.sh.stop.set())
+    def _make_mutator(self):
+        """A mutator for the current spec: its ctl, x11 and proto sources,
+        and so its method weights, depend on the target and build."""
+        return Mutator(self.model, make_ctl(), corpus=[], rng=self.rng, x11=make_x11(),
+                       upload=make_upload(self.model),
+                       txn=make_txn(), proto=make_proto(self.model))
+
+    def _apply_spec(self):
+        """Switch this process to its --x11-workers or --ndebug-workers
+        build (the parent built the Worker under the main spec)."""
+        if self.x11_spec is None and self.ndebug_spec is None:
+            return
         if self.x11_spec is not None:
             # this process only: its instances, findings (repro.json,
             # run.sh) and mutator use the X11 build
             set_spec(self.x11_spec)
             self.build = self.x11_spec.build
-            self.mut.ctl = make_ctl()
-            self.mut.x11 = make_x11()
         if self.ndebug_spec is not None:
             # this process only: the NDEBUG build, a consumer of the corpus.
             # Its binaries differ from the main build's, so their edges
@@ -873,8 +879,14 @@ class Worker:
             self.coverage = False
             self.state_mode = "off"
             self.state_fn = self.state_env = self.replay_env = None
-            self.mut.ctl = make_ctl()
-            self.mut.x11 = make_x11()
+        # the mutator was built under the parent's spec: rebuild it, or its
+        # sources and weights stay the main build's (an X11 worker never
+        # drew m_x11, whose weight was 0 there)
+        self.mut = self._make_mutator()
+
+    def run(self):
+        signal.signal(signal.SIGTERM, lambda *a: self.sh.stop.set())
+        self._apply_spec()
         try:
             self.boot()
             self._seed_progs = self._load_seeds()
