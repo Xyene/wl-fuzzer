@@ -142,7 +142,12 @@ Unchanged because they are already real: the 8 transforms, `adaptive_sync`,
 10 touch slots, 4 pad buttons with 1 ring, 1 strip and 2 modes, and the
 synth devices' sizes (a 290x180 mm touchscreen; a 224x148 mm tablet with
 the USB id of a Wacom Intuos Pro M, `056a:0357`, which libwacom lists at
-229x152 mm). Absolute synth positions are clamped to the
+229x152 mm). `synth add tablet|pad cintiq24hd` adds a Wacom Cintiq 24HD
+instead (`056a:00f4`, 518x324 mm) and its pad as libinput describes it
+from libwacom's data: 16 buttons, 2 rings, no strip, and 2 mode groups of
+3 modes (group 0: ring 1 and buttons 8-15, group 1: ring 0 and buttons
+0-7; the first 3 buttons of a group switch its mode), so a pad has more
+than one mode group as on the Cintiq 21UX2, 22HD and 24HD. Absolute synth positions are clamped to the
 device. `create_output` stays at 4 per program; outputs persist across
 programs until the instance restarts (`--restart-n`, 200 programs by
 default) or `output ... unplug` destroys them, and between programs the
@@ -210,6 +215,7 @@ floating and tiling, down, tablet tool) and its bindings.
 
 ```
 synth add DEV [map OUTPUT]          (map: ptr/touch only)
+synth add tablet|pad intuos|cintiq24hd
 synth remove DEV|all                release everything held, then destroy
 synth unplug DEV|all                destroy with state held (hot-unplug)
 synth reset                         remove all
@@ -227,7 +233,8 @@ synth tablet TOOL in POS | out | move POS | down [POS] | up | tap POS
                | pressure P | distance D | tilt X Y | rotation R
                | slider S | wheel D
 synth pad button 0-3 press|release | ring 0 ANGLE|-1 | strip 0 POS|-1
-               | mode 0|1
+               | mode 0|1 [GROUP]     (cintiq24hd: buttons 0-15, rings 0
+                                     and 1, no strip, modes 0-2, groups 0-1)
 synth lid|tabletmode on|off|toggle
 
 TOOL = pen eraser brush pencil airbrush mouse lens totem

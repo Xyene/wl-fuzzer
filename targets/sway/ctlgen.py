@@ -358,16 +358,21 @@ def gen_synth(r: random.Random) -> str:
                                 "rotation " + _f(r, 0, 359.9, 1), "slider " + _f(r, -1, 1),
                                 "wheel " + _f(r, -30, 30, 1)])
     if t == 25:
-        return "synth pad " + r.choice(["button %d %s" % (r.randint(0, 3), r.choice(["press", "release"])),
-                                        "ring 0 " + r.choice(["-1", _f(r, 0, 359.9, 1)]),
+        # buttons 4-15, ring 1, mode 2 and group 1 exist on the Cintiq 24HD
+        # pad (synth add pad cintiq24hd) only
+        return "synth pad " + r.choice(["button %d %s" % (r.randint(0, 3) if r.random() < 0.7 else r.randint(0, 15),
+                                                          r.choice(["press", "release"])),
+                                        "ring %d %s" % (r.choice([0, 0, 1]), r.choice(["-1", _f(r, 0, 359.9, 1)])),
                                         "strip 0 " + r.choice(["-1", _f(r, 0, 1)]),
-                                        "mode %d" % r.randint(0, 1)])
+                                        "mode %d%s" % (r.randint(0, 2), r.choice(["", "", " 0", " 1"]))])
     if t == 26:
         return "synth %s %s" % (r.choice(["lid", "lid", "tabletmode"]), r.choice(["on", "off", "toggle", "toggle"]))
     if t == 27:
         d = r.choice(DEVS)
         if d in ("ptr", "ptr2", "touch", "touch2") and r.random() < 0.3:
             return "synth add %s map %s" % (d, r.choice(OUTS[:2]))
+        if d in ("tablet", "pad") and r.random() < 0.4:
+            return "synth add %s %s" % (d, r.choice(["intuos", "cintiq24hd", "cintiq24hd"]))
         return "synth add " + d
     if t == 28:
         return "synth %s %s" % (r.choice(["remove", "remove", "unplug"]), r.choice(DEVS + ["all"]))
