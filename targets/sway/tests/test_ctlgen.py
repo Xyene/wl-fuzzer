@@ -79,6 +79,10 @@ check("gen_unplug_focused", "output - unplug" in gen)
 check("gen_unplug_named", any(re.fullmatch(r"output HEADLESS-\d+ unplug", c) for c in gen))
 check("gen_create_output", "create_output" in gen)
 check("gen_reload", "reload" in gen)
+check("gen_seat_attach_star", {"seat seat0 attach *", "seat * attach *",
+                               "seat seat1 attach *"} <= set(syn))
+check("gen_seat_fallback", {"seat seat1 fallback false", "seat seat0 fallback true",
+                            "seat * fallback true"} <= set(syn))
 for c in ("output * unplug", "reload now", "output - unplug now", "[title=x] reload",
           "kill, exec foot", "kill; kill; kill; kill", "kill,", ", kill", "kill;; kill",
           "bindsym Mod4+Control+k exec foot", "input type:keyboard xkb_file /etc/passwd",

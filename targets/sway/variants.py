@@ -321,7 +321,9 @@ def p_input(r):
 
 def p_seats(r):
     """Seat config: cursor hiding, fallback, grouping, idle sources, and
-    a second seat with synth devices attached."""
+    a second seat with synth devices attached. Sometimes seat0 or every
+    seat also gets all devices (`seat seat0 attach *`, `seat * attach *`),
+    as multi-seat configs do, so seat1's devices are on two seats."""
     seat1 = _some(r, ["kbd_1", "ptr_1", "touch_1", "tablet_0", "pad_0"], 1, 3)
     lines = ["seat seat0 hide_cursor " + r.choice(["1000", "3000", "when-typing enable"]),
              "seat * fallback true",
@@ -335,6 +337,9 @@ def p_seats(r):
         out += ["seat seat1 attach %s%s" % (SYNTH, d) for d in seat1]
         out += _maybe(r, 0.5, "seat seat1 fallback false")
         out += _maybe(r, 0.5, "seat seat1 hide_cursor %d" % r.choice([500, 2000]))
+        # drawn last, so the lines above stay those of earlier revisions
+        if r.random() < 0.35:
+            out.append(r.choice(["seat seat0 attach *", "seat * attach *"]))
     return out
 
 

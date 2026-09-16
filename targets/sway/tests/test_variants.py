@@ -204,6 +204,17 @@ base_binds = {split_binding(ln)[0] for ln in lines_of(base) if ln.split()[0] in 
 mine = {k for ks in keysets.values() for k in ks if k[0] in BIND}
 check("no_base_binding_overwritten", not (mine & base_binds), sorted(mine & base_binds))
 
+# seats: all devices on seat0 or on every seat, next to seat1's devices
+star = [ln for ln in per_profile["seats"] if ln.endswith(" attach *")]
+check("seats_attach_star", sorted(star) == ["seat * attach *", "seat seat0 attach *"], star)
+check("seats_attach_fallback_allowed",
+      all(policy_ok(ln) for ln in per_profile["seats"]
+          if " attach " in ln or " fallback " in ln))
+check("seats_seat1_fallback_false", "seat seat1 fallback false" in per_profile["seats"])
+star_seeds = [s for s in SEEDS if " attach *" in V.render("seats:%d" % s)]
+check("seats_attach_star_with_seat1",
+      star_seeds and all("seat seat1 attach " in V.render("seats:%d" % s) for s in star_seeds))
+
 # output modes: the real ones the ctl allowlist has
 outs = [ln for ln in per_profile["outputs"] if " mode " in ln]
 check("output_modes_allowed", all(policy_ok(ln) for ln in outs), outs)
