@@ -134,7 +134,7 @@ def p_bindings(r):
         "bindsym --release button3 nop wlfz_rmb_release",
         "bindsym --whole-window Shift+button3 nop wlfz_shift_rmb",
         "bindsym --whole-window --release Control+button2 kill",
-        "bindsym --whole-window BTN_SIDE focus mode_toggle",
+        "bindsym --whole-window BTN_FORWARD focus mode_toggle",
         "bindsym --whole-window Mod4+BTN_EXTRA move scratchpad",
     ]
     codes = [
@@ -218,8 +218,9 @@ def p_layout(r):
                                               "smart", "smart_no_gaps"])),
         "default_border " + border(),
         "default_floating_border " + border(),
-        "titlebar_padding %s" % r.choice(["5 1", "1", "10 4", "2 2"]),
-        "titlebar_border_thickness %d" % r.choice([0, 1, 2]),
+        "titlebar_padding %s" % (pad := r.choice(["5 1", "1", "10 4", "2 2"])),
+        # sway rejects a border thicker than the vertical padding
+        "titlebar_border_thickness %d" % min(r.choice([0, 1, 2]), int(pad.split()[-1])),
         "title_align " + r.choice(["left", "center", "right"]),
         "popup_during_fullscreen " + r.choice(["smart", "ignore", "leave_fullscreen"]),
         "show_marks " + r.choice(["yes", "no"]),

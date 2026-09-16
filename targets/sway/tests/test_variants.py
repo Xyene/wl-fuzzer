@@ -69,6 +69,10 @@ def policy_ok(cmd):
 
 
 BIND = ("bindsym", "bindcode", "bindswitch", "bindgesture")
+# sway's buttonN names for real buttons (cursor.c get_mouse_bindsym);
+# 4-7 are the scroll axes, which have no BTN_ name
+BUTTONS = {"button1": "BTN_LEFT", "button2": "BTN_MIDDLE", "button3": "BTN_RIGHT",
+           "button8": "BTN_SIDE", "button9": "BTN_EXTRA"}
 CONFLICT_FLAGS = {"--release", "--border", "--whole-window", "--exclude-titlebar",
                   "--locked", "--inhibited", "--exact"}
 
@@ -85,7 +89,9 @@ def split_binding(line):
             flags.append(toks[i])
         i += 1
     combo = toks[i]
-    if kind in ("bindsym", "bindcode"):
+    if kind == "bindsym":
+        combo = "+".join(sorted(BUTTONS.get(k, k) for k in combo.split("+")))
+    elif kind == "bindcode":
         combo = "+".join(sorted(combo.split("+")))
     return (kind, dev, tuple(sorted(flags)), combo), " ".join(toks[i + 1:])
 
@@ -203,6 +209,16 @@ base = I.INPUT_CONFIG + I.GESTURE_CONFIG
 base_binds = {split_binding(ln)[0] for ln in lines_of(base) if ln.split()[0] in BIND}
 mine = {k for ks in keysets.values() for k in ks if k[0] in BIND}
 check("no_base_binding_overwritten", not (mine & base_binds), sorted(mine & base_binds))
+
+# layout: titlebar_border_thickness at most the vertical titlebar padding
+bad_tb = []
+for s in SEEDS:
+    ls = lines_of(V.render("layout:%d" % s))
+    pad = [int(ln.split()[-1]) for ln in ls if ln.startswith("titlebar_padding ")]
+    tb = [int(ln.split()[1]) for ln in ls if ln.startswith("titlebar_border_thickness ")]
+    if tb and tb[0] > (pad[0] if pad else 4):
+        bad_tb.append(s)
+check("titlebar_border_within_padding", not bad_tb, bad_tb[:5])
 
 # seats: all devices on seat0 or on every seat, next to seat1's devices
 star = [ln for ln in per_profile["seats"] if ln.endswith(" attach *")]
