@@ -70,5 +70,31 @@ w.one_case(PROG)
 check("repro_saved", len(saved(w)) == 1, saved(w))
 check("repro_retired", w.novel(bmap(100, 200)) == 0)
 
+# a new bit only one run had is not retired at once: it may be another
+# program's to reproduce; after FLAKY_MISSES missed re-runs it is
+w = worker("flaky")
+w.runs = [ok([100, 300]), ok([100])]
+w.one_case(PROG)
+check("partial_repro_saved", len(saved(w)) == 1, saved(w))
+check("partial_repro_bit_retired", w.novel(bmap(100)) == 0)
+check("flaky_bit_still_new", w.novel(bmap(300)) != 0)
+w.runs = [ok([300]), ok([300])]
+w.one_case(PROG)
+check("flaky_bit_kept_when_reproduced", len(saved(w)) == 2 and w.novel(bmap(300)) == 0,
+      saved(w))
+w = worker("flaky2")
+for i in range(fuzz.FLAKY_MISSES):
+    check("flaky_bit_new_before_miss_%d" % (i + 1), w.novel(bmap(400)) != 0)
+    w.runs = [ok([400]), ok([])]
+    w.one_case(PROG)
+check("flaky_bit_retired_after_misses", w.novel(bmap(400)) == 0)
+check("flaky_never_saved", saved(w) == [], saved(w))
+# the run-2-only side counts too
+w = worker("flaky3")
+for i in range(fuzz.FLAKY_MISSES):
+    w.runs = [ok([700 + i]), ok([700 + i, 600])]
+    w.one_case(PROG)
+check("run2_only_bit_retired_after_misses", w.novel(bmap(600)) == 0)
+
 print("FAIL=%d" % FAIL)
 sys.exit(1 if FAIL else 0)

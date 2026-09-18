@@ -59,6 +59,7 @@ HARD_MAX_WORKERS = 16
 PERIODIC_S = 30.0          # hits.json / reqstats.json / ubsan hit flush cadence
 STATE_BITS = 1 << 23       # --state-feedback: seen-state bitmap size (1 MiB)
 STATE_LOG_MAX = 5000       # new state features logged per worker (states.txt)
+FLAKY_MISSES = 3           # re-runs a new bucket bit may miss before it is retired
 
 
 # =========================================================================
@@ -375,6 +376,8 @@ class Shared:
     def __init__(self, workers):
         self.virgin = mp.Array("B", b"\xff" * MAP_SIZE, lock=False)
         self.vlock = mp.Lock()
+        # per bucket bit: confirmation re-runs that missed it (under vlock)
+        self.misses = mp.Array("B", MAP_SIZE * 8, lock=False)
         mgr = mp.Manager()
         self.seen_sigs = mgr.dict()        # stack_sig_hash -> attempts|"confirmed"
         self.hits = mgr.dict()             # stack_sig_hash -> occurrences
@@ -490,6 +493,7 @@ class Worker:
     def _init_extra(self):
         """State added for long runs; also called by _solo_worker()."""
         self.ubsan_nonfatal = getattr(self, "ubsan_nonfatal", False)
+        self._local_misses = None      # misses without a shared map (flaky_retire)
         # instance variant: with --config-variants a new one is drawn (from
         # its own rng) for every fuzzing boot; confirmation and minimization
         # boots keep the variant of the instance that found the case.
@@ -538,10 +542,43 @@ class Worker:
             return int.from_bytes(nb, "little") if nb else 0
         return self.sh.virgin_novel(bucketed)
 
+    def virgin_int(self):
+        """The bits not seen yet, as an int (one read of the map)."""
+        if self._per_boot:
+            return self._local_virgin._vint if self._local_virgin else 0
+        return int.from_bytes(bytes(self.sh.virgin), "little")
+
     def commit_cov(self, bucketed):
         if self._per_boot:
             return self._local_virgin.commit(bucketed) if self._local_virgin else 0
         return self.sh.commit(bucketed)
+
+    def flaky_retire(self, bits):
+        """Count one more missed re-run for each bit of `bits` (new bits
+        only one of a case's two runs had); return those that have now
+        missed FLAKY_MISSES times, as an int, for the caller to retire."""
+        if not bits:
+            return 0
+        m = None if self._per_boot else getattr(self.sh, "misses", None)
+        if m is None:
+            if self._local_misses is None:
+                self._local_misses = bytearray(MAP_SIZE * 8)
+            m = self._local_misses
+        b = bits.to_bytes(MAP_SIZE, "little")
+        out = bytearray(MAP_SIZE)
+        with self.sh.vlock:
+            for mo in re.finditer(rb"[^\x00]", b):
+                i = mo.start()
+                v = b[i]
+                while v:
+                    low = v & -v
+                    v ^= low
+                    k = i * 8 + low.bit_length() - 1
+                    n = m[k] + 1
+                    m[k] = min(n, 255)
+                    if n >= FLAKY_MISSES:
+                        out[i] |= low
+        return int.from_bytes(out, "little")
 
     def novel_states(self, hs):
         """The state hashes in hs no program reached before."""
@@ -734,6 +771,7 @@ class Worker:
         if self._per_boot:
             import cov as _cov
             self._local_virgin = _cov.Virgin()
+            self._local_misses = None
 
     def _calibrate(self):
         """Run a fixed program on the fresh boot and check that its edge set is
@@ -1075,8 +1113,12 @@ class Worker:
             self.boot()
 
     def confirm_and_keep(self, prog, bucketed1, st1=frozenset(), snew1=frozenset()):
-        # re-run once; keep only bits (states) novel in BOTH runs, but retire
-        # all bits (states) seen in either run
+        # re-run once; keep only bits (states) novel in BOTH runs. Retire
+        # those bits, and all states seen in either run; a new bit only one
+        # run had stays new until it missed FLAKY_MISSES re-runs (it may
+        # depend on what earlier cases left on the instance, and a program
+        # that reaches it reproducibly is still to be found)
+        self.bump(confirms=1)
         self.bk.replay = True
         try:
             bucketed2, rc, state, status, _ = self.exec_prog(prog)
@@ -1094,20 +1136,26 @@ class Worker:
             return
         repro_new = 0
         if bucketed1 is not None and bucketed2 is not None:
-            vb = self.novel(bucketed1)
-            vb2 = self.novel(bucketed2)
+            # one read of the virgin map for both runs: another worker
+            # retiring a bit between two reads would make it look flaky
+            v = self.virgin_int()
+            vb = int.from_bytes(bucketed1, "little") & v
+            vb2 = int.from_bytes(bucketed2, "little") & v
             repro_new = vb & vb2
-            # retire everything seen in either run so flicker doesn't re-trigger
-            both = (int.from_bytes(bucketed1, "little") | int.from_bytes(bucketed2, "little"))
-            gained = self.commit_cov(both.to_bytes(MAP_SIZE, "little"))
+            flaky = vb ^ vb2
+            retired = self.flaky_retire(flaky)
+            gained = self.commit_cov((repro_new | retired).to_bytes(MAP_SIZE, "little"))
             if gained:
                 self.bump(edges=gained)
+            if flaky:
+                self.bump(flaky_bits=flaky.bit_count(), flaky_retired=retired.bit_count())
         st2 = self.last_states or set()
         srepro = snew1 & self.novel_states(st2) if snew1 else set()
         if st1 or st2:
             self.commit_states(set(st1) | st2)
         if repro_new:
             self.save_corpus(prog, "cov")
+            self.bump(confirm_kept=1)
         elif srepro and self.state_mode == "keep" and self.state_room():
             self.save_corpus(prog, "state")
             self.bump(state_kept=1)
@@ -1689,6 +1737,10 @@ def write_stats(path, shared, workers, args, final=False):
         "state_checks": getattr(args, "state_checks", None),
         "skips": c.get("skips", 0), "parse_errs": c.get("parse_errs", 0),
         "per_boot_fallback": c.get("per_boot_fallback", 0),
+        "confirms": c.get("confirms", 0),              # re-runs of a case with new bits
+        "confirm_kept": c.get("confirm_kept", 0),      # ... that reproduced some
+        "flaky_bits": c.get("flaky_bits", 0),          # new bits only one run had
+        "flaky_retired": c.get("flaky_retired", 0),    # ... retired after FLAKY_MISSES
         "ops": c.get("ops", 0),
         "skip_ratio": round(c.get("skips", 0) / c["ops"], 4) if c.get("ops") else 0.0,
         "skips_per_exec": round(c.get("skips", 0) / execs, 2) if execs else 0.0,
