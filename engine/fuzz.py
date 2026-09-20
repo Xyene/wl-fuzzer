@@ -344,6 +344,26 @@ class LazyPrograms:
 
 
 X11_OP = re.compile(r"^[ \t]*x11[ \t]", re.M)
+# corpus files name the instance variant that found them (a comment, which
+# the client skips), for cmin to replay them on it
+VARIANT_HDR = "# wlfz-variant: "
+VARIANT_RE = re.compile(r"^# wlfz-variant: (\S+)[ \t]*$", re.M)
+
+
+def with_variant_header(text, variant):
+    """Program text with its variant header (any inherited one dropped)
+    naming `variant`, after the "# wlfz v1" line."""
+    lines = [l for l in text.split("\n") if not l.startswith(VARIANT_HDR)]
+    if variant:
+        at = 1 if lines and lines[0].strip() == "# wlfz v1" else 0
+        lines.insert(at, VARIANT_HDR + variant)
+    return "\n".join(lines)
+
+
+def program_variant(text):
+    """The variant a corpus program was found on (its header), or None."""
+    m = VARIANT_RE.search(text)
+    return m.group(1) if m else None
 
 
 def has_x11_op(progs, i):
@@ -708,7 +728,9 @@ class Worker:
                             pass
         return progs
 
-    def save_corpus(self, prog, tag):
+    def save_corpus(self, prog, tag, found=True):
+        """Save prog to the corpus; `found`: on this instance, whose
+        variant its header then names (else, a seed: as it is)."""
         if getattr(self, "ndebug_spec", None) is not None:
             return None    # an NDEBUG worker only reads the corpus
         # monotonic per-worker counter avoids an O(n) listdir on every save
@@ -717,7 +739,8 @@ class Worker:
         fn = "id_w%d_%08d_%s.wlfz" % (self.wid, self._save_seq, tag)
         tmp = os.path.join(self.corpus_dir, "." + fn)
         with open(tmp, "w") as f:
-            f.write(prog.serialize())
+            text = prog.serialize()
+            f.write(with_variant_header(text, self.variant) if found else text)
         os.replace(tmp, os.path.join(self.corpus_dir, fn))  # atomic; readers skip partials
         if fn not in self._corpus_names:
             self._corpus_names.add(fn)
@@ -1028,8 +1051,9 @@ class Worker:
             self.check_state(prog, self._cp_viol, self._cp_state)
         if self.last_states:
             self.commit_states(self.last_states)
-        # seeds are always kept, regardless of coverage novelty
-        self.save_corpus(prog, "seed%d" % i)
+        # seeds are always kept, regardless of coverage novelty, with the
+        # variant (if any) of the instance that found them
+        self.save_corpus(prog, "seed%d" % i, found=False)
 
     def _loop(self):
         while not self.sh.stop.is_set() and time.time() < self.run_until:
@@ -2066,25 +2090,30 @@ def _cmin_features(bucketed):
 
 
 def _cmin_worker(wid, build, mock, ubsan_halt, restart_n, items, q):
-    """Child: run each (idx, path) on a coverage compositor, put (idx, why, feats)."""
+    """Child: run each (idx, path, variant) on a coverage compositor of that
+    instance variant, put (idx, why, feats)."""
     import tempfile
     work = tempfile.mkdtemp(prefix="wlfz-cmin-w%d-" % wid)
     resp = os.path.join(work, "res.jsonl")
     bk = None
     n_since = 0
+    cur = None                       # the running instance's variant
 
     def boot():
         nonlocal bk, n_since
         if bk is not None:
             bk.stop()
-        bk = make_backend(build, 60 + wid, True, mock, seed=wid, ubsan_halt=ubsan_halt)
+            bk = None
+        bk = make_backend(build, 60 + wid, True, mock, seed=wid, ubsan_halt=ubsan_halt,
+                          spec=current_spec().with_variant(cur))
         bk.start()
         n_since = 0
     try:
-        for idx, path in items:
+        for idx, path, variant in items:
             why, feats = None, None
             try:
-                if bk is None or n_since >= restart_n:
+                if bk is None or n_since >= restart_n or variant != cur or bk.needs_restart():
+                    cur = variant
                     boot()
                 n_since += 1
                 bk.cov_reset()
@@ -2120,6 +2149,37 @@ def _cmin_worker(wid, build, mock, ubsan_halt, restart_n, items, q):
         shutil.rmtree(work, ignore_errors=True)
 
 
+def _cmin_shares(inputs, workers):
+    """Split inputs [(path, size)] into `workers` lists of (idx, path,
+    variant), each run in variant order so that a worker boots each of
+    its variants once (corpus programs name the variant that found
+    them: VARIANT_HDR; the others run on the spec's). Programs of one
+    variant stay on one worker, except for chunks of a variant with more
+    than a worker's share."""
+    groups = {}
+    for i, (path, _) in enumerate(inputs):
+        try:
+            with open(path) as f:
+                v = program_variant(f.read(4096))
+        except (OSError, ValueError):     # the client rejects it
+            v = None
+        v = v or current_spec().variant
+        groups.setdefault(v, []).append(i)
+    share = -(-len(inputs) // workers) if inputs else 1
+    chunks = []
+    for v, idx in groups.items():
+        for k in range(0, len(idx), share):
+            chunks.append((v, idx[k:k + share]))
+    chunks.sort(key=lambda c: (-len(c[1]), c[0] or ""))
+    out = [[] for _ in range(workers)]
+    for v, idx in chunks:                     # largest first, to the least loaded
+        w = min(range(workers), key=lambda j: len(out[j]))
+        out[w] += [(i, inputs[i][0], v) for i in idx]
+    for o in out:
+        o.sort(key=lambda t: (t[2] or "", t[0]))
+    return out
+
+
 def cmd_cmin(args):
     import array
     t0 = time.time()
@@ -2140,8 +2200,7 @@ def cmd_cmin(args):
                      % (len(inputs), workers, args.build, not ubsan_halt))
     q = mp.Queue()
     procs = []
-    for wid in range(workers):
-        items = [(i, inputs[i][0]) for i in range(wid, len(inputs), workers)]
+    for wid, items in enumerate(_cmin_shares(inputs, workers)):
         p = mp.Process(target=_cmin_worker, name="cmin%d" % wid,
                        args=(wid, args.build, args.mock, ubsan_halt, args.restart_n, items, q))
         p.start()
