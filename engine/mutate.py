@@ -302,7 +302,9 @@ class Mutator:
                 if line.fields[ai].split(":", 1)[0] in ("i", "u", "f", "s", "a", "o")]
         # rawreq: occasionally fuzz the bare opcode itself
         if line.kind == "rawreq" and self.rng.random() < 0.3:
-            line.set_field(1, str(self.rng.choice([0, 1, 2, 7, 255, 65535, 2 ** 31 - 1])))
+            # the client parses opcodes 0..65535 only (larger: parse error,
+            # nothing runs)
+            line.set_field(1, str(self.rng.choice([0, 1, 2, 7, 255, 256, 65535])))
             return
         if not cand:
             return
@@ -655,7 +657,14 @@ class Mutator:
         if o:
             target = o.name
         else:
-            target = "#%d" % self.rng.choice([1, 2, 0xf00000, 0x12345678])
+            # a raw id needs its client (cN#ID; a bare #ID doesn't parse)
+            if st.clients:
+                client = self.rng.choice(sorted(st.clients))
+            else:
+                client = "c0"
+                prog.lines.insert(at, Line("connect", [client]))
+                at += 1
+            target = "%s#%d" % (client, self.rng.choice([1, 2, 0xf00000, 0x12345678]))
         fields = [target, str(self.rng.randint(0, 20))]
         for _ in range(self.rng.randint(0, 4)):
             fields.append(self.rng.choice(
@@ -771,7 +780,7 @@ def names_used_strict(line):
         for t in line.fields[1:]:
             if t.startswith("o:") and not t.startswith(("o:#", "o:$")) and t != "o:null":
                 out.append(t[2:])
-    elif line.kind == "rawreq" and line.fields and not line.fields[0].startswith("#"):
+    elif line.kind == "rawreq" and line.fields and "#" not in line.fields[0]:
         out.append(line.fields[0])
     elif line.kind == "name" and len(line.fields) >= 2 and line.fields[1].startswith("o:$ev:"):
         # its host unknown, `name` is skip:unresolved and names nothing

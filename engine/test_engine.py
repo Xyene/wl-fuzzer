@@ -148,6 +148,22 @@ for _ in range(400):
     if not any(t.startswith("h:") for t in ln.fields):
         bad_rawreq += 1
 check("m_mutate_arg_rawreq_safe", bad_rawreq == 0)
+# the client parses rawreq opcodes 0..65535 only
+check("m_mutate_arg_rawreq_opcode", all(
+    0 <= int([l for l in (lambda c: (m3.m_mutate_arg(c), c)[1])(rr.copy()).lines
+              if l.kind == "rawreq"][0].fields[1]) <= 65535 for _ in range(400)))
+
+# a rawreq on a raw id names its client (cN#ID), and pruning keeps it
+import re as _re
+bad_raw_target = 0
+for _ in range(200):
+    c = Program.parse("connect c0\n")
+    m3.m_rawreq_garbage(c)
+    prune_dangling(c, MODEL)
+    rq = [l for l in c.lines if l.kind == "rawreq"]
+    if len(rq) != 1 or not _re.fullmatch(r"c[0-3]#\d+", rq[0].fields[0]):
+        bad_raw_target += 1
+check("m_rawreq_garbage_raw_id_client", bad_raw_target == 0)
 
 # generator
 for _ in range(200):

@@ -162,9 +162,9 @@ check("bufgen_no_shm_no_roles", UploadFailGen(globals={"wl_compositor": 6}).role
 # programs
 BASE = Program.parse(open(os.path.join(HERE, "..", "client", "examples",
                                        "xdg_toplevel_shm.wlfz")).read())
-# sha256 of the 300 programs the mutator made from this seed before
-# m_upload_fail existed
-BEFORE = "8a64b8cc0985b24482b37d4836742dabc968d99a798e173b16892c99304e7615"
+# sha256 of the 300 programs the other mutators make from this seed
+# (m_upload_fail never draws at weight 0; a change to them changes it)
+BEFORE = "a04393ac872398828f49ca274a5a17fca05aad2798aed9096c3332d58b373f0e"
 for upload in (None, UploadFailGen(weight=0, globals=MODEL.globals)):
     m = Mutator(MODEL, None, corpus=[], rng=random.Random(7), upload=upload)
     h = hashlib.sha256("\n".join(m.mutate(BASE).serialize()
