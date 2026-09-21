@@ -165,6 +165,14 @@ for _ in range(200):
         bad_raw_target += 1
 check("m_rawreq_garbage_raw_id_client", bad_raw_target == 0)
 
+# fd args named for a listening socket / hangup pipe get one
+from mutate import FD_TOKENS
+check("fd_tokens_listen_sock", "h:listen_sock" in FD_TOKENS)
+_fr = Mutator(MODEL, None, rng=random.Random(9))
+_toks = [_fr._arg_token({"type": "fd", "name": "listen_fd"}, analyze(base, MODEL), "c0")
+         for _ in range(200)]
+check("fd_listen_fd_mostly_socket", _toks.count("h:listen_sock") > 140)
+
 # generator
 for _ in range(200):
     g = mut.generate()

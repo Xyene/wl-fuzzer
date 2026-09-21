@@ -23,7 +23,11 @@ CLIENTS = ["c0", "c1", "c2", "c3"]
 
 # A few generically useful fd tokens.
 FD_TOKENS = ["h:shm:4096", "h:shm:0", "h:shm:65536", "h:shm_ro:4096",
-             "h:keymap", "h:devnull", "h:pipe_r", "h:pipe_w"]
+             "h:keymap", "h:devnull", "h:pipe_r", "h:pipe_w", "h:listen_sock"]
+# fd args whose name says what the compositor accepts: a listening socket
+# (wp_security_context_manager_v1.create_listener) and a pipe read end it
+# polls for hangup
+FD_BY_NAME = {"listen_fd": "h:listen_sock", "close_fd": "h:pipe_r"}
 
 RAW_GARBAGE = ["00000000", "ffffffff", "deadbeef", "01000000ffffffff",
                "0000000008000000", "41414141", "", "00", "ff" * 16]
@@ -199,6 +203,9 @@ class Mutator:
             return "a:" + "".join(self.rng.choice("0123456789abcdef")
                                   for _ in range(self.rng.choice([2, 8, 16, 64])))
         if t == "fd":
+            tok = FD_BY_NAME.get(arg.get("name"))
+            if tok and self.rng.random() < 0.8:
+                return tok
             return self.rng.choice(FD_TOKENS)
         if t == "object":
             tgt = arg.get("interface")
