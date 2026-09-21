@@ -51,9 +51,11 @@ def op_keys(prog, model):
             elif k == "req" and f:
                 obj, _, rq = f[0].partition(".")
                 hi = host_iface(obj)
-                key = "%s.%s" % (hi or "?", rq)
                 it = model.iface(hi) if hi else None
                 spec = it.req_by_name.get(rq) if it else None
+                # a request the host's interface doesn't have is no_request
+                # for the client: never count it as IFACE.REQUEST
+                key = "%s.%s" % (hi if spec else "?", rq)
                 for t in f[1:]:
                     if t.startswith("new:"):
                         parts = t.split(":")
@@ -65,24 +67,30 @@ def op_keys(prog, model):
                                     ifaces[parts[1]] = a["interface"]
                                     break
             elif k == "rawreq" and len(f) >= 2:
-                hi = None if f[0].startswith("#") else host_iface(f[0])
+                hi = None if "#" in f[0] else host_iface(f[0])
                 rq = "#" + f[1]
                 it = model.iface(hi) if hi else None
+                spec = None
                 if it:
                     try:
                         opc = int(f[1], 0)
                         for r in it.requests:
                             if r["opcode"] == opc:
                                 rq = r["name"]
+                                spec = r
                                 break
                     except ValueError:
                         pass
                 key = "%s.%s" % (hi or "?", rq)
-                for t in f[2:]:
+                for j, t in enumerate(f[2:]):
                     if t.startswith("new:"):
                         parts = t.split(":")
                         if len(parts) >= 3:
                             ifaces[parts[1]] = parts[2]
+                        elif spec and j < len(spec["args"]) and \
+                                spec["args"][j]["type"] == "new_id" and \
+                                spec["args"][j].get("interface"):
+                            ifaces[parts[1]] = spec["args"][j]["interface"]
         except Exception:
             key = None
         out.append((k, key))
@@ -179,8 +187,12 @@ def merge(parts, model=None):
                 t[kk] = t.get(kk, 0) + v
         for k, v in p.get("skip_reasons", {}).items():
             reasons[k] = reasons.get(k, 0) + v
+    # never executed: requests of the model on interfaces a client can
+    # reach from the advertised globals (without a model, every key)
+    known = reachable_requests(model) if model is not None else None
     never = sorted(k for k, d in req.items()
                    if not k.startswith("?.") and ".#" not in k
+                   and (known is None or k in known)
                    and d["executed"] == 0 and d["raw_executed"] == 0)
     out = dict(tot)
     out["skip_ratio"] = round(tot["ops_skipped"] / tot["ops_total"], 4) if tot["ops_total"] else 0.0
@@ -193,6 +205,26 @@ def merge(parts, model=None):
     out["requests"] = dict(sorted(req.items()))
     out["never_executed"] = never
     return out
+
+
+def reachable_requests(model):
+    """{"iface.request"} on interfaces reachable from the model's globals:
+    a global, or created by a new_id arg of a request or an event of a
+    reachable interface (wl_display: every client has one)."""
+    seen = set()
+    todo = [g for g in list(model.globals) + ["wl_display"] if model.iface(g)]
+    while todo:
+        n = todo.pop()
+        if n in seen:
+            continue
+        seen.add(n)
+        it = model.iface(n)
+        for m in it.requests + it.events:
+            for a in m["args"]:
+                t = a.get("interface")
+                if a["type"] == "new_id" and t and t not in seen and model.iface(t):
+                    todo.append(t)
+    return {"%s.%s" % (n, r["name"]) for n in seen for r in model.iface(n).requests}
 
 
 def atomic_json(path, data, indent=1):

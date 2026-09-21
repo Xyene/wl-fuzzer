@@ -81,6 +81,25 @@ check("prune_server_names", prune_dangling(prog, MODEL) == 1 and
 check("reqstats_server_names", [k for _, k in op_keys(prog, MODEL) if k] ==
       ["wl_surface.commit", "wl_surface.commit"])
 
+# reqstats: a request the host's interface lacks is not counted as one of
+# its requests, and never_executed lists only requests a client can reach
+from reqstats import ReqStats, merge
+prog = Program.parse(
+    "connect c0\nbind c0 out wl_output 4\nreq out.commit\n"
+    "bind c0 comp wl_compositor 6\nrawreq comp 0 new:s\nreq s.commit\n")
+check("reqstats_bad_request_unattributed",
+      [k for _, k in op_keys(prog, MODEL)] ==
+      [None, "wl_output", "?.commit", "wl_compositor", "wl_compositor.create_surface",
+       "wl_surface.commit"])
+_rs = ReqStats()
+_rs.account(prog, {"ops_total": 6, "ops_executed": 5, "skipped": [[2, "skip:no_request"]]},
+            MODEL)
+_mg = merge([_rs.to_dict()], MODEL)
+check("reqstats_never_real_only",
+      not any(k.startswith("wl_output.commit") for k in _mg["never_executed"]) and
+      "wl_surface.attach" in _mg["never_executed"] and
+      "wl_surface.commit" not in _mg["never_executed"])
+
 # ---- mutators: never crash, parseable output, type-correctness-ish ----
 rng = random.Random(42)
 # a made-up target's ctl commands; only the allowed ones may be inserted
