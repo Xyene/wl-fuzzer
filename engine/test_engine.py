@@ -369,6 +369,37 @@ _errs = sum(1 for _ in range(200) for l in
             (lambda c: (_ml.m_raw_bytes(c), c)[1])(_lv.copy()).lines if l.kind == "raw")
 check("error_ops_still_generated", _errs >= 190)
 
+# objects the compositor creates (event new_ids) are known after the
+# client reads events, under the client's names cN_IFACE_0, and requests
+# are generated on them
+_SM = Model({"interfaces": {
+    "mgr": {"version": 2, "requests": [], "events": [
+        {"name": "tool_added", "since": 1, "args": [
+            {"name": "id", "type": "new_id", "interface": "tool"}]}]},
+    "tool": {"version": 2, "requests": [
+        {"name": "destroy", "opcode": 0, "since": 1, "type": "destructor", "args": []}],
+        "events": [{"name": "ring", "since": 2, "args": [
+            {"name": "id", "type": "new_id", "interface": "ring"}]}]},
+    "ring": {"version": 2, "requests": [
+        {"name": "set_feedback", "opcode": 0, "since": 1, "args": [
+            {"name": "s", "type": "string"}]}], "events": []}},
+    "globals": {"mgr": 2}})
+_sp = Program.parse("connect c0\nbind c0 m mgr 2\nroundtrip c0\n")
+_sst = analyze(_sp, _SM)
+check("server_objs_adopted", {"c0_tool_0", "c0_ring_0"} <= set(_sst.objs) and
+      _sst.objs["c0_ring_0"].iface == "ring" and _sst.objs["c0_tool_0"].server)
+check("server_objs_not_before_events",
+      "c0_tool_0" not in analyze(Program.parse("connect c0\nbind c0 m mgr 2\n"), _SM).objs)
+check("server_objs_version", "c0_ring_0" not in analyze(Program.parse(
+    "connect c0\nbind c0 m mgr 1\nroundtrip c0\n"), _SM).objs)
+_msv = Mutator(_SM, None, rng=random.Random(14))
+_srv_reqs = set()
+for _ in range(300):
+    c = _sp.copy()
+    _msv.m_insert_request(c)
+    _srv_reqs |= {l.fields[0] for l in c.lines if l.kind == "req"}
+check("server_objs_requests_generated", {"c0_tool_0.destroy", "c0_ring_0.set_feedback"} <= _srv_reqs)
+
 # fd args named for a listening socket / hangup pipe get one
 from mutate import FD_TOKENS
 check("fd_tokens_listen_sock", "h:listen_sock" in FD_TOKENS)

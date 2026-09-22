@@ -82,14 +82,17 @@ class Model:
 # ---- liveness --------------------------------------------------------------
 
 class Obj:
-    __slots__ = ("name", "client", "iface", "version", "alive")
+    __slots__ = ("name", "client", "iface", "version", "alive", "server")
 
-    def __init__(self, name, client, iface, version):
+    def __init__(self, name, client, iface, version, server=False):
         self.name = name
         self.client = client
         self.iface = iface
         self.version = version
         self.alive = True
+        # created by the compositor (an event's new_id), known to the
+        # client as cN_IFACE_K once the event arrived: it may never exist
+        self.server = server
 
 
 class State:
@@ -107,10 +110,14 @@ class State:
     def usable_clients(self):
         return sorted(self.clients - self.doomed)
 
-    def live_objs(self, client=None, iface=None):
+    def live_objs(self, client=None, iface=None, server=False):
+        """server: False the program's own objects, True only objects the
+        compositor may have created, None both."""
         out = []
         for o in self.objs.values():
             if not o.alive or o.client in self.doomed:
+                continue
+            if server is not None and o.server != server:
                 continue
             if client and o.client != client:
                 continue
@@ -142,6 +149,8 @@ def analyze(prog: Program, model: Model, upto: int | None = None) -> State:
                         o.alive = False
             elif k == "raw" and f and f[0] in st.clients:
                 st.doomed.add(f[0])
+            elif k in ("roundtrip", "dispatch") and f and f[0] in st.clients:
+                _adopt_server_objs(st, model, f[0])
             elif k in ("bind", "bind!") and len(f) >= 4:
                 client, name, iface_spec, ver = f[0], f[1], f[2], f[3]
                 iface = iface_spec.split("@", 1)[0]
@@ -173,6 +182,32 @@ def analyze(prog: Program, model: Model, upto: int | None = None) -> State:
         except Exception:
             pass
     return st
+
+
+def _adopt_server_objs(st, model, client):
+    """At a point where `client` reads events: the first object of each
+    interface an event of its live objects creates (new_id), under the
+    name the client gives it, cN_IFACE_0, with its creator's version;
+    objects those create in turn too (a tablet pad's groups, their rings)."""
+    todo = [o for o in st.objs.values() if o.client == client and o.alive and o.iface]
+    while todo:
+        o = todo.pop()
+        it = model.iface(o.iface)
+        if not it:
+            continue
+        for e in it.events:
+            if e.get("since", 1) > o.version:
+                continue
+            for a in e["args"]:
+                t = a.get("interface")
+                if a["type"] != "new_id" or not t or not model.iface(t):
+                    continue
+                nm = "%s_%s_0" % (client, t)
+                if nm in st.objs:
+                    continue
+                no = Obj(nm, client, t, o.version, server=True)
+                st.objs[nm] = no
+                todo.append(no)
 
 
 def _apply_rawreq(st, model, line):
