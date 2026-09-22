@@ -184,6 +184,191 @@ for _ in range(200):
         bad_raw_target += 1
 check("m_rawreq_garbage_raw_id_client", bad_raw_target == 0)
 
+# req -> rawreq keeps a typed new_id typed: later requests on it still run
+_rq = Program.parse("connect c0\nbind c0 comp wl_compositor 6\n"
+                    "req comp.create_surface new:surf\nreq surf.commit\n")
+_m = Mutator(MODEL, None, rng=random.Random(2))
+_bad = 0
+for _ in range(100):
+    c = _rq.copy()
+    while not any(l.kind == "rawreq" and l.fields[0] == "comp" for l in c.lines):
+        c = _rq.copy()
+        _m.m_req_to_rawreq(c)
+    _st = analyze(c, MODEL)
+    if "new:surf" not in [l for l in c.lines if l.kind == "rawreq"][0].fields or \
+            _st.objs["surf"].iface != "wl_surface":
+        _bad += 1
+check("req_to_rawreq_keeps_new_type", _bad == 0)
+
+# object args: only live objects of the arg's interface on the host's client
+def _obj_args_ok(prog):
+    """every o:NAME arg of a req resolves (analyze) to its arg's interface
+    on the host's client, or is o:null where allowed"""
+    for i, l in enumerate(prog.lines):
+        if l.kind != "req" or "." not in l.fields[0]:
+            continue
+        st = analyze(Program(prog.lines[:i]), MODEL)
+        host = st.objs.get(l.fields[0].split(".")[0])
+        it = MODEL.iface(host.iface) if host and host.iface else None
+        r = it.req_by_name.get(l.fields[0].split(".")[1]) if it else None
+        if not r:
+            continue
+        for a, t in zip(r["args"], l.fields[1:]):
+            if a["type"] != "object":
+                continue
+            if t == "o:null":
+                if not a.get("allow_null"):
+                    return False
+                continue
+            o = st.objs.get(t[2:])
+            if not o or not o.alive or o.client != host.client or \
+                    (a.get("interface") and o.iface != a["interface"]):
+                return False
+    return True
+
+_two = Program.parse(
+    "connect c0\nconnect c1\nbind c0 comp wl_compositor 6\nbind c1 comp1 wl_compositor 6\n"
+    "bind c0 wm xdg_wm_base 5\nreq comp.create_surface new:s0\n"
+    "req comp1.create_surface new:s1\nreq comp.create_region new:rg\n"
+    "req wm.get_xdg_surface new:xs o:s0\nreq xs.get_toplevel new:tl\n"
+    "req tl.set_parent o:null\nreq s0.set_input_region o:rg\nreq s0.commit\n")
+_mo = Mutator(MODEL, None, rng=random.Random(11))
+_bad_ma = _bad_ir = 0
+_seat_bound = False
+for _ in range(300):
+    c = _two.copy()
+    _mo.m_mutate_arg(c)
+    _bad_ma += not _obj_args_ok(c)
+    c = _two.copy()
+    _mo.m_insert_request(c)
+    _bad_ir += not _obj_args_ok(c)
+    _seat_bound |= any(l.kind == "bind" and l.fields[2] == "wl_seat" for l in c.lines)
+check("m_mutate_arg_obj_typed", _bad_ma == 0)
+check("m_insert_request_obj_typed", _bad_ir == 0)
+check("m_insert_request_binds_needed_global", _seat_bound)
+
+# requests a host's version lacks are never generated, $ev refs name an
+# event the host's interface has
+def _since_ok(prog):
+    for i, l in enumerate(prog.lines):
+        if l.kind != "req":
+            continue
+        st = analyze(Program(prog.lines[:i]), MODEL)
+        host = st.objs.get(l.fields[0].split(".")[0])
+        it = MODEL.iface(host.iface) if host and host.iface else None
+        r = it.req_by_name.get(l.fields[0].split(".")[1]) if it else None
+        if r and r.get("since", 1) > host.version:
+            return False
+        for t in l.fields[1:]:
+            if ":$ev:" in t:
+                obj, ev, _k = t.split(":", 2)[2].rsplit(".", 2)
+                ho = st.objs.get(obj)
+                hit = MODEL.iface(ho.iface) if ho and ho.iface else None
+                if not hit or not any(e["name"] == ev for e in hit.events):
+                    return False
+    return True
+
+_ms = Mutator(MODEL, None, rng=random.Random(12))
+check("generate_since", all(_since_ok(_ms.generate()) for _ in range(300)))
+_v1 = Program.parse("connect c0\nbind c0 comp wl_compositor 1\nreq comp.create_surface new:s\n"
+                    "bind c0 wm xdg_wm_base 1\nreq wm.get_xdg_surface new:xs o:s\n"
+                    "req xs.get_toplevel new:tl\n")
+_ms.corpus = [Program.parse("connect c0\nbind c0 comp wl_compositor 6\n"
+                            "req comp.create_surface new:surf\n"
+                            "req surf.set_buffer_scale i:2\nreq surf.commit\n")]
+_sp_ok = _ev_ok = True
+for _ in range(300):
+    c = _v1.copy()
+    _ms.m_splice(c)
+    _sp_ok &= _since_ok(c)
+    c = _v1.copy()
+    _ms.m_event_ref(c)
+    _ev_ok &= _since_ok(c)
+check("m_splice_since", _sp_ok)
+check("m_event_ref_events_exist", _ev_ok)
+
+# client liveness: inserted / moved ops stay inside their client's
+# connection, and connection-killing ops leave little behind them
+from mutate import op_clients
+def _clients_ok(prog):
+    conn = set()
+    cl = op_clients(prog)
+    for i, l in enumerate(prog.lines):
+        if not l.is_op:
+            continue
+        c = cl.get(i)
+        if l.kind == "connect":
+            if c in conn:
+                return False
+            conn.add(c)
+        elif c is not None and c not in conn:
+            return False
+        elif l.kind == "disconnect":
+            conn.discard(c)
+    return True
+
+def _after_error(prog, kinds=("raw", "bind!", "rawreq")):
+    """ops on the client of the first error op after it"""
+    cl = op_clients(prog)
+    for i, l in enumerate(prog.lines):
+        if l.kind in kinds and i in cl:
+            return sum(1 for k in range(i + 1, len(prog.lines))
+                       if cl.get(k) == cl[i] and prog.lines[k].kind not in
+                       ("disconnect", "roundtrip", "dispatch"))
+    return None
+
+_lv = Program.parse(
+    "connect c0\nbind c0 comp wl_compositor 6\nreq comp.create_surface new:s0\n"
+    "req s0.commit\nroundtrip c0\ndisconnect c0\nconnect c1\n"
+    "bind c1 comp1 wl_compositor 6\nreq comp1.create_surface new:s1\nreq s1.commit\n"
+    "bind c1 wm xdg_wm_base 5\nreq wm.get_xdg_surface new:xs o:s1\n"
+    "req xs.get_toplevel new:tl\nreq s1.commit\nroundtrip c1\n")
+_ml = Mutator(MODEL, None, rng=random.Random(13))
+_ml.corpus = [_lv]
+_bad = {}
+_dead = {}
+for meth in (_ml.m_bind_global, _ml.m_op_insert_roundtrip, _ml.m_op_move, _ml.m_op_delete,
+             _ml.m_mid_disconnect, _ml.m_bind_bad_version, _ml.m_raw_bytes,
+             _ml.m_rawreq_garbage, _ml.m_req_to_rawreq, _ml.m_destroy_then_use,
+             _ml.m_surface_lifecycle, _ml.m_insert_request):
+    for _ in range(300):
+        c = _lv.copy()
+        meth(c)
+        _ml._enforce_limits(c)
+        # (a disconnect amid a client's ops is a deliberate break)
+        if not _clients_ok(c) and meth != _ml.m_mid_disconnect:
+            _bad[meth.__name__] = _bad.get(meth.__name__, 0) + 1
+        a = _after_error(c)
+        if a:
+            _dead[meth.__name__] = _dead.get(meth.__name__, 0) + a
+check("mutators_keep_client_liveness", not _bad)
+if _bad:
+    print("   ", _bad)
+# errors mostly at a client's end: under one dead op per mutation on average
+check("error_ops_leave_little_dead", all(v < 300 for v in _dead.values()))
+if _dead:
+    print("   dead ops after errors per 300:", _dead)
+# server-created names belong to their client; a moved error op stays
+# after its client's ops; the lifecycle stays on the client of a live wm
+check("op_clients_server_names", op_clients(Program.parse(
+    "connect c0\nreq c0_wl_surface_0.commit\n")).get(1) == "c0")
+_rt = Program.parse("connect c0\nbind c0 comp wl_compositor 6\n"
+                    "req comp.create_surface new:s\nreq s.commit\nraw c0 deadbeef\n")
+_mv = Mutator(MODEL, None, rng=random.Random(15))
+check("m_op_move_error_stays_last", all(
+    (lambda c: [l.kind for l in c.lines if l.is_op][-1] == "raw" or
+     [l.kind for l in c.lines if l.is_op].index("raw") > 3)((lambda c: (_mv.m_op_move(c), c)[1])(_rt.copy()))
+    for _ in range(300)))
+_wm = Program.parse("connect c0\nbind c0 wm xdg_wm_base 5\nconnect c1\n")
+check("m_surface_lifecycle_one_client", all(
+    _clients_ok(c) and _obj_args_ok(c) for c in
+    ((lambda c: (_mv.m_surface_lifecycle(c), c)[1])(_wm.copy()) for _ in range(200))))
+
+# ... but they are still generated
+_errs = sum(1 for _ in range(200) for l in
+            (lambda c: (_ml.m_raw_bytes(c), c)[1])(_lv.copy()).lines if l.kind == "raw")
+check("error_ops_still_generated", _errs >= 190)
+
 # fd args named for a listening socket / hangup pipe get one
 from mutate import FD_TOKENS
 check("fd_tokens_listen_sock", "h:listen_sock" in FD_TOKENS)

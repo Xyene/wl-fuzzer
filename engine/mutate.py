@@ -175,8 +175,15 @@ class Mutator:
 
     # -- argument token synthesis ------------------------------------------
 
-    def _arg_token(self, arg, st, client, host_ver=1):
-        """Produce a type-correct argument token for a request arg spec."""
+    def _arg_token(self, arg, st, client, host_ver=1, pre=None, prog=None):
+        """Produce a type-correct argument token for a request arg spec.
+
+        An object arg is a live object of its interface on `client`; the
+        client skips anything else (skip:iface / skip:cross_client) and
+        sends nothing. Without one: o:null if the arg allows it; else, when
+        `pre` is given and the interface is a global, a bind of it is
+        appended to `pre` (for the caller to insert first); else None (no
+        valid token: don't emit the request)."""
         t = arg["type"]
         enum = arg.get("enum")
         if t == "int":
@@ -214,8 +221,15 @@ class Mutator:
                 return "o:" + o.name
             if arg.get("allow_null"):
                 return "o:null"
-            o2 = self._rand_live_obj(st, client=client)
-            return "o:" + o2.name if o2 else "o:null"
+            if pre is not None and prog is not None and tgt in self.model.globals:
+                nm = self._fresh_name(prog, base=tgt.split("_")[-1])
+                while any(nm in names_defined(l) for l in pre):
+                    nm += "x"
+                ver = self.rng.randint(1, self.model.globals[tgt])
+                pre.append(Line("bind", [client, nm, tgt, str(ver)]))
+                st.objs[nm] = M.Obj(nm, client, tgt, ver)
+                return "o:" + nm
+            return None
         if t == "new_id":
             return None  # handled by caller
         return "i:0"
@@ -247,8 +261,10 @@ class Mutator:
                 return nm
             i += 1
 
-    def _build_request_line(self, host, req, st, prog):
-        """Construct a `req host.NAME ...` Line for request spec req on host obj."""
+    def _build_request_line(self, host, req, st, prog, pre=None):
+        """Construct a `req host.NAME ...` Line for request spec req on host
+        obj; None if an object arg has no valid token. Binds the request
+        needs (e.g. a wl_seat) go to `pre`, to be inserted before it."""
         fields = ["%s.%s" % (host.name, req["name"])]
         for a in req["args"]:
             if a["type"] == "new_id":
@@ -261,9 +277,22 @@ class Mutator:
                     gi = self.rng.choice(list(self.model.globals.items())) if self.model.globals else ("wl_output", 1)
                     fields.append("new:%s:%s:%d" % (nm, gi[0], gi[1]))
             else:
-                tok = self._arg_token(a, st, host.client, host.version)
-                fields.append(tok if tok is not None else "i:0")
+                tok = self._arg_token(a, st, host.client, host.version, pre=pre, prog=prog)
+                if tok is None:
+                    return None
+                fields.append(tok)
         return Line("req", fields)
+
+    def _insert_request(self, prog, at, host, req, st):
+        """Insert host.req (and the binds it needs) at `at`; False if no
+        valid request line can be built."""
+        pre = []
+        line = self._build_request_line(host, req, st, prog, pre=pre)
+        if line is None:
+            return False
+        for off, l in enumerate(pre + [line]):
+            prog.lines.insert(at + off, l)
+        return True
 
     # -- the mutators -------------------------------------------------------
 
@@ -272,6 +301,83 @@ class Mutator:
         idxs = self._op_indices(prog)
         at = (self.rng.choice(idxs) + 1) if idxs else len(prog.lines)
         return at, self._state(prog, upto=at)
+
+    def _free_client(self, prog):
+        """A client name no op of prog connects, or None."""
+        used = {l.fields[0] for l in prog.lines if l.kind == "connect" and l.fields}
+        free = [c for c in CLIENTS if c not in used]
+        return free[0] if free else None
+
+    def _client_at(self, prog, at, st):
+        """(at, client): a usable client at `at`; if there is none, a free
+        client connected there (at moves past the connect); (at, None) if
+        neither."""
+        cs = st.usable_clients()
+        if cs:
+            return at, self.rng.choice(cs)
+        c = self._free_client(prog)
+        if c is None:
+            return at, None
+        prog.lines.insert(at, Line("connect", [c]))
+        st.clients.add(c)
+        return at + 1, c
+
+    # Ops the compositor kills a connection for (protocol errors) or that
+    # end one (disconnect) make every later op on that client a skip. They
+    # go where little follows them on their client: at the end of a
+    # client's ops, or on a client of their own, and only sometimes
+    # anywhere (an error amid a client's ops is still a state to test).
+    ERR_TAIL, ERR_OWN = 0.6, 0.3
+
+    def _client_tail(self, prog, client):
+        """Index just after the last op on `client` (not counting its final
+        disconnect), within its last connection; None if it never
+        connects."""
+        cl = op_clients(prog)
+        last_conn = max((i for i, l in enumerate(prog.lines)
+                         if l.kind == "connect" and l.fields and l.fields[0] == client),
+                        default=None)
+        if last_conn is None:
+            return None
+        at = last_conn + 1
+        for i in range(last_conn + 1, len(prog.lines)):
+            l = prog.lines[i]
+            if cl.get(i) != client:
+                continue
+            if l.kind == "disconnect":
+                break
+            at = i + 1
+        return at
+
+    def _error_site(self, prog, own=True):
+        """(at, client, st) for an op that may kill its connection; client
+        None if no site was found. own: a fresh client of its own is an
+        option (for ops that need no objects)."""
+        r = self.rng.random()
+        tail = r < self.ERR_TAIL or (not own and r < self.ERR_TAIL + self.ERR_OWN)
+        if tail:
+            cs = sorted({l.fields[0] for l in prog.lines if l.kind == "connect" and l.fields})
+            self.rng.shuffle(cs)
+            for c in cs:
+                at = self._client_tail(prog, c)
+                if at is None:
+                    continue
+                st = self._state(prog, upto=at)
+                if c in st.usable_clients():
+                    return at, c, st
+        if own and (not tail or r < self.ERR_TAIL + self.ERR_OWN):
+            # a client of its own (also when no client's end can take it)
+            c = self._free_client(prog)
+            if c is not None:
+                at, _ = self._pick_insert(prog)
+                prog.lines.insert(at, Line("connect", [c]))
+                return at + 1, c, self._state(prog, upto=at + 1)
+        at, st = self._pick_insert(prog)
+        if not own:
+            cs = st.usable_clients()
+            return at, (self.rng.choice(cs) if cs else None), st
+        at, c = self._client_at(prog, at, st)
+        return at, c, st
 
     def _live_reqs(self, host, exclude_destructor=True):
         it = self.model.iface(host.iface) if host.iface else None
@@ -293,8 +399,7 @@ class Mutator:
         if not reqs:
             return self.m_bind_global(prog)
         req = self.rng.choice(reqs)
-        line = self._build_request_line(host, req, st, prog)
-        self._insert_at(prog, at, line)
+        self._insert_request(prog, at, host, req, st)
 
     def m_mutate_arg(self, prog):
         reqs = [(i, l) for i, l in enumerate(prog.lines)
@@ -330,9 +435,27 @@ class Mutator:
             line.set_field(ai, "a:" + "".join(self.rng.choice("0123456789abcdef")
                                               for _ in range(self.rng.choice([0, 4, 32]))))
         elif k == "o":
+            # another live object the arg accepts: same client, and for a
+            # req the arg's interface (anything else is a client skip)
             st = self._state(prog, upto=i)
-            o = self._rand_live_obj(st)
-            line.set_field(ai, "o:" + o.name if o else "o:null")
+            host = st.objs.get(line.fields[0].split(".", 1)[0]) \
+                if "#" not in line.fields[0] else None
+            client = host.client if host else (line.fields[0].split("#", 1)[0]
+                                               if "#" in line.fields[0] else None)
+            spec = None
+            if line.kind == "req" and host and host.iface:
+                it = self.model.iface(host.iface)
+                r = it.req_by_name.get(line.fields[0].split(".", 1)[1]) if it else None
+                if r and ai - 1 < len(r["args"]):
+                    spec = r["args"][ai - 1]
+            if line.kind == "req" and spec is None:
+                return
+            iface = spec.get("interface") if spec else None
+            o = self._rand_live_obj(st, iface=iface, client=client)
+            if o:
+                line.set_field(ai, "o:" + o.name)
+            elif line.kind == "rawreq" or (spec and spec.get("allow_null")):
+                line.set_field(ai, "o:null")
         else:
             line.set_field(ai, "i:%d" % self.rng.choice(BOUNDARY_INTS))
 
@@ -347,24 +470,33 @@ class Mutator:
         if not news:
             return self.m_insert_request(prog)
         req, ai, tgt = self.rng.choice(news)
-        line = self._build_request_line(host, req, st, prog)
-        self._insert_at(prog, at, line)
+        self._insert_request(prog, at, host, req, st)
 
     def m_surface_lifecycle(self, prog):
         """Insert a valid-but-unusual surface lifecycle: create an xdg_toplevel
-        and commit it after a boundary wl_surface.set_buffer_scale (7, 0, -1,
+        and commit it after a wl_surface.set_buffer_scale (2, 7, 256,
         INT_MAX...). This exercises surface/xdg commit state-machine edges on
-        unusual scales. Needs wl_compositor + xdg_wm_base live on some client."""
+        unusual scales. Needs wl_compositor + xdg_wm_base live on some client.
+        A scale the protocol forbids (0, -1: invalid_scale ends the client)
+        is rare and goes at the end of the program."""
         g = self.model.globals
         if "wl_compositor" not in g or "xdg_wm_base" not in g:
             return self.m_insert_request(prog)
-        at, st = self._pick_insert(prog)
+        bad = self.rng.random() < 0.1
+        if bad:
+            at = len(prog.lines)
+            st = self._state(prog)
+        else:
+            at, st = self._pick_insert(prog)
         comp = self._rand_live_obj(st, iface="wl_compositor")
-        wm = self._rand_live_obj(st, iface="xdg_wm_base")
-        client = (comp or wm).client if (comp or wm) else "c0"
+        wm = self._rand_live_obj(st, iface="xdg_wm_base", client=comp.client if comp else None)
+        if comp or wm:
+            client = (comp or wm).client
+        else:
+            at, client = self._client_at(prog, at, st)
+            if client is None:
+                return
         lines = []
-        if not st.clients:
-            lines.append(Line("connect", ["c0"])); client = "c0"
         if comp is None:
             comp_n = self._fresh_name(prog, "comp")
             lines.append(Line("bind", [client, comp_n, "wl_compositor", str(g["wl_compositor"])]))
@@ -378,7 +510,7 @@ class Mutator:
         s = self._fresh_name(prog, "surf")
         xs = self._fresh_name(prog, "xs")
         tl = self._fresh_name(prog, "tl")
-        scale = self.rng.choice([7, 7, 7, 0, -1, 256, INT_MAX, 2, 3])
+        scale = self.rng.choice([0, -1] if bad else [1, 2, 3, 7, 7, 256, INT_MAX])
         lines += [
             Line("req", ["%s.create_surface" % comp_n, "new:%s" % s]),
             Line("req", ["%s.get_xdg_surface" % wm_n, "new:%s" % xs, "o:%s" % s]),
@@ -395,15 +527,14 @@ class Mutator:
     def m_bind_global(self, prog):
         if not self.model.globals:
             return
-        st = self._state(prog)
-        client = self.rng.choice(sorted(st.clients)) if st.clients else "c0"
-        if not st.clients:
-            self._insert_at(prog, 0, Line("connect", [client]))
+        at, st = self._pick_insert(prog)
+        at, client = self._client_at(prog, at, st)
+        if client is None:
+            return
         iface, maxver = self.rng.choice(list(self.model.globals.items()))
         ver = self.rng.randint(1, maxver)
         nm = self._fresh_name(prog, base=iface.split("_")[-1])
-        line = Line("bind", [client, nm, iface, str(ver)])
-        self._insert_at(prog, self._rand_insert_point(prog), line)
+        self._insert_at(prog, at, Line("bind", [client, nm, iface, str(ver)]))
 
     def m_op_duplicate(self, prog):
         idxs = self._op_indices(prog)
@@ -413,8 +544,9 @@ class Mutator:
         prog.lines.insert(i + 1, prog.lines[i].copy())
 
     def m_op_delete(self, prog):
-        """Delete one op; ops that then reference a name nobody defines are
-        removed by prune_dangling() (they would only be client skips)."""
+        """Delete one op; ops that then reference a name nobody defines, or
+        a client that is not connected, are removed by prune_dangling()
+        (they would only be client skips)."""
         idxs = self._op_indices(prog)
         if len(idxs) <= 1:
             return
@@ -424,23 +556,43 @@ class Mutator:
         """Move one op, but only within the window where it stays valid: after
         the last definition of every name it uses, before the first use of
         any name it defines (an unconstrained move mostly produced ops the
-        client skips as unknown_name)."""
+        client skips as unknown_name), and inside its client's connection:
+        after its connect, before its disconnect; a connect stays before the
+        client's ops, a disconnect (or an op that ends the connection) after
+        them, and no op moves past one that ends its connection."""
         idxs = self._op_indices(prog)
         if len(idxs) < 2:
             return
         i = self.rng.choice(idxs)
+        cl_all = op_clients(prog)
+        c = cl_all.get(i)
         line = prog.lines.pop(i)
+        cl = {(k if k < i else k - 1): v for k, v in cl_all.items() if k != i}
         uses = set(names_used_strict(line))
         defs = set(names_defined(line))
+        kind = line.kind
         lo, hi = 0, len(prog.lines)
         for k, l in enumerate(prog.lines):
             if not l.is_op:
                 continue
-            if uses and k < i and uses & set(names_defined(l)):
-                lo = k + 1
-            if defs and k >= i and defs & set(names_used(l)):
-                hi = min(hi, k)
-                break
+            if k < i:
+                if uses and uses & set(names_defined(l)):
+                    lo = k + 1
+                if c and cl.get(k) == c:
+                    # a connect, disconnect or connection-killing op stays
+                    # after the client's earlier ops; any other op after
+                    # its connect
+                    if kind in ENDING_OPS or l.kind == "connect":
+                        lo = k + 1
+            else:
+                if defs and defs & set(names_used(l)):
+                    hi = min(hi, k)
+                if c and cl.get(k) == c:
+                    # ... and before the client's next connect; any other op
+                    # before the next op that ends the connection
+                    if kind == "connect" or l.kind == "connect" or \
+                            (kind != "disconnect" and l.kind in ENDING_OPS):
+                        hi = min(hi, k)
         if hi < lo:
             lo = hi = i
         prog.lines.insert(self.rng.randint(lo, hi), line)
@@ -471,12 +623,13 @@ class Mutator:
             self.proto.mutate(prog, self.rng, self)
 
     def m_op_insert_roundtrip(self, prog):
-        st = self._state(prog)
-        client = self.rng.choice(sorted(st.clients)) if st.clients else "c0"
-        op = self.rng.choice([Line("roundtrip", [client]),
-                              Line("dispatch", [client]),
-                              Line("wait", [str(self.rng.choice([0, 1, 5, 20, 100]))])])
-        self._insert_at(prog, self._rand_insert_point(prog), op)
+        at, st = self._pick_insert(prog)
+        cs = st.usable_clients()
+        ops = [Line("wait", [str(self.rng.choice([0, 1, 5, 20, 100]))])]
+        if cs:
+            client = self.rng.choice(cs)
+            ops += [Line("roundtrip", [client]), Line("dispatch", [client])]
+        self._insert_at(prog, at, self.rng.choice(ops))
 
     def m_event_ref(self, prog):
         """Insert an ack_configure-style request using $serial, or a $ev ref."""
@@ -484,27 +637,34 @@ class Mutator:
         # find xdg_surface-like objects with an ack request taking a serial
         cands = []
         for o in st.live_objs():
-            it = self.model.iface(o.iface) if o.iface else None
-            if not it:
-                continue
-            for r in it.requests:
+            for r in self._live_reqs(o, exclude_destructor=False):
                 names = [a["name"] for a in r["args"]]
                 if any("serial" in (nm or "") for nm in names):
                     cands.append((o, r))
         if not cands:
             return self.m_op_insert_roundtrip(prog)
         o, r = self.rng.choice(cands)
+        it = self.model.iface(o.iface)
         fields = ["%s.%s" % (o.name, r["name"])]
         for a in r["args"]:
+            # an int/uint from one of this object's own events (that its
+            # version has) of the same type
+            evs = [(e["name"], k) for e in it.events if e.get("since", 1) <= o.version
+                   for k, ea in enumerate(e["args"]) if ea["type"] == a["type"]] \
+                if a["type"] in ("uint", "int") else []
             if a["type"] == "new_id":
                 fields.append("new:" + self._fresh_name(prog))
             elif "serial" in (a.get("name") or ""):
                 fields.append("u:$serial")
-            elif a["type"] in ("uint", "int") and self.rng.random() < 0.5:
-                fields.append("%s:$ev:%s" % ("u" if a["type"] == "uint" else "i",
-                                             "%s.configure.0" % o.name))
+            elif evs and self.rng.random() < 0.5:
+                ev, k = self.rng.choice(evs)
+                fields.append("%s:$ev:%s.%s.%d" % ("u" if a["type"] == "uint" else "i",
+                                                   o.name, ev, k))
             else:
-                fields.append(self._arg_token(a, st, o.client) or "i:0")
+                tok = self._arg_token(a, st, o.client)
+                if tok is None:
+                    return
+                fields.append(tok)
         self._insert_at(prog, at, Line("req", fields))
 
     def m_string_mutate(self, prog):
@@ -589,17 +749,37 @@ class Mutator:
         for l in renamed:
             if l.kind in ("bind", "bind!") and client and l.fields:
                 l.set_field(0, client)
-        for off, l in enumerate(renamed):
+        # drop requests the (rebound) host's version doesn't have: the
+        # client skips them (skip:since); their users go in prune_dangling
+        kept = []
+        for l in renamed:
+            if l.kind == "req":
+                host = st.objs.get(l.fields[0].split(".", 1)[0])
+                it = self.model.iface(host.iface) if host and host.iface else None
+                r = it.req_by_name.get(l.fields[0].split(".", 1)[1]) if it else None
+                if r and r.get("since", 1) > host.version:
+                    continue
+                model_apply(st, self.model, l)
+            elif l.kind in ("bind", "bind!") and len(l.fields) >= 4:
+                try:
+                    st.objs[l.fields[1]] = M.Obj(l.fields[1], l.fields[0],
+                                                 l.fields[2].split("@", 1)[0], int(l.fields[3]))
+                except ValueError:
+                    pass
+            kept.append(l)
+        for off, l in enumerate(kept):
             prog.lines.insert(at + off, l)
 
     def m_destroy_then_use(self, prog):
-        """Insert a destructor then a later use of the same object (as rawreq)."""
-        at, st = self._pick_insert(prog)
-        for o in self.rng.sample(st.live_objs(), k=len(st.live_objs())):
+        """Insert a destructor then a later use of the same object (as
+        rawreq: a protocol error, so mostly at the end of a client's ops)."""
+        at, c, st = self._error_site(prog, own=False)
+        objs = st.live_objs(client=c) if c else []
+        for o in self.rng.sample(objs, k=len(objs)):
             it = self.model.iface(o.iface) if o.iface else None
             if not it:
                 continue
-            ds = it.destructors()
+            ds = [r for r in it.destructors() if r.get("since", 1) <= o.version]
             if not ds:
                 continue
             d = self.rng.choice(ds)
@@ -613,13 +793,24 @@ class Mutator:
         return self.m_insert_request(prog)
 
     def m_req_to_rawreq(self, prog):
-        reqs = [l for l in prog.lines if l.kind == "req" and "." in (l.fields[0] if l.fields else "")]
+        reqs = [(i, l) for i, l in enumerate(prog.lines)
+                if l.kind == "req" and "." in (l.fields[0] if l.fields else "")]
         if not reqs:
             return
-        line = self.rng.choice(reqs)
+        # wrong args make it a protocol error: mostly the last request of
+        # its client, so that little on that client is skipped after it
+        if self.rng.random() < self.ERR_TAIL + self.ERR_OWN:
+            cl = op_clients(prog)
+            last = {}
+            for i, l in enumerate(prog.lines):
+                if l.is_op and l.kind not in ("roundtrip", "dispatch", "disconnect", "wait"):
+                    last[cl.get(i)] = i
+            tail = [(i, l) for i, l in reqs if last.get(cl.get(i)) == i]
+            reqs = tail or reqs
+        i, line = self.rng.choice(reqs)
         obj, _, rq = line.fields[0].partition(".")
         # find opcode
-        st = self._state(prog)
+        st = self._state(prog, upto=i)
         o = st.objs.get(obj)
         opcode = 0
         if o and o.iface:
@@ -630,12 +821,10 @@ class Mutator:
         newf = [obj, str(opcode)]
         for t in line.fields[1:]:
             if t.startswith("new:"):
-                parts = t.split(":")
-                if len(parts) < 4:
-                    nm = parts[1]
-                    newf.append("new:%s:wl_output:99" % nm)  # wrong version
-                else:
-                    newf.append(t)
+                # kept as is: the client types a plain new:NAME from the
+                # request's signature, as req does (retyping it made NAME a
+                # wl_output, so every later req on NAME was skipped)
+                newf.append(t)
             elif self.rng.random() < 0.4:
                 newf.append(self.rng.choice(["i:2147483647", "o:null", "u:4294967295",
                                              "o:#305419896", "s:null", "a:"]))
@@ -648,29 +837,23 @@ class Mutator:
     def m_bind_bad_version(self, prog):
         if not self.model.globals:
             return
-        st = self._state(prog)
-        client = self.rng.choice(sorted(st.clients)) if st.clients else "c0"
-        if not st.clients:
-            self._insert_at(prog, 0, Line("connect", [client]))
+        at, client, st = self._error_site(prog)
+        if client is None:
+            return
         iface, maxver = self.rng.choice(list(self.model.globals.items()))
         ver = self.rng.choice([0, maxver + 1, maxver + 5, 99, 255])
         nm = self._fresh_name(prog, base="bad")
-        self._insert_at(prog, self._rand_insert_point(prog),
-                        Line("bind!", [client, nm, iface, str(ver)]))
+        self._insert_at(prog, at, Line("bind!", [client, nm, iface, str(ver)]))
 
     def m_rawreq_garbage(self, prog):
-        at, st = self._pick_insert(prog)
-        o = self._rand_live_obj(st)
-        if o:
+        at, client, st = self._error_site(prog)
+        if client is None:
+            return
+        o = self._rand_live_obj(st, client=client)
+        if o and self.rng.random() < 0.8:
             target = o.name
         else:
             # a raw id needs its client (cN#ID; a bare #ID doesn't parse)
-            if st.clients:
-                client = self.rng.choice(sorted(st.clients))
-            else:
-                client = "c0"
-                prog.lines.insert(at, Line("connect", [client]))
-                at += 1
             target = "%s#%d" % (client, self.rng.choice([1, 2, 0xf00000, 0x12345678]))
         fields = [target, str(self.rng.randint(0, 20))]
         for _ in range(self.rng.randint(0, 4)):
@@ -681,10 +864,10 @@ class Mutator:
         self._insert_at(prog, at, Line("rawreq", fields))
 
     def m_raw_bytes(self, prog):
-        st = self._state(prog)
-        client = self.rng.choice(sorted(st.clients)) if st.clients else "c0"
-        self._insert_at(prog, self._rand_insert_point(prog),
-                        Line("raw", [client, self.rng.choice(RAW_GARBAGE)]))
+        at, client, st = self._error_site(prog)
+        if client is None:
+            return
+        self._insert_at(prog, at, Line("raw", [client, self.rng.choice(RAW_GARBAGE)]))
 
     def m_extra_client(self, prog):
         used = set()
@@ -703,15 +886,19 @@ class Mutator:
             prog.lines.insert(1, Line("bind", [c, nm, iface, str(self.rng.randint(1, maxver))]))
 
     def m_mid_disconnect(self, prog):
-        st = self._state(prog)
-        if not st.clients:
+        """A disconnect while other clients go on: mostly after the client's
+        last op (nothing of its own is lost), sometimes amid its ops."""
+        cs = sorted({l.fields[0] for l in prog.lines if l.kind == "connect" and l.fields})
+        if not cs:
             return
-        c = self.rng.choice(sorted(st.clients))
-        idxs = self._op_indices(prog)
-        if not idxs:
-            return
-        at = self.rng.choice(idxs)
-        prog.lines.insert(at, Line("disconnect", [c]))
+        c = self.rng.choice(cs)
+        if self.rng.random() < self.ERR_TAIL + self.ERR_OWN:
+            at = self._client_tail(prog, c)
+        else:
+            at, st = self._pick_insert(prog)
+            at = at if c in st.clients else None
+        if at is not None:
+            prog.lines.insert(at, Line("disconnect", [c]))
 
     def m_ctl(self, prog):
         c = self.ctl
@@ -758,13 +945,15 @@ class Mutator:
             if not objs:
                 break
             host = self.rng.choice(objs)
-            it = self.model.iface(host.iface) if host.iface else None
-            if not it or not it.requests:
+            reqs = self._live_reqs(host)
+            if not reqs:
                 continue
-            reqs = [r for r in it.requests if r.get("type") != "destructor"] or it.requests
             req = self.rng.choice(reqs)
-            line = self._build_request_line(host, req, st, prog)
-            prog.lines.append(line)
+            pre = []
+            line = self._build_request_line(host, req, st, prog, pre=pre)
+            if line is None:
+                continue
+            prog.lines += pre + [line]
             # update state for new objects
             model_apply(st, self.model, line)
             if self.rng.random() < 0.2:
@@ -795,15 +984,73 @@ def names_used_strict(line):
     return out
 
 
+# ops m_op_move keeps after every earlier op of their client: a connect
+# (after the previous connection's ops), and ops that end a connection
+ENDING_OPS = ("connect", "disconnect", "raw", "bind!")
+
+# ops whose first field is their client
+CLIENT_OPS = ("connect", "disconnect", "bind", "bind!", "raw", "roundtrip", "dispatch",
+              "sendsize")
+
+
+def _name_client(name, owner):
+    """The client of a program name, or of a server-created cN_IFACE_K."""
+    c = owner.get(name)
+    if c is None:
+        m = re.match(r"(c[0-3])_.*_\d+$", name)
+        c = m.group(1) if m else None
+    return c
+
+
+def op_clients(prog):
+    """{line index: client} for prog's ops that act on a client: the
+    client field, or the client of the object they use (the client of a
+    name is the one its bind / creating request / `name` op ran on)."""
+    owner, out = {}, {}
+    for i, l in enumerate(prog.lines):
+        if not l.is_op or not l.fields:
+            continue
+        f = l.fields
+        c = None
+        if l.kind in CLIENT_OPS:
+            c = f[0]
+        elif l.kind in ("req", "rawreq"):
+            h = f[0].split(".", 1)[0] if l.kind == "req" else f[0]
+            c = h.split("#", 1)[0] if "#" in h else _name_client(h, owner)
+        elif l.kind == "name" and len(f) >= 2 and f[1].startswith("o:$ev:"):
+            c = _name_client(f[1][6:].split(".", 1)[0], owner)
+        if c is None:
+            continue
+        out[i] = c
+        for nm in names_defined(l):
+            owner[nm] = c
+    return out
+
+
 def prune_dangling(prog, model):
-    """Drop req/rawreq/name ops that use a name no earlier op defines. The client
-    skips exactly these as unknown_name (names are only created by bind and
-    new:, plus server-created IFACE_K names, which are kept), so removing
+    """Drop ops the client skips without sending anything: req/rawreq/name
+    ops that use a name no earlier op defines (unknown_name; names are only
+    created by bind and new:, plus server-created IFACE_K names, which are
+    kept), ops on a client no earlier op connected (no_client) and a
+    connect of a client that is connected (already_connected). Removing
     them never changes what is sent; it just stops corpus programs from
     accumulating dead ops. Returns the number of ops dropped."""
     defined = set()
+    # client -> True connected, None maybe (a `connect cN sec` the client
+    # skips when no listener takes it), absent: not connected
+    conn = {}
     keep, dropped = [], 0
     for l in prog.lines:
+        if l.is_op and l.kind in CLIENT_OPS and l.fields:
+            c = l.fields[0]
+            st = conn.get(c, False)
+            if (l.kind == "connect" and st is True) or (l.kind != "connect" and st is False):
+                dropped += 1
+                continue
+            if l.kind == "connect":
+                conn[c] = None if l.fields[1:2] == ["sec"] else True
+            elif l.kind == "disconnect":
+                conn.pop(c, None)
         if l.is_op and l.kind in ("req", "rawreq", "name"):
             bad = False
             for nm in names_used_strict(l):
