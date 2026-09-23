@@ -209,14 +209,18 @@ def main():
     gmap = {}
     for n, v in globs:
         gmap[n] = max(v, gmap.get(n, 0))
+    # the engine binds only what the client can speak: a global missing
+    # from the table is dropped, a newer one capped at the table's version
     bad = 0
     for n, v in sorted(gmap.items()):
         if n not in interfaces:
-            print(f"WARNING: global {n} not in protocol table", file=sys.stderr)
+            print(f"WARNING: global {n} not in protocol table: dropped", file=sys.stderr)
+            del gmap[n]
             bad += 1
         elif v > interfaces[n]["version"]:
-            print(f"WARNING: global {n} v{v} > table v{interfaces[n]['version']}",
-                  file=sys.stderr)
+            print(f"WARNING: global {n} v{v} > table v{interfaces[n]['version']}: "
+                  f"capped", file=sys.stderr)
+            gmap[n] = interfaces[n]["version"]
             bad += 1
     doc = {"interfaces": {n: interfaces[n] for n in sorted(interfaces)},
            "enums": {k: enums[k] for k in sorted(enums)},
