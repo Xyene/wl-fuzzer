@@ -212,6 +212,51 @@ check("xstate_killserver", st.conns == [] and st.live() == [])
 st = XState.of(Program.parse("# wlfz v1\nx11 connect x0\nx11 create x0 a root 0 0 9 9\n"
                              "x11 killwm x0\n"))
 check("xstate_killwm", st.conns == ["x0"] and st.live() == ["a"])
+# killclient: appears, at most MAX_KILLCLIENTS per program, names a
+# window of a live connection, and XState drops the victim's connection
+# and windows
+from x11gen import KILLCLIENT_P, MAX_KILLCLIENTS  # noqa: E402
+ok_kc_max = True
+n_kc = 0
+for seed in range(400):
+    rng = random.Random(seed)
+    prog = Program.parse("# wlfz v1\nconnect c0\n")
+    for _ in range(40):
+        g.mutate(prog, rng)
+    kc = [l for l in prog.lines if l.kind == "x11" and l.fields[0] == "killclient"]
+    n_kc += len(kc)
+    ok_kc_max &= len(kc) <= MAX_KILLCLIENTS
+check("gen_killclient", n_kc > 20)
+check("gen_killclient_max", ok_kc_max)
+# where the generator inserts it (later mutations may insert a
+# disconnect before it)
+ok_kc_ref = True
+n = 0
+for seed in range(300):
+    rng = random.Random(seed)
+    prog = Program.parse("# wlfz v1\nconnect c0\n")
+    for _ in range(rng.choice([0, 3, 25])):
+        X11Gen(weight=6, input=True).mutate(prog, rng)
+    x11gen.KILL_P, x11gen.KILLCLIENT_P = 0.0, 1.0
+    try:
+        g.mutate(prog, rng)
+    finally:
+        x11gen.KILL_P, x11gen.KILLCLIENT_P = KILL_P, KILLCLIENT_P
+    kc = [i for i, l in enumerate(prog.lines)
+          if l.kind == "x11" and l.fields[0] == "killclient"]
+    if not kc:
+        continue
+    n += 1
+    f = prog.lines[kc[0]].fields
+    st = XState.of(prog, upto=kc[0])
+    ok_kc_ref &= f[1] in st.conns and f[2] in st.live()
+check("gen_killclient_inserted", n > 250)
+check("gen_killclient_refs", ok_kc_ref)
+check("killclient_p_low", 0 < KILLCLIENT_P <= 0.1)
+st = XState.of(Program.parse("# wlfz v1\nx11 connect x0\nx11 connect x1\n"
+                             "x11 create x0 a root 0 0 9 9\nx11 create x1 b root 0 0 9 9\n"
+                             "x11 killclient x1 a\n"))
+check("xstate_killclient", st.conns == ["x1"] and st.live() == ["b"])
 p = Program.parse("# wlfz v1\nx11 killserver kill\n")
 g.reroll(random.Random(1), p, 1)
 check("reroll_kill", p.lines[1].fields == ["killserver", "segv"])

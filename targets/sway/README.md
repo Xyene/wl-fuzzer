@@ -476,13 +476,15 @@ Off by default. It is on for `*-xwl` builds (`build.json` has
   `synth` ctl commands of `-input` builds.
 - `--x11-kill` (off by default; without it the generated x11 ops are the
   same as before it existed) makes the X server die while X toplevels
-  are mapped, as when Xwayland crashes under a user's open X windows
-  (sway issue 9321): `x11 killserver segv|kill` signals the instance's
+  are mapped, as when Xwayland crashes under a user's open X windows:
+  `x11 killserver segv|kill` signals the instance's
   Xwayland, `x11 killwm X` is an X client's XKillClient on the window
   manager (Xwayland, started with `-terminate`, exits once the program's
   X clients are gone). wlroots restarts an Xwayland that lived more than
   5 s, and the program goes on with new X clients on the restarted one.
-  Pass `--seeds targets/sway/seeds-xwl-kill` too (two seeds: two
+  It also kills the program's own X clients (`x11 killclient X W`: an
+  XKillClient by xkill, by another client or by the client itself),
+  which then usually start again. Pass `--seeds targets/sway/seeds-xwl-kill` too (two seeds: two
   toplevels, the newer one focused, then each kill). To keep this
   working:
   - The client skips a kill of an Xwayland younger than 6.1 s
@@ -501,7 +503,8 @@ Off by default. It is on for `*-xwl` builds (`build.json` has
     engine reboots the instance (`needs_restart`, `target_restarts` in
     `stats.json`), which is not a finding.
   - `stats.json` counts kills done (`x11_kills`), skipped as too young
-    (`x11_kills_young`) and servers back within the op (`x11_kills_back`).
+    (`x11_kills_young`), servers back within the op (`x11_kills_back`)
+    and client kills (`x11_kills_client`).
 - `sweeps/gen_sweep.py --x11` adds X states (an override-redirect window
   holding the keyboard over a layout or on an empty workspace, a menu, a
   managed X window, a locked session over a grabbing window) and X

@@ -231,7 +231,8 @@ manager a compositor runs for Xwayland (wlroots' XWM in sway). All of it
 is in `src/x11.c` (libc + libxcb only, inlined into C reproducers).
 
 ```
-x11 connect X                     X = x0..x3; waits up to 1 s for a WM (WM_S0 owner)
+x11 connect X                     X = x0..x3; waits up to 1 s for a WM (WM_S0 owner);
+                                  a connection the server closed is reaped first
 x11 disconnect X
 x11 sync X                        X round trip, wl_display.sync on a fresh Wayland
                                   connection, X round trip; then records events
@@ -243,7 +244,12 @@ x11 map W | unmap W | destroy W
 x11 focus W [revert=pointer|parent|none]
                                   SetInputFocus, revert-to PointerRoot by default
 x11 configure W [x=N] [y=N] [w=N] [h=N] [bw=N] [stack=above|below|topif|bottomif|opposite] [sibling=W2]
-x11 reparent W PARENT X Y
+x11 reparent W PARENT X Y [by=X] [save]
+                                  by W's connection, or by X (an embedder: XEmbed,
+                                  a tray, tabbed); save: X first adds W to its
+                                  save-set (W goes back to the root, mapped, when
+                                  X's connection closes)
+x11 attr W or=0|1                 ChangeWindowAttributes override-redirect
 x11 prop W ATOM TYPE FORMAT [mode=replace|prepend|append] VALUE...
                                   FORMAT 8: s:"bytes" (C escapes) or bytes as numbers;
                                   16/32: numbers, a:ATOM, w:WINDOW (root, none, a name
@@ -275,6 +281,10 @@ x11 killserver segv|kill          the X server dies (SIGSEGV or SIGKILL), as whe
                                   Xwayland crashes; then wait (bounded) until a new
                                   one has started
 x11 killwm X                      XKillClient on the window manager (WM_S0's owner)
+x11 killclient X W                X's XKillClient on the client that created W (a
+                                  window of the program), as xkill does; then a
+                                  round trip on that client's connection, which
+                                  is dead (in `dead`) unless W was destroyed
 ```
 
 MASK is `none` or event names joined by commas: `key` (KeyPress,
@@ -306,13 +316,14 @@ closed), so the counts are deterministic.
 The result line gets an `"x11"` object when the program used x11 ops:
 `errors` (count), `events` (counts by name; `Error:BadWindow`,
 `ClientMessage:WM_PROTOCOLS:WM_DELETE_WINDOW`, ...), `connected`, `dead`
-(connections the server closed, e.g. a WM's `XKillClient`), `read`
+(connections the server closed, e.g. a WM's or `killclient`'s
+`XKillClient`), `read`
 (`getprop`/`getgeom` values by `WINDOW.ATOM` / `WINDOW.geometry`, `.2`,
 `.3` for later reads; `grab` statuses too) and `no_wm` (connections that
-saw no WM). When a `killserver` or `killwm` ran or was skipped as too young, it
-also has `kill`: how many
-`server` and `wm` kills ran, were skipped as too `young`, and after how
-many the X server was `back` within the op. With
+saw no WM). When a `killserver`, `killwm` or `killclient` ran or a kill was skipped
+as too young, it also has `kill`: how many `server` and `wm` kills ran,
+were skipped as too `young`, after how many the X server was `back`
+within the op, and how many `client` kills ran. With
 `x11 log X`, it also has `log`: one line per event or error read on a
 logged connection, in the order read, `"OP CONN EVENT WINDOW FIELDS"` (and
 `log_dropped` past 512 lines). OP is the index of the op that read it (a

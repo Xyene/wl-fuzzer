@@ -101,6 +101,11 @@ EXPECT = {
         info_events={"ClientMessage:WM_PROTOCOLS:WM_DELETE_WINDOW": 2},
         dead={"x1"}, info_dead=True),
     "xwl_moveresize": dict(),
+    # xkill: the killed client's connection is dead, its view gone; the
+    # `connect` that starts it again reaps the dead connection
+    "xwl_killclient": dict(
+        fail={"k2"}, dead={"x1"},
+        reads={"w2.WM_STATE": wm_state_normal}),
 }
 
 
@@ -314,7 +319,8 @@ def cmd_killops(a):
                 errs.append("%s: rc %d, skipped %s" % (name, rc, r["skipped"]))
             k = x.get("kill") or {}
             wm = "killwm" in name
-            if k != {"server": int(not wm), "wm": int(wm), "young": 0, "back": int(not wm)}:
+            if k != {"server": int(not wm), "wm": int(wm), "young": 0, "back": int(not wm),
+                     "client": 0}:
                 errs.append("%s: kill %s" % (name, k))
             # after killserver, sway maps the first window on the
             # restarted Xwayland only some hundred ms later (seen with

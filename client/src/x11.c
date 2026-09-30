@@ -61,11 +61,13 @@ struct x11_conn {
 	xcb_connection_t *c;
 	xcb_window_t root;
 	bool used, dead;
+	unsigned gen;   /* bumped when the slot is freed */
 };
 
 struct x11_win {
 	char name[X11_NAME_MAX];
 	int conn;
+	unsigned gen;   /* the connection's gen when it created the window */
 	xcb_window_t xid;
 };
 
@@ -129,7 +131,7 @@ static struct {
 	int nlog, log_dropped;
 	char log[X11_MAX_LOG][X11_LOG_LEN];
 	/* killserver / killwm: done, skipped as too young, server back */
-	unsigned kill_server, kill_wm, kill_young, kill_back;
+	unsigned kill_server, kill_wm, kill_young, kill_back, kill_client;
 	struct x11_selown selown[X11_MAX_SELOWN];
 	int nselown;
 	struct x11_incr incr[X11_MAX_INCR];
@@ -291,6 +293,17 @@ static void x11_mark_dead(int ci)
 	c->dead = true;
 }
 
+/* close connection ci and free its slot */
+static void x11_free_conn(int ci)
+{
+	struct x11_conn *c = &x11g.conn[ci];
+	xcb_disconnect(c->c);
+	c->c = NULL;
+	c->used = c->dead = false;
+	c->gen++;
+	x11g.log_mask &= ~(1u << ci);
+}
+
 /* ---- waiting ---- */
 
 /* 0: reply (or error) arrived, -1: connection died, -2: deadline
@@ -307,6 +320,12 @@ static int x11_wait_reply(int ci, unsigned int seq, int64_t deadline, void **rep
 			if (err) {
 				x11_note_error(ci, err);
 				free(err);
+			}
+			/* neither: the connection is gone (as after the
+			 * server's KillClient), not a reply */
+			if (!r && !err && xcb_connection_has_error(c->c)) {
+				x11_mark_dead(ci);
+				return -1;
 			}
 			*reply = r;
 			return 0;
@@ -1092,6 +1111,10 @@ static enum x11_result x11_sent(int ci, const char **why)
 static enum x11_result x11_connect(int ci, int64_t deadline, const char **why)
 {
 	struct x11_conn *c = &x11g.conn[ci];
+	/* a connection the server closed (KillClient) is reaped: the
+	 * client starts again, as a killed program's user would */
+	if (c->used && c->dead)
+		x11_free_conn(ci);
 	if (c->used) {
 		*why = "x11_already_connected";
 		return X11_SKIPPED;
@@ -1227,6 +1250,7 @@ static enum x11_result x11_create(struct x11_tok *t, int n, int64_t deadline, co
 	memcpy(nw->name, t[2].s, t[2].n);
 	nw->name[t[2].n] = '\0';
 	nw->conn = ci;
+	nw->gen = c->gen;
 	nw->xid = w;
 	return x11_sent(ci, why);
 }
@@ -1876,6 +1900,98 @@ static enum x11_result x11_killwm(const struct x11_tok *t, int n, int64_t deadli
 	return X11_OK;
 }
 
+/* killclient X W: X's XKillClient on the client that created program
+ * window W (xkill; a tray or session manager killing a client) */
+static enum x11_result x11_killclient(const struct x11_tok *t, int n, int64_t deadline,
+				      const char **why)
+{
+	int ci;
+	if (n != 3) {
+		*why = "x11_syntax";
+		return X11_SKIPPED;
+	}
+	if ((*why = x11_live_conn(&t[1], &ci)))
+		return X11_SKIPPED;
+	struct x11_win *v = x11_find_win(&t[2]);
+	if (!v) {
+		*why = "x11_unknown_name";
+		return X11_SKIPPED;
+	}
+	int vi = v->conn;
+	/* its client is gone (and the server may have given the XID to
+	 * another client since) */
+	if (v->gen != x11g.conn[vi].gen || !x11g.conn[vi].used) {
+		*why = "x11_no_conn";
+		return X11_SKIPPED;
+	}
+	xcb_kill_client(x11g.conn[ci].c, v->xid);
+	/* a round trip: the server has run the KillClient; when X killed
+	 * itself, the connection dying is the expected outcome */
+	int rc = x11_roundtrip(ci, deadline);
+	if (rc && !(rc == -1 && vi == ci))
+		return x11_fail(rc, why);
+	/* the victim notices now, not at some later op */
+	if (vi != ci && x11g.conn[vi].used && !x11g.conn[vi].dead) {
+		rc = x11_roundtrip(vi, deadline);
+		if (rc == -2)
+			return x11_fail(rc, why);
+	}
+	x11g.kill_client++;
+	return X11_OK;
+}
+
+/* reparent W PARENT X Y [by=X] [save]: by default by the connection that
+ * created W; by=X: by another client, an embedder (XEmbed, a tray,
+ * tabbed), which with `save` first adds W to its save-set, so that W
+ * goes back to the root and is mapped when the embedder's connection
+ * closes */
+static enum x11_result x11_reparent(struct x11_tok *t, int n, const char **why)
+{
+	int ci = -1;
+	bool save = false;
+	int64_t px, py;
+	xcb_window_t p;
+	if (n < 5 || !x11_num(&t[3], -32768, 32767, &px) || !x11_num(&t[4], -32768, 32767, &py)) {
+		*why = "x11_syntax";
+		return X11_SKIPPED;
+	}
+	for (int i = 5; i < n; i++) {
+		struct x11_tok r;
+		if (x11_prefix(&t[i], "by=", &r) && ci < 0) {
+			if ((*why = x11_live_conn(&r, &ci)))
+				return X11_SKIPPED;
+		} else if (x11_is(&t[i], "save") && !save) {
+			save = true;
+		} else {
+			*why = "x11_syntax";
+			return X11_SKIPPED;
+		}
+	}
+	if (save && ci < 0) {
+		*why = "x11_syntax";
+		return X11_SKIPPED;
+	}
+	xcb_window_t w;
+	if (ci < 0) {
+		if ((*why = x11_owner(&t[1], &ci, &w)))
+			return X11_SKIPPED;
+	} else {
+		struct x11_win *fw = x11_find_win(&t[1]);
+		if (!fw) {
+			*why = "x11_unknown_name";
+			return X11_SKIPPED;
+		}
+		w = fw->xid;
+	}
+	if ((*why = x11_window_ref(ci, &t[2], &p)))
+		return X11_SKIPPED;
+	xcb_connection_t *c = x11g.conn[ci].c;
+	if (save)
+		xcb_change_save_set(c, XCB_SET_MODE_INSERT, w);
+	xcb_reparent_window(c, w, p, (int16_t)px, (int16_t)py);
+	return x11_sent(ci, why);
+}
+
 enum x11_result x11_exec(const char *cmd, size_t len, int64_t deadline, const char **why)
 {
 	struct x11_tok t[X11_MAX_TOK];
@@ -1894,6 +2010,10 @@ enum x11_result x11_exec(const char *cmd, size_t len, int64_t deadline, const ch
 		return x11_killserver(t, n, deadline, why);
 	if (x11_is(op, "killwm"))
 		return x11_killwm(t, n, deadline, why);
+	if (x11_is(op, "killclient"))
+		return x11_killclient(t, n, deadline, why);
+	if (x11_is(op, "reparent"))
+		return x11_reparent(t, n, why);
 
 	if (x11_is(op, "connect") || x11_is(op, "disconnect") || x11_is(op, "sync")) {
 		ci = x11_conn_index(&t[1]);
@@ -1908,10 +2028,7 @@ enum x11_result x11_exec(const char *cmd, size_t len, int64_t deadline, const ch
 			return X11_SKIPPED;
 		}
 		if (x11_is(op, "disconnect")) {
-			xcb_disconnect(x11g.conn[ci].c);
-			x11g.conn[ci].c = NULL;
-			x11g.conn[ci].used = x11g.conn[ci].dead = false;
-			x11g.log_mask &= ~(1u << ci);
+			x11_free_conn(ci);
 			return X11_OK;
 		}
 		if (x11g.conn[ci].dead) {
@@ -1980,6 +2097,20 @@ enum x11_result x11_exec(const char *cmd, size_t len, int64_t deadline, const ch
 			xcb_destroy_window(c, w);
 		return x11_sent(ci, why);
 	}
+	if (x11_is(op, "attr")) {
+		/* attr W or=0|1: ChangeWindowAttributes override-redirect, as
+		 * toolkits do on an unmapped window before mapping it as a
+		 * popup (or back as a managed window) */
+		struct x11_tok r;
+		int64_t v;
+		if (n != 3 || !x11_prefix(&t[2], "or=", &r) || !x11_num(&r, 0, 1, &v)) {
+			*why = "x11_syntax";
+			return X11_SKIPPED;
+		}
+		uint32_t val = (uint32_t)v;
+		xcb_change_window_attributes(c, w, XCB_CW_OVERRIDE_REDIRECT, &val);
+		return x11_sent(ci, why);
+	}
 	if (x11_is(op, "configure"))
 		return x11_configure(ci, w, t + 2, n - 2, why);
 	if (x11_is(op, "prop"))
@@ -2029,19 +2160,6 @@ enum x11_result x11_exec(const char *cmd, size_t len, int64_t deadline, const ch
 			return X11_SKIPPED;
 		}
 		xcb_set_input_focus(c, revert, w, XCB_CURRENT_TIME);
-		return x11_sent(ci, why);
-	}
-	if (x11_is(op, "reparent")) {
-		/* reparent WIN PARENT X Y */
-		xcb_window_t p;
-		int64_t px, py;
-		if (n != 5 || !x11_num(&t[3], -32768, 32767, &px) || !x11_num(&t[4], -32768, 32767, &py)) {
-			*why = "x11_syntax";
-			return X11_SKIPPED;
-		}
-		if ((*why = x11_window_ref(ci, &t[2], &p)))
-			return X11_SKIPPED;
-		xcb_reparent_window(c, w, p, (int16_t)px, (int16_t)py);
 		return x11_sent(ci, why);
 	}
 	if (x11_is(op, "convsel")) {
@@ -2132,10 +2250,12 @@ void x11_result_json(char *buf, size_t size)
 	if (x11g.sel_answered || x11g.sel_refused)
 		X11_PUT(", \"sel\": {\"answered\": %u, \"refused\": %u, \"bytes\": %llu}",
 			x11g.sel_answered, x11g.sel_refused, (unsigned long long)x11g.sel_bytes);
-	/* only for programs that used killserver / killwm */
-	if (x11g.kill_server || x11g.kill_wm || x11g.kill_young)
-		X11_PUT(", \"kill\": {\"server\": %u, \"wm\": %u, \"young\": %u, \"back\": %u}",
-			x11g.kill_server, x11g.kill_wm, x11g.kill_young, x11g.kill_back);
+	/* only for programs that used killserver / killwm / killclient */
+	if (x11g.kill_server || x11g.kill_wm || x11g.kill_young || x11g.kill_client)
+		X11_PUT(", \"kill\": {\"server\": %u, \"wm\": %u, \"young\": %u, \"back\": %u, "
+			"\"client\": %u}",
+			x11g.kill_server, x11g.kill_wm, x11g.kill_young, x11g.kill_back,
+			x11g.kill_client);
 	/* only for programs that used `x11 log`: others' results stay as they were */
 	if (x11g.logged) {
 		X11_PUT(", \"log\": [");

@@ -19,7 +19,10 @@ mutations) X toplevels are mapped and then the X server dies
 (`killserver`: SIGSEGV or SIGKILL, standing in for an Xwayland crash;
 the compositor restarts Xwayland) or an X client kills the window manager
 (`killwm`: XKillClient; Xwayland exits once its clients are gone). The
-program usually goes on with a new X client. With kill=False it draws
+program usually goes on with a new X client. Also now and then
+(KILLCLIENT_P) an X client is killed (`killclient`: XKillClient on one
+of its windows, by xkill on a connection of its own, by another client,
+or by itself) and is usually started again. With kill=False it draws
 what it drew before.
 
 Values are those an X client can put on the wire: sizes and positions stay
@@ -44,6 +47,12 @@ MAX_WINDOWS = 24
 KILL_P = 0.04
 MAX_KILLS = 2
 KILL_OPS = ("killserver", "killwm")
+# kill=True: share of mutations that XKillClient one of the program's X
+# clients, and the most such kills a program gets this way
+KILLCLIENT_P = 0.04
+MAX_KILLCLIENTS = 2
+# xkill's connection
+XKILL_CONNS = ["x3", "x2"]
 
 WINDOW_TYPES = ["NORMAL", "DIALOG", "UTILITY", "TOOLBAR", "SPLASH", "MENU",
                 "DROPDOWN_MENU", "POPUP_MENU", "TOOLTIP", "NOTIFICATION", "COMBO",
@@ -122,7 +131,18 @@ class XState:
                 # and forgets the windows); a new one takes new clients
                 st.conns = []
                 st.destroyed.update(w for w, _c, _t in st.windows)
+            elif f[0] == "killclient" and len(f) == 3:
+                # the client that created the window is gone, with its
+                # windows
+                v = st.owner(f[2])
+                if v in st.conns:
+                    st.conns.remove(v)
+                    st.destroyed.update(w for w, c, _t in st.windows if c == v)
         return st
+
+    def owner(self, w):
+        """The connection that created window w (the latest such), or None."""
+        return next((c for n, c, _t in reversed(self.windows) if n == w), None)
 
     def live(self, toplevel=None):
         return [w for w, c, top in self.windows
@@ -413,7 +433,7 @@ class X11Gen:
 
     def kill_snippet(self, rng, st):
         """The X server dies while X toplevels are mapped (two, the newer
-        one focused, as in sway issue 9321, or one), then usually a new X
+        one focused, or one), then usually a new X
         client maps a window on the restarted server."""
         out = []
         want = rng.choice([1, 2, 2])
@@ -440,6 +460,44 @@ class X11Gen:
             out += self.window_snippet(rng, st)
         return out
 
+    def killclient_snippet(self, rng, st):
+        """XKillClient on a client of the program, which usually starts
+        again: by xkill (a connection of its own), by another client of
+        the program, or by itself."""
+        out = []
+        if not st.live():
+            out += self.window_snippet(rng, st, kind="normal")
+        wins = st.live()
+        tops = st.live(toplevel=True)
+        victim = rng.choice(tops if tops and rng.random() < 0.8 else wins)
+        vconn = st.owner(victim)
+        if rng.random() < 0.6:
+            # the victim's windows are up in the compositor
+            out += [Line("wait", ["100"]), X("sync", vconn)]
+        others = [c for c in st.conns if c != vconn]
+        free = [c for c in XKILL_CONNS if c not in st.conns]
+        r = rng.random()
+        if r < 0.6 and free or r < 0.9 and not others and free:
+            killer = free[0]
+            out += [X("connect", killer), X("killclient", killer, victim),
+                    X("disconnect", killer)]
+        elif r < 0.9 and others:
+            killer = rng.choice(others)
+            out.append(X("killclient", killer, victim))
+        else:
+            out.append(X("killclient", vconn, victim))
+        st.conns.remove(vconn)
+        st.destroyed.update(w for w, c, _t in st.windows if c == vconn)
+        if rng.random() < 0.5:
+            # the killed program's slot, freed (else `connect` reaps it)
+            out.append(X("disconnect", vconn))
+        if st.conns and rng.random() < 0.5:
+            out.append(X("sync", rng.choice(st.conns)))
+        if rng.random() < 0.6:
+            # started again
+            out += self.window_snippet(rng, st)
+        return out
+
     # ---- program mutation -------------------------------------------------
 
     def _insert_point(self, rng, prog, after=None):
@@ -460,6 +518,14 @@ class X11Gen:
             at = self._insert_point(rng, prog, after=xl[-1] if xl else None)
             prog.lines[at:at] = self.kill_snippet(rng, XState.of(prog, upto=at))
             return
+        if self.kill and rng.random() < KILLCLIENT_P and \
+                sum(1 for i in xl if prog.lines[i].fields[:1] == ["killclient"]) \
+                < MAX_KILLCLIENTS:
+            at = self._insert_point(rng, prog, after=xl[-1] if xl else None)
+            st = XState.of(prog, upto=at)
+            if len(st.windows) < MAX_WINDOWS:
+                prog.lines[at:at] = self.killclient_snippet(rng, st)
+                return
         r = rng.random()
         if not xl or r < 0.3:
             # a new window somewhere after the last X line (or anywhere)
