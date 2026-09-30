@@ -28,6 +28,12 @@ an X11-enabled wlfz-client, and /usr/bin/Xwayland):
   test_xwl_live.py planted --build planted[-input]-xwl
       the planted X1 bug (an X window titled WLFZ_PLANTED_X1): kind asan,
       stack_sig starting with wlfz_planted_x1, and the near miss is clean
+  test_xwl_live.py xfer    [--build B | --root P] [--buggy] [SEED.wlfz ...]
+      the data transfer checks: each seed in targets/sway/seeds-xwl-xfer
+      (programs with `xfercheck`, on an -input build) on one sway: the
+      client checks its transfers and reports no fault; with --buggy (a
+      build without the fixes for the faults the seeds show), exactly the
+      faults of each seed's `# xfer-buggy:` line
 
 WLFZ_SWAY_XWAYLAND=1 turns Xwayland on for builds that are not *-xwl.
 Exit 0 when every check passes.
@@ -50,6 +56,7 @@ from harness.targetspec import TargetSpec  # noqa: E402
 
 SEEDS = os.path.join(REPO, "targets", "sway", "seeds-xwl")
 KILL_SEEDS = os.path.join(REPO, "targets", "sway", "seeds-xwl-kill")
+XFER_SEEDS = os.path.join(REPO, "targets", "sway", "seeds-xwl-xfer")
 
 
 def wm_state_normal(v):
@@ -501,10 +508,53 @@ def cmd_input(a):
     return 1 if errs else 0
 
 
+def cmd_xfer(a):
+    spec = spec_of(a)
+    seeds = a.seeds or sorted(os.path.join(XFER_SEEDS, f) for f in os.listdir(XFER_SEEDS)
+                              if f.endswith(".wlfz"))
+    out = tempfile.mkdtemp(prefix="xwl-xfer-")
+    bad = 0
+    inst = spec.instance(worker_id=90, coverage=False)
+    inst.start(timeout=30)
+    try:
+        env = dict(os.environ)
+        env.update(inst.env())
+        for s in seeds:
+            want = set()
+            for ln in open(s):
+                if ln.startswith("# xfer-buggy:") and a.buggy:
+                    want = set(ln.split(":", 1)[1].split())
+            rc, r = run_client(env, spec.client, s, out)
+            x = r.get("xfer") or {}
+            errs = []
+            if rc != 0 or r.get("parse_error") or r.get("timeout"):
+                errs.append("client rc %d parse_error %r timeout %r"
+                            % (rc, r.get("parse_error"), r.get("timeout")))
+            if not x or x.get("skipped"):
+                errs.append("not checked: %s" % json.dumps(x))
+            if set(x.get("faults", [])) != want:
+                errs.append("faults %s, want %s" % (x.get("faults"), sorted(want)))
+            if inst.status() is not None:
+                errs.append("compositor died: %s" % inst.status().get("stack_sig"))
+            print("%s %s  xfer %s" % ("FAIL" if errs else "ok  ", os.path.basename(s),
+                                      json.dumps(x)))
+            for e in errs:
+                print("     " + e)
+            bad += bool(errs)
+            if inst.status() is not None:
+                break
+    finally:
+        inst.stop()
+    print("%d/%d seeds ok (results in %s)" % (len(seeds) - bad, len(seeds), out))
+    return 1 if bad else 0
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("what", choices=("seeds", "kill", "killops", "planted", "input"))
+    ap.add_argument("what", choices=("seeds", "kill", "killops", "planted", "input", "xfer"))
+    ap.add_argument("--buggy", action="store_true",
+                    help="xfer: expect each seed's `# xfer-buggy:` faults")
     ap.add_argument("--build", default=None)
     ap.add_argument("--root", default=None)
     ap.add_argument("--client", default=os.path.join(REPO, "client", "build", "wlfz-client"))
@@ -514,7 +564,7 @@ def main():
     if not a.build and not a.root:
         a.build = "asan-xwl"
     sys.exit({"seeds": cmd_seeds, "kill": cmd_kill, "killops": cmd_killops,
-              "planted": cmd_planted, "input": cmd_input}[a.what](a))
+              "planted": cmd_planted, "input": cmd_input, "xfer": cmd_xfer}[a.what](a))
 
 
 if __name__ == "__main__":

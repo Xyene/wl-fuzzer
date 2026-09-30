@@ -28,7 +28,7 @@ GLOBALS = PROTO["globals"]
 INTS = [0, 1, -1, 2, 3, 7, 8, 16, 64, 255, 256, 4096, 65535, 65536, 0x7fffffff, -0x80000000,
         0xffffffff, 0x80000000, 1280, 800, -100, 100000]
 FDS = ["h:shm:4096", "h:shm:65536:aa", "h:shm:0", "h:shm_ro:4096", "h:keymap", "h:devnull",
-       "h:pipe_r", "h:pipe_w", "h:closed", "h:listen_sock", "h:shm:16777216"]
+       "h:pipe_r", "h:pipe_w", "h:closed", "h:listen_sock", "h:shm:16777216", "h:pipe_w_slow"]
 CTL = []   # the target's ctl samples, filled in main(); plus random strings
 GARBAGE_CHARS = "\"\\:#$@!. \t,;[]{}()xX0123456789abcdefghijklmnopqrstuvwxyz_-+\x01\x7f\xc3\xa9"
 
@@ -169,7 +169,9 @@ class Gen:
             self.lines.append("dispatch c%d" % c)
             return
         if k < 0.88:
-            self.lines.append("wait %d" % r.choice([0, 1, 5, 20]))
+            q = r.random()
+            self.lines.append("drain" if q < 0.1 else "xfercheck" if q < 0.12 else
+                              "wait %d" % r.choice([0, 1, 5, 20]))
             return
         if k < 0.92:
             cmd = r.choice(CTL) if CTL and r.random() < 0.8 else \

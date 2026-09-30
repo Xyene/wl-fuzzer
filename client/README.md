@@ -95,6 +95,41 @@ Additions (all backwards compatible):
   the default: closed at once, empty). The read end of every `h:pipe_w`
   (`receive`) is drained to EOF the same way. The result then has
   `data`: `{sent, received}` byte counts.
+- **`h:pipe_w_slow`**: an `h:pipe_w` whose read end is not read until a
+  **`drain`** op (no arguments), as a client that pastes only once it
+  has painted: the writer (a source, or Xwayland for an X11 owner) finds
+  the pipe full. `drain` reads every such pipe from then on.
+- **`xfercheck`** (no arguments, anywhere in the program): check the
+  program's data transfers. Each X11 selection owner's text (`x11 selown
+  ... data=N`, N of 32 or more) starts with a 32-byte header naming the
+  owner and N, so a reader knows what it should get. Before the client
+  hangs up, readers and owners keep going for 300 ms (up to 1.5 s while
+  an owner went away less than 1 s ago); after its connections are
+  closed, it gives the compositor 1 s. The result gets `xfer`: `pipes`
+  (receive pipes), `faults`, the counts `short`, `noeof`, `fd_held`
+  (`fd_held_send` of them sources' send pipes), and `xwin` (the count
+  of 10x10 X windows at 0,0, the size Xwayland bridges use for their
+  transfer windows, at the first `x11 connect` and at the end; -1: not
+  counted). The faults:
+  - `short`: a reader got EOF before all of its owner's text, while
+    that owner still owned the selection and answered in full (no
+    `stall=`/`exit=`, not gone, its selection not taken by another);
+  - `noeof`: a reader had no EOF 1 s after its owner went away (its
+    connection closed, or its window destroyed, while owning the
+    selection); a reader that got nothing counts only once every owner
+    of the program is gone, and none was replaced while the compositor
+    still waited for its answer;
+  - `fd_leak_recv`, `fd_leak_send`: once the program's connections
+    were closed, the compositor (the peer of the Wayland socket) still
+    had one of their receive pipes, or of their sources' send pipes,
+    open (`/proc/PID/fd`);
+  - `xwin_leak`: the X server then had more 10x10 transfer windows than
+    at the start (not checked after `killserver` or `killwm`).
+  A program that ran for more than 3.5 s, or timed out, is not checked
+  (`skipped` in `xfer`), nor, for `fd_leak_*` and `xwin_leak`, one where
+  an owner lost the selection (gave it up, or another client took it)
+  without finishing a request of the compositor's (`orphaned`): nothing
+  in the X protocol ends such a request.
 - **`wl_fixes`** (`protocols/fallback-wl-fixes.xml`, for system
   wayland.xml files older than 1.24): `destroy_registry` also destroys
   the client's proxy of that registry, so a later `bind` on it is
@@ -267,13 +302,17 @@ x11 ungrab X kbd|ptr              UngrabKeyboard / UngrabPointer
 x11 warp X WINDOW X Y             WarpPointer to X,Y in WINDOW
 x11 log X                         log every event and error read on X until it
                                   disconnects
-x11 selown X SELECTION W|none [data=N [incr]]
+x11 selown X SELECTION W|none [data=N [incr] [stall=K|exit=K]]
                                   SetSelectionOwner; with data=N (bytes, up to
                                   1 MiB) X answers SelectionRequests on W as a
                                   text source: TARGETS, TIMESTAMP, UTF8_STRING,
                                   STRING, TEXT, text/plain[;charset=utf-8];
                                   incr: INCR in 64 KiB chunks above 64 KiB, each
-                                  sent when the requestor deletes the property
+                                  sent when the requestor deletes the property;
+                                  stall=K: it stops answering text requests
+                                  after K chunks (0: does not answer them), as
+                                  a hung owner; exit=K: then it also closes
+                                  its connection, as one that exits
 x11 convsel W SELECTION TARGET PROPERTY
 x11 getprop W ATOM                read a property into the result (x11.read)
 x11 getgeom W                     read the geometry into the result (x11.read)
@@ -354,7 +393,8 @@ exact index, where it matters.
 
 A selection owner with `data=` adds `sel` to the result: requests
 `answered` and `refused` (an unknown target, answered with property
-None) and data `bytes` sent.
+None) and data `bytes` sent; with owners that stopped (`stall=`,
+`exit=`), how many `stalled` and `exited`.
 
 Not covered: passive grabs (GrabKey, GrabButton), synchronous grab modes
 and AllowEvents, XInput2, and the XDND source side (an X window that

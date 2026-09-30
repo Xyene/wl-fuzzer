@@ -202,6 +202,7 @@ class MockInstance:
         flagged = None
         state_title = None
         lock_leaks = []
+        xfer = []
         scale = {}
         role = set()
         for ln in text.splitlines():
@@ -256,6 +257,10 @@ class MockInstance:
                 import re as _re
                 for n in _re.findall(r"WLFZ_MOCK_LOCK(\d*)", s):
                     lock_leaks.append("wl_keyboard.key%s" % n)
+            # WLFZ_MOCK_XFER_<fault>: the client's xfercheck found it
+            if "WLFZ_MOCK_XFER_" in s:
+                import re as _re
+                xfer += [f for f in _re.findall(r"WLFZ_MOCK_XFER_([a-z_]+)", s) if f not in xfer]
             if "WLFZ_MOCK_STATE" in s or "WLFZ_MOCK_CPSTATE" in s or "WLFZ_MOCK_EXIT" in s:
                 import re as _re
                 for kind, n in _re.findall(r"WLFZ_MOCK_(STATE|CPSTATE|EXIT)(\d*)(?!\w)", s):
@@ -277,6 +282,8 @@ class MockInstance:
                "skipped": [], "degraded": [], "protocol_errors": [],
                "events_received": executed * 2, "timeout": flagged == "hang",
                "connect_failed": False, "elapsed_ms": 1, "lock_leaks": lock_leaks}
+        if xfer:
+            res["xfer"] = {"pipes": 1, "faults": xfer}
         return res, flagged
 
 

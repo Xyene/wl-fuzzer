@@ -10,6 +10,11 @@ Returns (exit code or None on timeout, stderr bytes).
 target hook) and keeps only what is still there after a short wait, so
 that a state sway is about to leave anyway (a client hangup it has not
 read yet) is not reported.
+
+`client_violations(results, names)` turns what the client itself saw
+into violations: its lock_leaks as lock:leak(EVENT), its `xfercheck`
+faults as xfer:FAULT, those whose check (lock_leak, xfer_FAULT) is in
+`names` (None: all).
 """
 import os
 import selectors
@@ -18,6 +23,20 @@ import time
 
 LINE = b"wlfz-checkpoint\n"
 RECHECK_S = 0.3
+
+
+def client_violations(results, names=None):
+    out = set()
+    for r in results if isinstance(results, list) else [results]:
+        if not isinstance(r, dict):
+            continue
+        if names is None or "lock_leak" in names:
+            out.update("lock:leak(%s)" % e for e in (r.get("lock_leaks") or []))
+        x = r.get("xfer")
+        for f in (x.get("faults") or []) if isinstance(x, dict) else []:
+            if names is None or "xfer_" + f in names:
+                out.add("xfer:%s" % f)
+    return sorted(out)
 
 
 def run_client(argv, env, timeout, on_checkpoint, keep_stderr=False):

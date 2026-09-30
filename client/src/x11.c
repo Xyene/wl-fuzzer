@@ -24,6 +24,19 @@ bool x11_used(void) { return false; }
 void x11_result_json(char *buf, size_t size) { if (size) snprintf(buf, size, "null"); }
 void x11_set_op(int op_index) { (void)op_index; }
 void x11_set_trace(bool on) { (void)on; }
+void x11_xfer_enable(void) {}
+void x11_xfer_pump(int64_t deadline_ms) { (void)deadline_ms; }
+bool x11_xfer_owner(int id, bool *intact, int64_t *gone_ms)
+{
+	(void)id; (void)intact; (void)gone_ms;
+	return false;
+}
+int64_t x11_xfer_all_gone(void) { return -1; }
+bool x11_xfer_orphaned(void) { return false; }
+bool x11_xfer_server_changed(void) { return false; }
+int x11_xfer_base(void) { return -1; }
+int x11_xfer_windows(int64_t deadline_ms) { (void)deadline_ms; return -1; }
+void x11_xfer_displace(const char *sel) { (void)sel; }
 enum x11_result x11_exec(const char *cmd, size_t len, int64_t deadline_ms, const char **why)
 {
 	(void)cmd; (void)len; (void)deadline_ms;
@@ -81,11 +94,15 @@ struct x11_key {
 	unsigned n;
 };
 
-/* `selown X SEL W data=N [incr]`: X answers SelectionRequests for SEL
- * on W with N bytes of text (see x11_answer) */
+/* `selown X SEL W data=N [incr] [stall=K|exit=K]`: X answers
+ * SelectionRequests for SEL on W with N bytes of text (see x11_answer);
+ * stall=K / exit=K: it stops answering text requests after K chunks of
+ * an INCR transfer (K=0: before answering), as a hung owner does, or
+ * then closes its connection, as one that exits or crashes does */
 #define X11_MAX_SELOWN 8
 #define X11_MAX_INCR 8
 #define X11_SEL_MAX (1u << 20)
+#define X11_SEL_STOP_MAX 64
 /* chunk of an INCR transfer, and the size above which `incr` uses one */
 #define X11_INCR_CHUNK 65536u
 struct x11_selown {
@@ -94,6 +111,8 @@ struct x11_selown {
 	xcb_atom_t sel;
 	uint32_t size;
 	bool incr;
+	int stall, exit;        /* chunks before stopping, or -1 */
+	int owner;              /* x11g.owners index, or -1 */
 };
 
 /* an INCR transfer we're sending: the next chunk goes when the requestor
@@ -104,6 +123,35 @@ struct x11_incr {
 	xcb_atom_t prop, type;
 	uint32_t left, off;
 	bool done;              /* the final zero-length chunk is out */
+	int chunks;             /* stall/exit: chunks to send before stopping, or -1 */
+	bool exit, stalled;
+	bool xwm;               /* the requestor is not a window of the program */
+	int owner;
+	uint32_t size;
+};
+
+/* `xfercheck` (x11_xfer_*): every selown to a window of the program, for
+ * the data transfer checks: whether it still owns the selection, when it
+ * went away (its connection closed, or its window was destroyed) and the
+ * window manager's requests (the requestor is not a window of the
+ * program: Xwayland's XWM) it has not finished answering */
+#define X11_MAX_OWNERS 16
+/* the header of an owner's text when the program has `xfercheck`:
+ * "wlfz-xsel owner=NN size=NNNNNNN\n", in place of its first bytes */
+#define X11_SEL_HDR 32
+struct x11_owner {
+	int conn;
+	unsigned gen;
+	xcb_window_t win;
+	xcb_atom_t sel;
+	uint32_t size;
+	bool data;              /* data=N: it answers */
+	bool stops;             /* stall= or exit= */
+	bool owned;             /* nothing has taken the selection since */
+	bool gone, gone_owned;  /* went away (while it owned the selection) */
+	int64_t gone_ms;
+	bool disturbed;         /* a window of its connection was destroyed */
+	int unfinished;
 };
 
 /* what getprop / getgeom read, by "WIN.ATOM" / "WIN.geometry" */
@@ -141,6 +189,13 @@ static struct {
 	unsigned sel_answered, sel_refused;
 	uint64_t sel_bytes;
 	bool answered;          /* requests went out in x11_record: flush */
+	/* stall= / exit=: owners that stopped, connections to close */
+	unsigned sel_stalled, sel_exited, exit_mask;
+	/* xfercheck */
+	bool xcheck;
+	struct x11_owner owners[X11_MAX_OWNERS];
+	int nowners;
+	int xwin_base;          /* transfer-sized windows at the first connect, or -1 */
 } x11g;
 
 static int x11_op;              /* x11_set_op */
@@ -285,18 +340,38 @@ static void x11_note_error(int ci, const xcb_generic_error_t *e)
 	x11_log(ci, "Error %s major=%u minor=%u", k + 6, e->major_code, e->minor_code);
 }
 
+/* the owners of connection ci went away (w: its window w was destroyed;
+ * none: the connection closed) */
+static void x11_owners_gone(int ci, xcb_window_t w)
+{
+	for (int i = 0; i < x11g.nowners; i++) {
+		struct x11_owner *o = &x11g.owners[i];
+		if (o->conn != ci || o->gen != x11g.conn[ci].gen)
+			continue;
+		if (w != XCB_WINDOW_NONE)
+			o->disturbed = true;
+		if (o->gone || (w != XCB_WINDOW_NONE && o->win != w))
+			continue;
+		o->gone = true;
+		o->gone_owned = o->owned;
+		o->gone_ms = x11_now_ms();
+	}
+}
+
 static void x11_mark_dead(int ci)
 {
 	struct x11_conn *c = &x11g.conn[ci];
 	if (!c->dead)
 		x11g.dead_mask |= 1u << ci;
 	c->dead = true;
+	x11_owners_gone(ci, XCB_WINDOW_NONE);
 }
 
 /* close connection ci and free its slot */
 static void x11_free_conn(int ci)
 {
 	struct x11_conn *c = &x11g.conn[ci];
+	x11_owners_gone(ci, XCB_WINDOW_NONE);
 	xcb_disconnect(c->c);
 	c->c = NULL;
 	c->used = c->dead = false;
@@ -566,21 +641,30 @@ static void x11_log_event(int ci, xcb_generic_event_t *ev, const char *k, int64_
 
 static const char x11_sel_text[] = "wlfz x11 selection 0123456789 \xc3\xa9\n";
 
-/* bytes [off, off + n) of the text an owner sends */
-static void x11_sel_fill(uint8_t *b, uint32_t off, uint32_t n)
+/* bytes [off, off + n) of the text an owner sends; with `xfercheck`,
+ * owner (>= 0) and size give it a header for the reader's checks */
+static void x11_sel_fill(uint8_t *b, uint32_t off, uint32_t n, int owner, uint32_t size)
 {
 	size_t tl = sizeof x11_sel_text - 1;
 	for (uint32_t i = 0; i < n; i++)
 		b[i] = (uint8_t)x11_sel_text[(off + i) % tl];
+	if (x11g.xcheck && owner >= 0 && size >= X11_SEL_HDR && off < X11_SEL_HDR) {
+		/* owner < X11_MAX_OWNERS, size <= X11_SEL_MAX: 32 bytes */
+		char h[64];
+		snprintf(h, sizeof h, "wlfz-xsel owner=%02d size=%07u\n", owner % 100,
+			 (unsigned)(size % 10000000u));
+		for (uint32_t i = 0; i < n && off + i < X11_SEL_HDR; i++)
+			b[i] = (uint8_t)h[off + i];
+	}
 }
 
 static void x11_sel_put(xcb_connection_t *c, xcb_window_t w, xcb_atom_t prop, xcb_atom_t type,
-			uint32_t off, uint32_t n)
+			uint32_t off, uint32_t n, int owner, uint32_t size)
 {
 	uint8_t *b = malloc(n ? n : 1);
 	if (!b)
 		return;
-	x11_sel_fill(b, off, n);
+	x11_sel_fill(b, off, n, owner, size);
 	xcb_change_property(c, XCB_PROP_MODE_REPLACE, w, prop, type, 8, n, b);
 	free(b);
 	x11g.sel_bytes += n;
@@ -594,11 +678,21 @@ static xcb_atom_t x11_atom_q(int ci, const char *name, int64_t deadline)
 	return a;
 }
 
+/* whether xid is a window of the program */
+static bool x11_ours(xcb_window_t xid)
+{
+	for (int i = 0; i < x11g.nwin; i++)
+		if (x11g.win[i].xid == xid)
+			return true;
+	return false;
+}
+
 /* a selection owner's reply to a SelectionRequest, as toolkits do: TARGETS
  * lists the text targets, TIMESTAMP is the time of ownership (0: we took it
  * at CurrentTime), a text target gets the text (as INCR when it is larger
  * than a chunk and the owner was set up with `incr`), anything else is
- * refused with property None */
+ * refused with property None. An owner with stall=0 / exit=0 does not
+ * answer a text request: it hangs, or exits (x11_drain closes it). */
 static void x11_answer(int ci, const xcb_selection_request_event_t *e, const struct x11_selown *so,
 		       int64_t deadline)
 {
@@ -630,6 +724,17 @@ static void x11_answer(int ci, const xcb_selection_request_event_t *e, const str
 	} else if (is_text >= 0) {
 		/* TEXT is answered as UTF8_STRING; the others as themselves */
 		xcb_atom_t type = is_text == 2 ? tl[2] : e->target;
+		bool xwm = !x11_ours(e->requestor);
+		struct x11_owner *ow = so->owner >= 0 ? &x11g.owners[so->owner] : NULL;
+		if (so->stall == 0 || so->exit == 0) {
+			if (so->exit == 0)
+				x11g.exit_mask |= 1u << ci;
+			else
+				x11g.sel_stalled++;
+			if (ow && xwm)
+				ow->unfinished++;
+			return;
+		}
 		if (so->incr && so->size > X11_INCR_CHUNK && x11g.nincr < X11_MAX_INCR) {
 			xcb_atom_t ia = x11_atom_q(ci, "INCR", deadline);
 			uint32_t len = so->size;
@@ -638,9 +743,12 @@ static void x11_answer(int ci, const xcb_selection_request_event_t *e, const str
 			xcb_change_property(c, XCB_PROP_MODE_REPLACE, e->requestor, prop, ia, 32, 1, &len);
 			x11g.incr[x11g.nincr++] = (struct x11_incr){
 				.conn = ci, .req = e->requestor, .prop = prop, .type = type,
-				.left = so->size};
+				.left = so->size, .size = so->size, .owner = so->owner, .xwm = xwm,
+				.chunks = so->stall >= 0 ? so->stall : so->exit, .exit = so->exit >= 0};
+			if (ow && xwm)
+				ow->unfinished++;
 		} else {
-			x11_sel_put(c, e->requestor, prop, type, 0, so->size);
+			x11_sel_put(c, e->requestor, prop, type, 0, so->size, so->owner, so->size);
 		}
 	} else {
 		ok = false;
@@ -670,11 +778,24 @@ static void x11_incr_next(int ci, const xcb_property_notify_event_t *e)
 			x11g.incr[i] = x11g.incr[--x11g.nincr];
 			return;
 		}
+		if (t->chunks == 0) {
+			/* stall= / exit=: no more chunks */
+			if (t->exit)
+				x11g.exit_mask |= 1u << ci;
+			else if (!t->stalled)
+				x11g.sel_stalled++;
+			t->stalled = true;
+			return;
+		}
+		if (t->chunks > 0)
+			t->chunks--;
 		uint32_t n = t->left < X11_INCR_CHUNK ? t->left : X11_INCR_CHUNK;
-		x11_sel_put(x11g.conn[ci].c, t->req, t->prop, t->type, t->off, n);
+		x11_sel_put(x11g.conn[ci].c, t->req, t->prop, t->type, t->off, n, t->owner, t->size);
 		t->off += n;
 		t->left -= n;
 		t->done = n == 0;
+		if (t->done && t->xwm && t->owner >= 0)
+			x11g.owners[t->owner].unfinished--;
 		x11g.answered = true;
 		return;
 	}
@@ -705,6 +826,12 @@ static void x11_serve(int ci, xcb_generic_event_t *ev, int64_t deadline)
 	} else if (t == XCB_SELECTION_CLEAR) {
 		xcb_selection_clear_event_t *e = (xcb_selection_clear_event_t *)ev;
 		x11_selown_drop(ci, e->owner, e->selection);
+		for (int i = 0; i < x11g.nowners; i++) {
+			struct x11_owner *o = &x11g.owners[i];
+			if (o->conn == ci && o->gen == x11g.conn[ci].gen && o->win == e->owner &&
+			    o->sel == e->selection)
+				o->owned = false;
+		}
 	} else if (t == XCB_PROPERTY_NOTIFY) {
 		xcb_property_notify_event_t *e = (xcb_property_notify_event_t *)ev;
 		if (e->state == XCB_PROPERTY_DELETE && x11g.nincr)
@@ -736,7 +863,7 @@ static void x11_record(int ci, xcb_generic_event_t *ev, int64_t deadline)
 	x11_count(k);
 	if (x11g.log_mask & (1u << ci))
 		x11_log_event(ci, ev, k, deadline);
-	if (x11g.nselown || x11g.nincr)
+	if (x11g.nselown || x11g.nincr || x11g.nowners)
 		x11_serve(ci, ev, deadline);
 }
 
@@ -747,6 +874,13 @@ static void x11_drain(int ci, int64_t deadline)
 	while ((ev = xcb_poll_for_event(c->c))) {
 		x11_record(ci, ev, deadline);
 		free(ev);
+	}
+	if (x11g.exit_mask & (1u << ci)) {
+		/* exit=: the owner exits (its connection closes) */
+		x11g.exit_mask &= ~(1u << ci);
+		x11g.sel_exited++;
+		x11_free_conn(ci);
+		return;
 	}
 	if (x11g.answered && !c->dead) {
 		xcb_flush(c->c);
@@ -1106,6 +1240,76 @@ static enum x11_result x11_sent(int ci, const char **why)
 	return X11_OK;
 }
 
+/* ---- data transfer checks (`xfercheck`) ---- */
+
+/* a reply on a connection of our own, by the deadline (NULL: none) */
+static void *x11_reply_by(xcb_connection_t *c, unsigned int seq, int64_t deadline)
+{
+	xcb_flush(c);
+	for (;;) {
+		void *r = NULL;
+		xcb_generic_error_t *err = NULL;
+		if (xcb_poll_for_reply(c, seq, &r, &err)) {
+			free(err);
+			return r;
+		}
+		int64_t rem = deadline - x11_now_ms();
+		if (rem <= 0 || xcb_connection_has_error(c))
+			return NULL;
+		struct pollfd pfd = {.fd = xcb_get_file_descriptor(c), .events = POLLIN};
+		poll(&pfd, 1, rem > 50 ? 50 : (int)rem);
+	}
+}
+
+/* the root's children that are 10x10 at 0,0: the window manager's
+ * selection windows and wlroots' windows of transfers from X11 owners
+ * (xwm_selection_transfer_init), as `xwininfo -root -children` shows
+ * them; -1 if the X server can't be asked by the deadline */
+int x11_xfer_windows(int64_t deadline)
+{
+	const char *d = getenv("WLFZ_DISPLAY");
+	if (!d || !*d)
+		return -1;
+	int screen = 0, n = -1;
+	xcb_connection_t *c = xcb_connect(d, &screen);
+	if (!c || xcb_connection_has_error(c))
+		goto out;
+	xcb_screen_iterator_t it = xcb_setup_roots_iterator(xcb_get_setup(c));
+	for (int i = 0; i < screen && it.rem; i++)
+		xcb_screen_next(&it);
+	if (!it.rem)
+		goto out;
+	xcb_query_tree_reply_t *tr = x11_reply_by(c, xcb_query_tree(c, it.data->root).sequence,
+						  deadline);
+	if (!tr)
+		goto out;
+	int nk = xcb_query_tree_children_length(tr);
+	xcb_window_t *kids = xcb_query_tree_children(tr);
+	unsigned int *seq = malloc(sizeof *seq * (nk ? nk : 1));
+	if (seq) {
+		for (int i = 0; i < nk; i++)
+			seq[i] = xcb_get_geometry(c, kids[i]).sequence;
+		n = 0;
+		for (int i = 0; i < nk; i++) {
+			xcb_get_geometry_reply_t *g = x11_reply_by(c, seq[i], deadline);
+			/* gone since the query: not counted; no answer: unknown */
+			if (!g && x11_now_ms() >= deadline) {
+				n = -1;
+				break;
+			}
+			if (g && g->x == 0 && g->y == 0 && g->width == 10 && g->height == 10)
+				n++;
+			free(g);
+		}
+		free(seq);
+	}
+	free(tr);
+out:
+	if (c)
+		xcb_disconnect(c);
+	return n;
+}
+
 /* ---- sub-commands ---- */
 
 static enum x11_result x11_connect(int ci, int64_t deadline, const char **why)
@@ -1176,6 +1380,8 @@ static enum x11_result x11_connect(int ci, int64_t deadline, const char **why)
 	}
 	if (rc == -2)
 		x11g.no_wm_mask |= 1u << ci;
+	if (x11g.xcheck && x11g.xwin_base == -2 && rc == 0)
+		x11g.xwin_base = x11_xfer_windows(deadline);
 	return X11_OK;
 }
 
@@ -2046,9 +2252,9 @@ enum x11_result x11_exec(const char *cmd, size_t len, int64_t deadline, const ch
 	if (x11_is(op, "ungrab") || x11_is(op, "select") || x11_is(op, "warp") || x11_is(op, "log"))
 		return x11_conn_op(op, t, n, deadline, why);
 	if (x11_is(op, "selown")) {
-		/* selown X SELECTION WIN|none [data=N] [incr] */
+		/* selown X SELECTION WIN|none [data=N] [incr] [stall=K|exit=K] */
 		xcb_atom_t sel;
-		int64_t size = -1;
+		int64_t size = -1, stall = -1, ex = -1;
 		bool incr = false;
 		struct x11_tok r;
 		for (int i = 4; i < n; i++) {
@@ -2059,10 +2265,16 @@ enum x11_result x11_exec(const char *cmd, size_t len, int64_t deadline, const ch
 				incr = true;
 				continue;
 			}
+			if (x11_prefix(&t[i], "stall=", &r) && stall < 0 && ex < 0 &&
+			    x11_num(&r, 0, X11_SEL_STOP_MAX, &stall))
+				continue;
+			if (x11_prefix(&t[i], "exit=", &r) && stall < 0 && ex < 0 &&
+			    x11_num(&r, 0, X11_SEL_STOP_MAX, &ex))
+				continue;
 			n = -1;
 			break;
 		}
-		if (n < 4 || (incr && size < 0)) {
+		if (n < 4 || ((incr || stall >= 0 || ex >= 0) && size < 0)) {
 			*why = "x11_syntax";
 			return X11_SKIPPED;
 		}
@@ -2073,9 +2285,24 @@ enum x11_result x11_exec(const char *cmd, size_t len, int64_t deadline, const ch
 			return x11_fail(rc, why);
 		/* data=N: this connection answers requests for SEL on WIN */
 		x11_selown_drop(ci, XCB_WINDOW_NONE, sel);
+		int owner = -1;
+		if (x11g.xcheck) {
+			/* whoever owned SEL doesn't now */
+			for (int i = 0; i < x11g.nowners; i++)
+				if (x11g.owners[i].sel == sel)
+					x11g.owners[i].owned = false;
+			if (w != XCB_WINDOW_NONE && x11g.nowners < X11_MAX_OWNERS) {
+				owner = x11g.nowners++;
+				x11g.owners[owner] = (struct x11_owner){
+					.conn = ci, .gen = x11g.conn[ci].gen, .win = w, .sel = sel,
+					.size = (uint32_t)(size > 0 ? size : 0), .data = size >= 0,
+					.stops = stall >= 0 || ex >= 0, .owned = true};
+			}
+		}
 		if (size >= 0 && w != XCB_WINDOW_NONE && x11g.nselown < X11_MAX_SELOWN)
 			x11g.selown[x11g.nselown++] = (struct x11_selown){
-				.conn = ci, .win = w, .sel = sel, .size = (uint32_t)size, .incr = incr};
+				.conn = ci, .win = w, .sel = sel, .size = (uint32_t)size, .incr = incr,
+				.stall = (int)stall, .exit = (int)ex, .owner = owner};
 		xcb_set_selection_owner(x11g.conn[ci].c, w, sel, XCB_CURRENT_TIME);
 		return x11_sent(ci, why);
 	}
@@ -2093,8 +2320,10 @@ enum x11_result x11_exec(const char *cmd, size_t len, int64_t deadline, const ch
 			xcb_map_window(c, w);
 		else if (x11_is(op, "unmap"))
 			xcb_unmap_window(c, w);
-		else
+		else {
 			xcb_destroy_window(c, w);
+			x11_owners_gone(ci, w);
+		}
 		return x11_sent(ci, why);
 	}
 	if (x11_is(op, "attr")) {
@@ -2209,6 +2438,91 @@ bool x11_used(void)
 	return x11g.used;
 }
 
+void x11_xfer_enable(void)
+{
+	x11g.xcheck = true;
+	x11g.xwin_base = -2;
+}
+
+/* read and serve the events of every live connection, without waiting:
+ * owners keep answering while the program's readers drain */
+void x11_xfer_pump(int64_t deadline)
+{
+	for (int ci = 0; ci < X11_MAX_CONN; ci++)
+		if (x11g.conn[ci].used && !x11g.conn[ci].dead)
+			x11_drain(ci, deadline);
+}
+
+bool x11_xfer_owner(int id, bool *intact, int64_t *gone_ms)
+{
+	if (id < 0 || id >= x11g.nowners)
+		return false;
+	const struct x11_owner *o = &x11g.owners[id];
+	/* it answers in full, owns the selection, its connection and windows
+	 * are as they were, and the X server and its WM were not killed */
+	*intact = o->data && !o->stops && o->owned && !o->gone && !o->disturbed &&
+		  !x11g.kill_server && !x11g.kill_wm && !x11g.kill_client;
+	*gone_ms = o->gone && o->gone_owned ? o->gone_ms : -1;
+	return true;
+}
+
+int64_t x11_xfer_all_gone(void)
+{
+	/* when every owner is gone and none had been replaced with a request
+	 * of the WM unfinished (a reader may still wait for that one): the
+	 * newest time one went away owning the selection, else -1. An owner
+	 * may also go before it reads the WM's request. */
+	int64_t last = -1;
+	for (int i = 0; i < x11g.nowners; i++) {
+		const struct x11_owner *o = &x11g.owners[i];
+		if (!o->gone || (!o->gone_owned && o->unfinished))
+			return -1;
+		if (o->gone_owned && o->gone_ms > last)
+			last = o->gone_ms;
+	}
+	return last;
+}
+
+bool x11_xfer_orphaned(void)
+{
+	/* an owner lost the selection (it gave it up, or another client took
+	 * it) with a request of the WM it had not finished: nothing in the X
+	 * protocol ends that request */
+	for (int i = 0; i < x11g.nowners; i++) {
+		const struct x11_owner *o = &x11g.owners[i];
+		if (!o->gone_owned && o->unfinished && (!o->owned || o->gone))
+			return true;
+	}
+	return false;
+}
+
+bool x11_xfer_server_changed(void)
+{
+	return x11g.kill_server || x11g.kill_wm;
+}
+
+int x11_xfer_base(void)
+{
+	return x11g.xwin_base;
+}
+
+void x11_xfer_displace(const char *sel)
+{
+	/* a Wayland client set the selection: the WM takes it on the X side */
+	if (!x11g.xcheck)
+		return;
+	for (int i = 0; i < x11g.nowners; i++) {
+		struct x11_owner *o = &x11g.owners[i];
+		int ci = o->conn;
+		if (o->gone || !x11g.conn[ci].used || x11g.conn[ci].dead)
+			continue;
+		char a[40];
+		x11_atom_name(ci, o->sel, x11_now_ms() + 200, a, sizeof a);
+		if (!strcmp(a, sel))
+			o->owned = false;
+	}
+}
+
 void x11_result_json(char *buf, size_t size)
 {
 	size_t o = 0;
@@ -2246,10 +2560,16 @@ void x11_result_json(char *buf, size_t size)
 			first = false;
 		}
 	X11_PUT("]");
-	/* only for programs whose selection owners answered */
-	if (x11g.sel_answered || x11g.sel_refused)
-		X11_PUT(", \"sel\": {\"answered\": %u, \"refused\": %u, \"bytes\": %llu}",
+	/* only for programs whose selection owners answered (stalled and
+	 * exited only for those with stall= / exit= owners that stopped) */
+	if (x11g.sel_answered || x11g.sel_refused || x11g.sel_stalled || x11g.sel_exited) {
+		X11_PUT(", \"sel\": {\"answered\": %u, \"refused\": %u, \"bytes\": %llu",
 			x11g.sel_answered, x11g.sel_refused, (unsigned long long)x11g.sel_bytes);
+		if (x11g.sel_stalled || x11g.sel_exited)
+			X11_PUT(", \"stalled\": %u, \"exited\": %u", x11g.sel_stalled,
+				x11g.sel_exited);
+		X11_PUT("}");
+	}
 	/* only for programs that used killserver / killwm / killclient */
 	if (x11g.kill_server || x11g.kill_wm || x11g.kill_young || x11g.kill_client)
 		X11_PUT(", \"kill\": {\"server\": %u, \"wm\": %u, \"young\": %u, \"back\": %u, "

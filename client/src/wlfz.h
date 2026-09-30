@@ -27,6 +27,7 @@ enum exit_code {
 enum op_kind {
 	OP_CONNECT, OP_DISCONNECT, OP_BIND, OP_REQ, OP_RAWREQ, OP_RAW,
 	OP_ROUNDTRIP, OP_DISPATCH, OP_CTL, OP_WAIT, OP_X11, OP_NAME, OP_SENDSIZE,
+	OP_DRAIN, OP_XFERCHECK,
 };
 
 /* token prefix */
@@ -45,7 +46,7 @@ enum val_src {
 
 enum fd_kind {
 	FD_SHM, FD_SHM_RO, FD_KEYMAP, FD_DEVNULL, FD_PIPE_R, FD_PIPE_W, FD_CLOSED,
-	FD_LISTEN_SOCK,
+	FD_LISTEN_SOCK, FD_PIPE_W_SLOW,
 };
 
 struct arg {
