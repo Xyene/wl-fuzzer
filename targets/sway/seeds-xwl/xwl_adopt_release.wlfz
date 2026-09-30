@@ -1,0 +1,42 @@
+# wlfz v1
+# xwl/adopt_release: a client's managed window adopted into another client's window (tabbed, a Qt container) and released back to the root and mapped; then adopted again into its save-set and the embedder's connection closes, which puts it back on the root, mapped
+x11 connect x0
+x11 create x0 e0 root 0 0 640 480
+x11 prop e0 _NET_WM_NAME UTF8_STRING 8 s:"wlfz-embedder"
+x11 map e0
+x11 connect x1
+x11 create x1 c0 root 0 0 300 200
+x11 prop c0 _NET_WM_NAME UTF8_STRING 8 s:"wlfz-adopted"
+x11 map c0
+x11 sync x0
+x11 sync x1
+wait 50
+x11 sync x1
+ctl "[title=^wlfz-adopted$] mark --add a1"
+x11 reparent c0 e0 0 20 by=x0
+x11 sync x0
+x11 configure c0 w=640 h=460
+x11 sync x0
+x11 sync x1
+wait 50
+x11 sync x1
+ctl "[title=^wlfz-adopted$] mark --add a2"
+x11 getprop c0 WM_STATE
+x11 reparent c0 root 100 100 by=x0
+x11 sync x0
+x11 map c0
+x11 sync x1
+wait 50
+x11 sync x1
+ctl "[title=^wlfz-adopted$] mark --add a3"
+x11 getprop c0 WM_STATE
+x11 reparent c0 e0 0 20 by=x0 save
+x11 sync x0
+x11 sync x1
+wait 50
+x11 disconnect x0
+x11 sync x1
+wait 100
+x11 sync x1
+ctl "[title=^wlfz-adopted$] mark --add a4"
+x11 getprop c0 WM_STATE

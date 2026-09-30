@@ -505,6 +505,19 @@ Off by default. It is on for `*-xwl` builds (`build.json` has
   - `stats.json` counts kills done (`x11_kills`), skipped as too young
     (`x11_kills_young`), servers back within the op (`x11_kills_back`)
     and client kills (`x11_kills_client`).
+- `--x11-struct` (off by default; without it the generated x11 ops are
+  the same as before it existed) adds window-structure sequences of real
+  X clients, where window manager bugs tend to be: WM_NORMAL_HINTS
+  (terminal cells, fixed-size dialogs, minimum and maximum sizes,
+  aspect) and ConfigureRequests in and out of them, before and after
+  map; storms of ConfigureRequests around unmap/map; override-redirect
+  changes (`x11 attr W or=0|1`) followed by a remap or a configure;
+  reparenting of one client's window into another's (`x11 reparent ...
+  by=X [save]`: tabbed, Qt containers, `xterm -into`) and back to the
+  root, or the embedder dying with it in its save-set; and XEmbed tray
+  icons docking in a client that owns `_NET_SYSTEM_TRAY_S0`, then
+  withdrawn, destroyed, or back on the root when the tray goes. Seeds:
+  `seeds-xwl/xwl_tray_dock`, `xwl_adopt_release`, `xwl_or_flip`.
 - `sweeps/gen_sweep.py --x11` adds X states (an override-redirect window
   holding the keyboard over a layout or on an empty workspace, a menu, a
   managed X window, a locked session over a grabbing window) and X

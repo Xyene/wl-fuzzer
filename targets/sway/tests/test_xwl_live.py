@@ -106,6 +106,26 @@ EXPECT = {
     "xwl_killclient": dict(
         fail={"k2"}, dead={"x1"},
         reads={"w2.WM_STATE": wm_state_normal}),
+    # the docked icon is not managed (no WM_STATE); once the tray's
+    # connection closes, its save-set puts the icon on the root, mapped,
+    # and it is managed
+    "xwl_tray_dock": dict(
+        fail={"t2"},
+        reads={"i0.WM_STATE": lambda v: v == "none",
+               "i0.WM_STATE.2": wm_state_normal}),
+    # adopted: withdrawn; released and mapped: managed; back from the
+    # embedder's save-set: managed
+    "xwl_adopt_release": dict(
+        fail={"a2"},
+        reads={"c0.WM_STATE": lambda v: v.split(",")[0] == "0",
+               "c0.WM_STATE.2": wm_state_normal,
+               "c0.WM_STATE.3": wm_state_normal}),
+    # override-redirect while mapped again: not managed, at its own
+    # geometry; back to managed; override-redirect again
+    "xwl_or_flip": dict(
+        fail={"f2", "f4"},
+        reads={"w0.geometry": lambda v: v == "100,100,200,150",
+               "w0.WM_STATE": wm_state_normal}),
 }
 
 

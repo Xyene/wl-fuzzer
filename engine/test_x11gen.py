@@ -280,6 +280,122 @@ check("gen_input_kill_off_unchanged",
       hashlib.sha256("\x00".join(texts).encode()).hexdigest()[:16] == "b7d3c714984457b7")
 check("kill_p_low", 0 < KILL_P <= 0.1)
 
+# structure=True: the sequences appear and parse; where the generator
+# inserts one, each op names a live connection and live windows
+from x11gen import STRUCT_P, STRUCT_WAIT_MS  # noqa: E402
+
+
+def refs_ok(prog, at, n):
+    for i in range(at, at + n):
+        l = prog.lines[i]
+        if l.kind != "x11":
+            continue
+        f = l.fields
+        st = XState.of(prog, upto=i, track=True)
+        live = set(st.live())
+        op = f[0]
+        if op == "create" and f[3] in st.io:
+            return False
+        if op == "reparent" and f[2] in st._below(f[1]) | {f[1]}:
+            return False
+        if op in ("connect", "disconnect"):
+            # disconnect also reaps a killed client's connection
+            continue
+        if op in ("sync", "msg", "selown", "killclient") and f[1] not in st.conns:
+            return False
+        if op == "create" and (f[1] not in st.conns or f[3] not in live | {"root"}):
+            return False
+        if op in ("map", "unmap", "destroy", "configure", "attr", "prop", "getprop",
+                  "getgeom") and f[1] not in live:
+            return False
+        if op == "reparent":
+            by = [x[3:] for x in f[5:] if x.startswith("by=")]
+            if f[1] not in live or f[2] not in live | {"root"} or \
+                    (by and by[0] not in st.conns):
+                return False
+        if op == "killclient" and f[2] not in live:
+            return False
+    return True
+
+
+gs = X11Gen(weight=6, input=True, kill=True, structure=True)
+ok_parse = ok_refs = True
+used = set()
+n = 0
+for seed in range(400):
+    rng = random.Random(seed)
+    prog = Program.parse("# wlfz v1\nconnect c0\n")
+    for _ in range(rng.choice([0, 3, 25])):
+        X11Gen(weight=6, input=True).mutate(prog, rng)
+    before = len(prog.lines)
+    old = [(l.kind, l.fields) for l in prog.lines]
+    x11gen.KILL_P, x11gen.KILLCLIENT_P, x11gen.STRUCT_P = 0.0, 0.0, 1.0
+    try:
+        gs.mutate(prog, rng)
+    finally:
+        x11gen.KILL_P, x11gen.KILLCLIENT_P, x11gen.STRUCT_P = KILL_P, KILLCLIENT_P, STRUCT_P
+    k = len(prog.lines) - before
+    if k <= 0:
+        continue
+    n += 1
+    new = [(l.kind, l.fields) for l in prog.lines]
+    at = next((i for i in range(before) if old[i] != new[i]), before)
+    ok_refs &= refs_ok(prog, at, k)
+    for l in prog.lines[at:at + k]:
+        if l.kind == "x11":
+            used.add(l.fields[0])
+            used.update(x for x in l.fields if x in ("save", "or=0", "or=1", "MANAGER",
+                                                     "_NET_SYSTEM_TRAY_OPCODE", "_XEMBED",
+                                                     "WM_NORMAL_HINTS"))
+            used.update("by" for x in l.fields if x.startswith("by="))
+    try:
+        Program.parse(prog.serialize(), strict=True)
+    except Exception:
+        ok_parse = False
+check("gen_struct_inserted", n > 350)
+check("gen_struct_parses", ok_parse)
+check("gen_struct_refs", ok_refs)
+check("gen_struct_ops", {"attr", "or=0", "or=1", "reparent", "by", "save", "MANAGER",
+                         "_NET_SYSTEM_TRAY_OPCODE", "_XEMBED", "WM_NORMAL_HINTS", "configure",
+                         "killclient", "selown", "unmap"} <= used)
+check("struct_p_low", 0 < STRUCT_P <= 0.3)
+# waits: once a program has STRUCT_WAIT_MS of them, sequences add none
+ok_wait = True
+for seed in range(200):
+    rng = random.Random(seed)
+    prog = Program.parse("# wlfz v1\nconnect c0\nwait %d\n" % STRUCT_WAIT_MS)
+    x11gen.STRUCT_P = 1.0
+    try:
+        for _ in range(5):
+            X11Gen(weight=6, structure=True).mutate(prog, rng)
+    finally:
+        x11gen.STRUCT_P = STRUCT_P
+    ok_wait &= sum(1 for l in prog.lines if l.kind == "wait") == 1
+check("gen_struct_wait_budget", ok_wait)
+st = XState.of(Program.parse("# wlfz v1\nx11 connect x0\nx11 create x0 a root 0 0 9 9 or\n"
+                             "x11 create x0 b root 0 0 9 9\nx11 attr a or=0\n"
+                             "x11 attr b or=1\n"))
+check("xstate_ovr", st.ovr == {"b"})
+# track=True: reparenting, cascades and save-sets
+st = XState.of(Program.parse(
+    "# wlfz v1\nx11 connect x0\nx11 connect x1\nx11 create x0 e root 0 0 9 9\n"
+    "x11 create x1 c root 0 0 9 9\nx11 create x1 d root 0 0 9 9\n"
+    "x11 create x1 k e 0 0 9 9\nx11 reparent c e 0 0 by=x0 save\n"
+    "x11 reparent d e 0 0 by=x0\n"), track=True)
+check("xstate_track_reparent", st.live(toplevel=True) == ["e"])
+p = Program.parse("# wlfz v1\nx11 connect x0\nx11 connect x1\nx11 create x0 e root 0 0 9 9\n"
+                  "x11 create x1 c root 0 0 9 9\nx11 create x1 d root 0 0 9 9\n"
+                  "x11 create x1 k e 0 0 9 9\nx11 reparent c e 0 0 by=x0 save\n"
+                  "x11 reparent d e 0 0 by=x0\nx11 disconnect x0\n")
+st = XState.of(p, track=True)
+check("xstate_track_saveset", st.conns == ["x1"] and st.live() == ["c"] and
+      st.live(toplevel=True) == ["c"])
+st = XState.of(p, track=False)
+check("xstate_untracked", st.live() == ["c", "d", "k"])
+p = Program.parse("# wlfz v1\nx11 attr a or=1\n")
+gs.reroll(random.Random(1), p, 1)
+check("reroll_attr", p.lines[1].fields == ["attr", "a", "or=0"])
+
 # the seeds parse
 sd = os.path.join(HERE, "..", "targets", "sway", "seeds-xwl")
 if os.path.isdir(sd):
