@@ -33,7 +33,9 @@ an X11-enabled wlfz-client, and /usr/bin/Xwayland):
       (programs with `xfercheck`, on an -input build) on one sway: the
       client checks its transfers and reports no fault; with --buggy (a
       build without the fixes for the faults the seeds show), exactly the
-      faults of each seed's `# xfer-buggy:` line
+      faults of each seed's `# xfer-buggy:` line. `# xfer-skipped: WHY`:
+      the checks are skipped for that reason; `# xfer-pipes: N`: N
+      receive pipes are followed
 
 WLFZ_SWAY_XWAYLAND=1 turns Xwayland on for builds that are not *-xwl.
 Exit 0 when every check passes.
@@ -520,18 +522,24 @@ def cmd_xfer(a):
         env = dict(os.environ)
         env.update(inst.env())
         for s in seeds:
-            want = set()
+            want, skip, pipes = set(), None, None
             for ln in open(s):
                 if ln.startswith("# xfer-buggy:") and a.buggy:
                     want = set(ln.split(":", 1)[1].split())
+                elif ln.startswith("# xfer-skipped:"):
+                    skip = ln.split(":", 1)[1].strip()
+                elif ln.startswith("# xfer-pipes:"):
+                    pipes = int(ln.split(":", 1)[1])
             rc, r = run_client(env, spec.client, s, out)
             x = r.get("xfer") or {}
             errs = []
             if rc != 0 or r.get("parse_error") or r.get("timeout"):
                 errs.append("client rc %d parse_error %r timeout %r"
                             % (rc, r.get("parse_error"), r.get("timeout")))
-            if not x or x.get("skipped"):
-                errs.append("not checked: %s" % json.dumps(x))
+            if not x or x.get("skipped") != skip:
+                errs.append("skipped %r, want %r" % (x.get("skipped"), skip))
+            if pipes is not None and x.get("pipes") != pipes:
+                errs.append("%s receive pipes followed, want %d" % (x.get("pipes"), pipes))
             if set(x.get("faults", [])) != want:
                 errs.append("faults %s, want %s" % (x.get("faults"), sorted(want)))
             if inst.status() is not None:

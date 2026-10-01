@@ -112,13 +112,13 @@ Additions (all backwards compatible):
   transfer windows, at the first `x11 connect` and at the end; -1: not
   counted). The faults:
   - `short`: a reader got EOF before all of its owner's text, while
-    that owner still owned the selection and answered in full (no
-    `stall=`/`exit=`, not gone, its selection not taken by another);
-  - `noeof`: a reader had no EOF 1 s after its owner went away (its
-    connection closed, or its window destroyed, while owning the
-    selection); a reader that got nothing counts only once every owner
-    of the program is gone, and none was replaced while the compositor
-    still waited for its answer;
+    that owner still owned the selection (as the X server says) and
+    answered in full (no `stall=`/`exit=`, not gone, no window of its
+    connection destroyed);
+  - `noeof`: a reader had no EOF 1 s after its owner's connection
+    closed while it owned the selection; a reader that got nothing
+    counts only once every owner of the program is gone, and none lost
+    the selection while the compositor still waited for its answer;
   - `fd_leak_recv`, `fd_leak_send`: once the program's connections
     were closed, the compositor (the peer of the Wayland socket) still
     had one of their receive pipes, or of their sources' send pipes,
@@ -126,10 +126,12 @@ Additions (all backwards compatible):
   - `xwin_leak`: the X server then had more 10x10 transfer windows than
     at the start (not checked after `killserver` or `killwm`).
   A program that ran for more than 3.5 s, or timed out, is not checked
-  (`skipped` in `xfer`), nor, for `fd_leak_*` and `xwin_leak`, one where
-  an owner lost the selection (gave it up, or another client took it)
-  without finishing a request of the compositor's (`orphaned`): nothing
-  in the X protocol ends such a request.
+  (`skipped` in `xfer`), nor one with more pipes or owners (16 `selown`
+  to windows) than the checks follow (`full`), nor, for `fd_leak_*` and
+  `xwin_leak`, one where an owner lost the selection (gave it up,
+  another client took it, or its window was destroyed while its client
+  lived on) without finishing a request of the compositor's
+  (`orphaned`): nothing in the X protocol ends such a request.
 - **`wl_fixes`** (`protocols/fallback-wl-fixes.xml`, for system
   wayland.xml files older than 1.24): `destroy_registry` also destroys
   the client's proxy of that registry, so a later `bind` on it is

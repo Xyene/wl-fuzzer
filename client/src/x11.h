@@ -55,6 +55,10 @@ bool x11_xfer_server_changed(void);
  * unfinished (then no transfer check after the program: that request
  * may never end) */
 bool x11_xfer_orphaned(void);
+/* more owners than the checks follow (then no checks) */
+bool x11_xfer_full(void);
+/* re-read from the X server which owners still own their selection */
+void x11_xfer_refresh(int64_t deadline_ms);
 /* transfer-sized windows: at the first connect (-2 none yet, -1 failed),
  * and counted now on a fresh connection (-1 failed) */
 int x11_xfer_base(void);
