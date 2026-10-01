@@ -73,7 +73,7 @@ def verify(lines, free, xfree):
         if ln.kind in ("connect", "disconnect", "roundtrip", "dispatch", "sendsize", "bind"):
             if f[0] not in free:
                 probs.append("client %s not free" % f[0])
-        if ln.kind == "bind" and f[2] not in GL:
+        if ln.kind == "bind" and f[2].split("@")[0] not in GL:
             probs.append("global %s" % f[2])
         if ln.kind == "x11":
             for t in f[1:3]:
@@ -106,13 +106,23 @@ def main():
           sorted(k for k, _ in ProtoGen(2, GL, None, True).kinds()) == ["fixes", "secctx"])
     check("no X11: no X11 kinds",
           not {"xsel", "xdnd"} & {k for k, _ in ProtoGen(2, GL, INPUT, False).kinds()})
-    for kind in kinds:
+    gx = ProtoGen(weight=2, globals=GL, input=INPUT, x11=True, xfer=True, kill=True)
+    xkinds = [k for k, _ in gx.kinds()]
+    check("xfer: its kinds too", sorted(xkinds) == sorted(
+        k[0] for k in protogen.KINDS + protogen.XFER_KINDS), xkinds)
+    check("xfer: xseat needs two X connections",
+          "xseat" not in {k for k, _ in gx.kinds(4, 1)} and "xfer" in {k for k, _ in gx.kinds(4, 1)})
+    check("xfer without X11: none of its kinds",
+          not {k[0] for k in protogen.XFER_KINDS} &
+          {k for k, _ in ProtoGen(2, GL, INPUT, False, xfer=True).kinds()})
+    for kind in xkinds:
+        gen = gx if kind in {k[0] for k in protogen.XFER_KINDS} else g
         bad = []
         sizes = []
         for seed in range(150):
             rng = random.Random(seed)
             free = ["c1", "c2", "c3"]
-            lines = g.snippet(rng, kind, "p0_", free, ["x2", "x3"])
+            lines = gen.snippet(rng, kind, "p0_", free, ["x2", "x3"])
             sizes.append(len(lines))
             p = verify(lines, free, ["x2", "x3"])
             if p:
@@ -123,6 +133,23 @@ def main():
     base = Program.parse(
         "# wlfz v1\nconnect c0\nbind c0 comp wl_compositor 6\n"
         "req comp.create_surface new:p0_s\nroundtrip c0\nx11 connect x0\n")
+    for gen in (g, gx):
+        m_proto_fresh(gen, base)
+    # weight 0 changes no draws
+    a = Mutator(MODEL, rng=random.Random(7))
+    b = Mutator(MODEL, rng=random.Random(7), proto=ProtoGen(0, GL, INPUT, True))
+    pa, pb = base.copy(), base.copy()
+    for _ in range(30):
+        pa = a.mutate(pa)
+        pb = b.mutate(pb)
+    check("weight 0 draws what no generator draws", pa.serialize() == pb.serialize())
+    model_name_checks()
+    print("%d passed, %d failed" % (PASS, FAIL))
+    return 1 if FAIL else 0
+
+
+def m_proto_fresh(g, base):
+    tag = " (xfer)" if g.xfer else ""
     mut = Mutator(MODEL, rng=random.Random(1), proto=g)
     for i in range(60):
         prog = base.copy()
@@ -143,15 +170,10 @@ def main():
             break
         analyze(prog, MODEL)
     else:
-        check("m_proto: 60 insertions with fresh clients and names, nothing dangling", True)
-    # weight 0 changes no draws
-    a = Mutator(MODEL, rng=random.Random(7))
-    b = Mutator(MODEL, rng=random.Random(7), proto=ProtoGen(0, GL, INPUT, True))
-    pa, pb = base.copy(), base.copy()
-    for _ in range(30):
-        pa = a.mutate(pa)
-        pb = b.mutate(pb)
-    check("weight 0 draws what no generator draws", pa.serialize() == pb.serialize())
+        check("m_proto: 60 insertions with fresh clients and names, nothing dangling" + tag, True)
+
+
+def model_name_checks():
     # the model learns names given by `name`
     prog = Program.parse(
         "# wlfz v1\nconnect c0\nbind c0 seat wl_seat 9\nbind c0 ddm wl_data_device_manager 3\n"
@@ -177,8 +199,6 @@ def main():
         "# wlfz v1\nconnect c0\nname off o:$ev:gone.enter.4\nreq off.destroy\nroundtrip c0\n")
     check("prune_dangling drops a name without its host and its users",
           prune_dangling(prog, MODEL) == 2 and [l.kind for l in prog.lines if l.is_op] == ["connect", "roundtrip"])
-    print("%d passed, %d failed" % (PASS, FAIL))
-    return 1 if FAIL else 0
 
 
 if __name__ == "__main__":

@@ -18,6 +18,9 @@ tool_down        TOOL                    synth tablet TOOL down
 tool_up          TOOL                    synth tablet TOOL up
 tool_out         TOOL                    synth tablet TOOL out
 remove           DEV                     synth remove DEV
+ptr2_click       POS                     synth ptr2 click BTN_LEFT POS
+seat_attach      SEAT DEV                seat SEAT attach 0:0:wlfz_synth_DEV
+                                         (DEV kbd_0, ptr_1, ...)
 
 POS is ("focused", REGION), ("view", N, REGION) or ("output", N), as
 @focused:REGION, @view:N:REGION and @output:N:center.
@@ -59,4 +62,8 @@ def cmd(action, *a):
         return "synth tablet %s move %s" % (a[0], _pos(a[1]))
     if action in ("tool_down", "tool_up", "tool_out"):
         return "synth tablet %s %s" % (a[0], action[5:])
+    if action == "ptr2_click":
+        return "synth ptr2 click BTN_LEFT %s" % _pos(a[0])
+    if action == "seat_attach":
+        return "seat %s attach 0:0:wlfz_synth_%s" % (a[0], a[1])
     raise ValueError("unknown proto input action %r" % action)
