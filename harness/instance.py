@@ -49,6 +49,16 @@ class StartError(RuntimeError):
     pass
 
 
+class BootCrash(StartError):
+    """The compositor crashed (sanitizer, assert, signal) before becoming ready."""
+
+    def __init__(self, msg, status, config="", log_tail=""):
+        super().__init__(msg)
+        self.status = status
+        self.config = config
+        self.log_tail = log_tail
+
+
 def _tgkill(pid, tid, sig):
     """Signal one thread (the main thread has tid == pid); a process-wide
     kill() may land on a worker thread and give a useless stack."""
@@ -236,9 +246,20 @@ class Instance:
         if not cenv or self.proc.poll() is not None:
             st = self.status() if self.proc.poll() is not None else None
             tail = self._read_log_tail()
+            cfg = ""
+            cfg_path = os.path.join(self.dir, "config") if self.dir else ""
+            if cfg_path and os.path.exists(cfg_path):
+                try:
+                    with open(cfg_path, encoding="utf-8", errors="replace") as f:
+                        cfg = f.read()
+                except OSError:
+                    pass
             self.stop()
-            raise StartError("%s failed to start: %s\n%s" % (
-                self.name, st["summary"] if st else "timeout", tail[-4000:]))
+            msg = "%s failed to start: %s\n%s" % (
+                self.name, st["summary"] if st else "timeout", tail[-4000:])
+            if st and st.get("kind") in ("asan", "ubsan", "assert", "signal"):
+                raise BootCrash(msg, status=st, config=cfg, log_tail=tail)
+            raise StartError(msg)
         self.startup_s = time.monotonic() - self.start_time
         self._env = dict(cenv)
         return self

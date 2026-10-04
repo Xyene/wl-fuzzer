@@ -51,11 +51,13 @@ import backend as backend_mod
 from reqstats import ReqStats, merge as rq_merge, atomic_json
 import targets
 from harness.targetspec import TargetSpec
+from harness.instance import BootCrash
 from harness.classify import hang_stack_sig
 from harness.checkpoint import client_violations
 
 PROTOCOLS = os.path.join(REPO, "client", "build", "protocols.json")
 REPRO_PY = os.path.join(REPO, "harness", "repro.py")
+LAUNCH_PY = os.path.join(REPO, "harness", "launch.py")
 SEEDS = os.path.join(REPO, "seeds")
 MEM_WARN_BYTES = 1 * 1024 * 1024 * 1024
 HARD_MAX_WORKERS = 16
@@ -63,6 +65,7 @@ PERIODIC_S = 30.0          # hits.json / reqstats.json / ubsan hit flush cadence
 STATE_BITS = 1 << 23       # --state-feedback: seen-state bitmap size (1 MiB)
 STATE_LOG_MAX = 5000       # new state features logged per worker (states.txt)
 FLAKY_MISSES = 3           # re-runs a new bucket bit may miss before it is retired
+BOOT_CRASH_MAX = 5         # consecutive boot crashes before a worker gives up
 CORPUS_SCAN_S = 5.0        # corpus dir rescans (other workers' finds), at most every
 RECENT_SHARE = 0.3         # parents picked from the newest corpus programs ...
 RECENT_MIN = 64            # ... the newest max(RECENT_MIN, 1/RECENT_DIV) of them
@@ -825,15 +828,31 @@ class Worker:
             if ex:
                 self.record_exit(list(self.history), ex)
                 self.bk.stop()
+            self.bk = None
         self._fuzz_boot = calibrate
         self._state_prev = set()
-        # calibrate=True is a fuzzing boot; the others re-run a finding
-        if calibrate and self.config_variants:
-            self.pick_variant()
-        self.bk = make_backend(self.build, self.wid, self.coverage, self.mock,
-                               seed=self.rng.randrange(1 << 30),
-                               ubsan_halt=not self.ubsan_nonfatal, spec=self.spec())
-        self.bk.start()
+        tries = 0
+        while True:
+            # calibrate=True is a fuzzing boot; the others re-run a finding
+            if calibrate and self.config_variants:
+                self.pick_variant()
+            bk = make_backend(self.build, self.wid, self.coverage, self.mock,
+                              seed=self.rng.randrange(1 << 30),
+                              ubsan_halt=not self.ubsan_nonfatal, spec=self.spec())
+            try:
+                bk.start()
+                self.bk = bk
+                break
+            except BootCrash as exc:
+                if not calibrate:
+                    raise
+                self.record_boot_crash(exc)
+                tries += 1
+                if tries >= BOOT_CRASH_MAX or self.sh.stop.is_set():
+                    raise
+                sys.stderr.write("[worker %d] boot crash (%d/%d): %s; retrying\n" % (
+                    self.wid, tries, BOOT_CRASH_MAX,
+                    (exc.status or {}).get("summary", "crash")[:120]))
         # the fuzzing loop's first runs are not replays (backend.replay)
         self.bk.replay = not calibrate
         # coverage is only real if the backend actually provides it
@@ -1377,6 +1396,59 @@ class Worker:
         return self.record_crash(prog, {"kind": "state", "stack_sig": sig, "summary": violation,
                                         "report": report, "log_tail": ""}, history=history)
 
+    def record_boot_crash(self, exc):
+        """A compositor crash during startup (BootCrash): record under
+        crashes/<sha1("boot|"+stack_sig)> with config, variant and log, and
+        bump boot_crashes."""
+        st = dict(exc.status or {})
+        raw_sig = st.get("stack_sig") or st.get("summary") or "nosig"
+        sig = "boot|" + raw_sig
+        sig_hash = sig_hash_of(sig)
+        self.sh.bump(boot_crashes=1)
+        with self.sh.vlock:
+            self.sh.hits[sig_hash] = self.sh.hits.get(sig_hash, 0) + 1
+            self.count_build_hit(sig_hash, "boot")
+            if self.sh.seen_sigs.get(sig_hash) == "confirmed":
+                return
+            self.sh.seen_sigs[sig_hash] = "confirmed"
+        self.sh.bump(crashes=1)
+        os.makedirs(self.crash_dir, exist_ok=True)
+        d = os.path.join(self.crash_dir, sig_hash)
+        spec = self.spec()
+        summary = "at boot: %s" % st.get("summary", "crash")
+        with bucket_lock(d):
+            repro = {
+                "kind": "boot", "build": self.build,
+                "target_spec": json.loads(spec.to_json()), "variant": spec.variant,
+                "stack_sig": sig, "summary": summary[:500],
+                "confirmed": True, "minimized": False,
+                "programs": [], "orig_programs": [],
+                "ubsan_nonfatal": bool(self.ubsan_nonfatal),
+                "exit_code": st.get("exit_code"), "signal": st.get("signal"),
+            }
+            with open(os.path.join(d, "repro.json"), "w") as f:
+                json.dump(repro, f, indent=2)
+            with open(os.path.join(d, "report.txt"), "w") as f:
+                f.write("stack_sig: %s\nkind: boot\nconfirmed: True minimized: False\n\n%s\n"
+                        "\n--- log tail ---\n%s\n" % (
+                            sig, st.get("report", ""), st.get("log_tail", "") or exc.log_tail))
+            if exc.config:
+                with open(os.path.join(d, "config"), "w") as f:
+                    f.write(exc.config)
+            if exc.log_tail:
+                with open(os.path.join(d, "boot.log"), "w") as f:
+                    f.write(exc.log_tail)
+            self._write_variant(d, spec.variant)
+            flag = " --ubsan-nonfatal" if getattr(self, "ubsan_nonfatal", False) else ""
+            sh = ("#!/bin/bash\n# Reproduce boot crash via the harness.\n"
+                  "cd \"$(dirname \"$0\")\"\n"
+                  "exec python3 %s %s%s\n" % (
+                      LAUNCH_PY, " ".join(shlex.quote(a) for a in spec.cli_args()), flag))
+            p = os.path.join(d, "run.sh")
+            with open(p, "w") as f:
+                f.write(sh)
+            os.chmod(p, 0o755)
+
     def record_exit(self, history, status):
         """An ASan report written while the compositor exited on a restart.
         Confirmed on a cold boot with the last programs, then with all of
@@ -1833,7 +1905,8 @@ def write_stats(path, shared, workers, args, final=False):
         "edges": shared.edges_seen(),             # from the virgin map
         "edge_bucket_bits": c.get("edges", 0),    # total bucket-bits retired
         "corpus": c.get("corpus", 0),
-        "crashes": c.get("crashes", 0), "hangs": c.get("hangs", 0),
+        "crashes": c.get("crashes", 0), "boot_crashes": c.get("boot_crashes", 0),
+        "hangs": c.get("hangs", 0),
         "state": c.get("state", 0), "state_violations": c.get("state_violations", 0),
         "state_checks": getattr(args, "state_checks", None),
         "skips": c.get("skips", 0), "parse_errs": c.get("parse_errs", 0),
