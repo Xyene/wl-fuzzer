@@ -127,5 +127,45 @@ by = {n.split("_")[1] for n in names if "_seed" in n}
 check("variant_run_ok", r.returncode == 0, r.stderr[-800:])
 check("variant_workers_dont_prime", by == {"w0", "w1"}, by)
 
+# persisted virgin map: a second run into the same out dir (same build)
+# loads virgin.bin and skips re-priming all seeds, while still fuzzing from them
+out_p = os.path.join(tmp, "run_persist")
+r1 = subprocess.run([sys.executable, os.path.join(HERE, "fuzz.py"), "run", "--mock",
+                     "--workers", "2", "--duration", "4", "--rng-seed", "5",
+                     "--seeds", seeds, "--out", out_p],
+                    capture_output=True, text=True, timeout=120)
+st1 = json.load(open(os.path.join(out_p, "stats.json")))
+check("persist_run1_ok", r1.returncode == 0 and os.path.exists(os.path.join(out_p, "virgin.bin")),
+      r1.stderr[-400:])
+check("persist_run1_not_loaded", st1.get("virgin_loaded") is False and st1.get("edges", 0) > 0, st1)
+# emulate corpus rotation: empty out/corpus before run 2
+for fn in os.listdir(os.path.join(out_p, "corpus")):
+    os.remove(os.path.join(out_p, "corpus", fn))
+r2 = subprocess.run([sys.executable, os.path.join(HERE, "fuzz.py"), "run", "--mock",
+                     "--workers", "2", "--duration", "4", "--rng-seed", "6",
+                     "--seeds", seeds, "--out", out_p],
+                    capture_output=True, text=True, timeout=120)
+st2 = json.load(open(os.path.join(out_p, "stats.json")))
+names2 = os.listdir(os.path.join(out_p, "corpus"))
+seeded2 = [n for n in names2 if "_seed" in n]
+check("persist_run2_ok", r2.returncode == 0, r2.stderr[-400:])
+check("persist_run2_loaded", st2.get("virgin_loaded") is True and st2.get("edges", 0) >= st1.get("edges", 0),
+      (st2.get("virgin_loaded"), st2.get("edges"), st1.get("edges")))
+check("persist_run2_no_seed_copies", seeded2 == [], seeded2)
+check("persist_run2_execs", st2.get("execs", 0) > 0, st2.get("execs"))
+
+# --reprime ignores virgin.bin and re-primes seeds
+for fn in os.listdir(os.path.join(out_p, "corpus")):
+    os.remove(os.path.join(out_p, "corpus", fn))
+r3 = subprocess.run([sys.executable, os.path.join(HERE, "fuzz.py"), "run", "--mock",
+                     "--workers", "2", "--duration", "4", "--rng-seed", "7",
+                     "--reprime", "--seeds", seeds, "--out", out_p],
+                    capture_output=True, text=True, timeout=120)
+st3 = json.load(open(os.path.join(out_p, "stats.json")))
+names3 = os.listdir(os.path.join(out_p, "corpus"))
+seeded3 = {n.split("_seed")[1] for n in names3 if "_seed" in n}
+check("reprime_forces_priming", r3.returncode == 0 and st3.get("virgin_loaded") is False and
+      seeded3 == {"%d.wlfz" % i for i in range(20)}, (st3.get("virgin_loaded"), len(seeded3)))
+
 print("FAIL=%d" % FAIL)
 sys.exit(1 if FAIL else 0)

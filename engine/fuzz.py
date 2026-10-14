@@ -66,6 +66,9 @@ STATE_BITS = 1 << 23       # --state-feedback: seen-state bitmap size (1 MiB)
 STATE_LOG_MAX = 5000       # new state features logged per worker (states.txt)
 FLAKY_MISSES = 3           # re-runs a new bucket bit may miss before it is retired
 BOOT_CRASH_MAX = 5         # consecutive boot crashes before a worker gives up
+VIRGIN_FILE = "virgin.bin"
+VIRGIN_META = "virgin.json"
+STATES_FILE = "states.bin"
 CORPUS_SCAN_S = 5.0        # corpus dir rescans (other workers' finds), at most every
 RECENT_SHARE = 0.3         # parents picked from the newest corpus programs ...
 RECENT_MIN = 64            # ... the newest max(RECENT_MIN, 1/RECENT_DIV) of them
@@ -480,15 +483,101 @@ class Shared:
 # worker
 # =========================================================================
 
+def build_fingerprint(spec, mock=False):
+    """Content fingerprint for the instrumented compositor build + coverage map
+    size, used to key a persisted virgin map across engine restarts."""
+    if mock or spec.build == "mock":
+        return "mock:%d" % MAP_SIZE
+    h = hashlib.sha256()
+    h.update(("map:%d\0" % MAP_SIZE).encode())
+    shim = os.path.join(REPO, "coverage", "build", "libcov_shim.so")
+    if os.path.exists(shim):
+        try:
+            h.update(open(shim, "rb").read())
+        except OSError:
+            pass
+    t = targets.load(spec.target)
+    fn = getattr(t, "install_fingerprint", None)
+    fp = fn(build=spec.build, root=spec.root) if fn else None
+    if fp:
+        h.update(fp.encode())
+    elif spec.compositor:
+        h.update(spec.compositor.encode())
+        exe = spec.compositor.split()[0]
+        if os.path.exists(exe):
+            try:
+                st = os.stat(exe)
+                h.update(("%d:%d" % (st.st_size, st.st_mtime_ns)).encode())
+            except OSError:
+                pass
+    else:
+        return None
+    return h.hexdigest()[:24]
+
+
+def save_virgin(out, shared, fp):
+    """Persist shared.virgin (and shared.states) keyed to build fingerprint `fp`."""
+    if not fp:
+        return
+    try:
+        vpath = os.path.join(out, VIRGIN_FILE)
+        vtmp = vpath + ".tmp"
+        with open(vtmp, "wb") as f:
+            f.write(bytes(shared.virgin))
+        os.replace(vtmp, vpath)
+        sdata = bytes(shared.states)
+        if any(sdata):
+            spath = os.path.join(out, STATES_FILE)
+            stmp = spath + ".tmp"
+            with open(stmp, "wb") as f:
+                f.write(sdata)
+            os.replace(stmp, spath)
+        atomic_json(os.path.join(out, VIRGIN_META), {
+            "fingerprint": fp, "map_size": MAP_SIZE,
+            "edges": shared.edges_seen(), "ts": time.time(),
+        }, indent=2)
+    except OSError:
+        pass
+
+
+def load_virgin(out, shared, fp):
+    """Load persisted virgin (and states) bitmap if it matches `fp` and MAP_SIZE."""
+    if not fp:
+        return False
+    mpath = os.path.join(out, VIRGIN_META)
+    vpath = os.path.join(out, VIRGIN_FILE)
+    try:
+        meta = json.load(open(mpath))
+        if meta.get("fingerprint") != fp or meta.get("map_size") != MAP_SIZE:
+            return False
+        data = open(vpath, "rb").read()
+        if len(data) != MAP_SIZE:
+            return False
+    except (OSError, ValueError):
+        return False
+    with shared.vlock:
+        ctypes.memmove(shared.virgin, data, MAP_SIZE)
+    spath = os.path.join(out, STATES_FILE)
+    try:
+        sdata = open(spath, "rb").read()
+        if len(sdata) == STATE_BITS // 8:
+            with shared.slock:
+                ctypes.memmove(shared.states, sdata, len(sdata))
+    except OSError:
+        pass
+    return True
+
+
 class Worker:
     def __init__(self, wid, build, out, shared, seeds, coverage, restart_n,
                  last_k, mock, run_until, rng_seed=1234, ubsan_nonfatal=False,
                  config_variants=False, state_checks=None, exit_reports=False,
-                 x11_spec=None, ndebug_spec=None, primers=None):
+                 x11_spec=None, ndebug_spec=None, primers=None, skip_prime=False):
         self.wid = wid
         # (wid, has X11) of the workers that prime the corpus from the
         # seeds, which they split; None: worker 0 primes them all
         self.primers = primers
+        self.skip_prime = skip_prime
         self.config_variants = config_variants
         self.x11_spec = x11_spec       # --x11-workers: this worker's X11 spec
         self.ndebug_spec = ndebug_spec  # --ndebug-workers: this worker's NDEBUG spec
@@ -1093,10 +1182,20 @@ class Worker:
 
     def prime_seeds(self):
         """Run this worker's seeds and keep each in the corpus (unless it
-        crashes or hangs), rebooting as the fuzzing loop does."""
+        crashes or hangs), rebooting as the fuzzing loop does. When a
+        persisted virgin map was loaded for the same build (skip_prime),
+        skip executing the seeds and make their paths directly available
+        in the parent pool."""
+        if getattr(self, "skip_prime", False):
+            if isinstance(self._seed_progs, LazyPrograms):
+                for p in self._seed_progs.paths:
+                    self._corpus.append(p)
+                self._seed_progs = None
+            return
+        t0 = time.time()
         for i in self.my_seeds():
             if self.sh.stop.is_set() or time.time() >= self.run_until:
-                return
+                break
             try:
                 sp = self._seed_progs[i]
             except Exception:
@@ -1108,6 +1207,8 @@ class Worker:
             elif self.bk.needs_restart():
                 self.bump(target_restarts=1)
                 self.boot()
+        if self.my_seeds():
+            self.bump(prime_ms=int((time.time() - t0) * 1000))
 
     def consider_seed(self, prog, i):
         self.cases_since_start += 1
@@ -1772,6 +1873,14 @@ def cmd_run(args):
                              "(instance_variant)\n" % current_spec().target)
             sys.exit(2)
     shared = Shared(workers)
+    fp = build_fingerprint(current_spec(), mock=args.mock) if not args.no_cov else None
+    virgin_loaded = (not getattr(args, "reprime", False) and fp is not None
+                     and load_virgin(out, shared, fp))
+    args._virgin_fp = fp
+    args._virgin_loaded = virgin_loaded
+    if virgin_loaded:
+        sys.stderr.write("[engine] loaded persisted virgin map (%d edges, fp=%s); skipping seed priming\n"
+                         % (shared.edges_seen(), fp))
     # --known: count these buckets/sites but never re-confirm/minimize them.
     # Also preload confirmed buckets already in <out>/{crashes,hangs,state}
     # when resuming into an existing out dir (just as ubsan/ is preloaded),
@@ -1827,7 +1936,8 @@ def cmd_run(args):
                    x11_spec=xspec if wid < (args.x11_workers or 0) else None,
                    ndebug_spec=nspec if nd_lo <= wid < nd_hi else None,
                    state_checks=None if args.state_checks == "none" else args.state_checks,
-                   exit_reports=args.exit_reports, primers=primers)
+                   exit_reports=args.exit_reports, primers=primers,
+                   skip_prime=virgin_loaded)
         p = mp.Process(target=w.run, name="w%d" % wid)
         p.start()
         procs.append(p)
@@ -1843,6 +1953,8 @@ def cmd_run(args):
             if now - last_periodic >= PERIODIC_S:
                 last_periodic = now
                 write_periodic(out, shared, workers)
+                if not args.no_cov:
+                    save_virgin(out, shared, fp)
             if ma is not None and ma < MEM_WARN_BYTES and now - last_mem_warn > 30:
                 sys.stderr.write("[engine] WARNING: MemAvailable %.2f GiB < 1 GiB\n" % (ma / 2 ** 30))
                 last_mem_warn = now
@@ -1859,6 +1971,8 @@ def cmd_run(args):
             p.join(timeout=5)
         write_stats(stats_path, shared, workers, args, final=True)
         write_periodic(out, shared, workers)
+        if not args.no_cov:
+            save_virgin(out, shared, fp)
         # stamp final occurrence counts into each crash dir's (and each
         # stack-keyed hang dir's) repro.json
         hbb = hits_by_build(shared)
@@ -1904,6 +2018,8 @@ def write_stats(path, shared, workers, args, final=False):
         "execs_per_s_per_worker": round(execs / elapsed / max(1, workers), 2),
         "edges": shared.edges_seen(),             # from the virgin map
         "edge_bucket_bits": c.get("edges", 0),    # total bucket-bits retired
+        "virgin_loaded": bool(getattr(args, "_virgin_loaded", False)),
+        "prime_s": round(c.get("prime_ms", 0) / 1000.0, 1),
         "corpus": c.get("corpus", 0),
         "crashes": c.get("crashes", 0), "boot_crashes": c.get("boot_crashes", 0),
         "hangs": c.get("hangs", 0),
@@ -2449,6 +2565,8 @@ def main():
     r.add_argument("--restart-n", dest="restart_n", type=int, default=200)
     r.add_argument("--last-k", dest="last_k", type=int, default=12)
     r.add_argument("--no-cov", action="store_true")
+    r.add_argument("--reprime", action="store_true",
+                   help="ignore persisted virgin.bin and re-run all seeds")
     r.add_argument("--mock", action="store_true")
     r.add_argument("--rng-seed", dest="rng_seed", type=int, default=None,
                    help="worker w uses Random(seed + w); default from os.urandom")
