@@ -118,6 +118,13 @@ class Mutator:
 
     def mutate(self, prog: Program, rounds: int | None = None) -> Program:
         child = prog.copy()
+        died = strip_died_header(child)
+        if died:
+            r = self.rng.random()
+            if r < 0.5:
+                self._prune_client_death(child, died, mode="truncate")
+            elif r < 0.75:
+                self._prune_client_death(child, died, mode="move")
         n = rounds if rounds is not None else self.rng.choice([1, 1, 1, 2, 2, 3])
         methods = [m for _, m in self._weighted]
         weights = [w for w, _ in self._weighted]
@@ -129,6 +136,51 @@ class Mutator:
                 pass
         self._enforce_limits(child)
         return child
+
+    def _prune_client_death(self, prog: Program, died: dict[str, int], mode: str = "truncate"):
+        """Given `{client: op_index}` recorded when the parent ran, either
+        truncate dead ops of that client after `op_index`, or move the killing
+        op to the client's tail so later ops can actually execute."""
+        op_lines = [i for i, l in enumerate(prog.lines) if l.is_op]
+        cands = [(c, idx) for c, idx in sorted(died.items()) if 0 <= idx < len(op_lines)]
+        if not cands:
+            return
+        client, op_idx = self.rng.choice(cands)
+        death_line = op_lines[op_idx]
+        cl = op_clients(prog)
+        if mode == "move":
+            kill_line = None
+            for k in range(death_line, -1, -1):
+                if cl.get(k) == client:
+                    lk = prog.lines[k].kind
+                    if lk == "connect":
+                        break
+                    if lk not in ("roundtrip", "dispatch", "disconnect"):
+                        kill_line = k
+                        break
+            if kill_line is not None:
+                defs = set(names_defined(prog.lines[kill_line]))
+                used_later = False
+                if defs:
+                    for k in range(kill_line + 1, len(prog.lines)):
+                        if defs & set(names_used(prog.lines[k])):
+                            used_later = True
+                            break
+                tail = self._client_tail(prog, client)
+                if not used_later and tail is not None and tail > kill_line + 1:
+                    line = prog.lines.pop(kill_line)
+                    prog.lines.insert(tail - 1, line)
+                    return
+        # truncate: drop ops on `client` after death_line (until any reconnect)
+        to_del = []
+        for k in range(death_line + 1, len(prog.lines)):
+            if cl.get(k) != client:
+                continue
+            if prog.lines[k].kind == "connect":
+                break
+            to_del.append(k)
+        for k in reversed(to_del):
+            del prog.lines[k]
 
     # -- helpers ------------------------------------------------------------
 
@@ -1008,6 +1060,26 @@ class Mutator:
 
 # IFACE_K, or the per-client alias cN_IFACE_K
 _SERVER_NAME_RE = re.compile(r"^(?:c[0-3]_)?(.*)_(\d+)$")
+_DIED_HDR = "# wlfz-died: "
+
+
+def strip_died_header(prog: Program) -> dict[str, int]:
+    """Parse and remove `# wlfz-died: c0@12 ...` comment lines from `prog`."""
+    died = {}
+    keep = []
+    for l in prog.lines:
+        if not l.is_op and l.raw and l.raw.startswith(_DIED_HDR):
+            for tok in l.raw[len(_DIED_HDR):].split():
+                c, sep, idx = tok.partition("@")
+                if sep and c and idx.isdigit():
+                    v = int(idx)
+                    if c not in died or v < died[c]:
+                        died[c] = v
+            continue
+        keep.append(l)
+    if died:
+        prog.lines = keep
+    return died
 
 
 def names_used_strict(line):
