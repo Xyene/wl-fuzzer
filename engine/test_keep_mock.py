@@ -70,17 +70,19 @@ w.one_case(PROG)
 check("repro_saved", len(saved(w)) == 1, saved(w))
 check("repro_retired", w.novel(bmap(100, 200)) == 0)
 
-# a new bit only one run had is not retired at once: it may be another
-# program's to reproduce; after FLAKY_MISSES missed re-runs it is
+# a new edge bit (bit 0) only one run had is not retired at once: it may be
+# another program's to reproduce; after FLAKY_MISSES missed re-runs it is.
+# Count-bucket bits (bit >= 1, hit counts >= 2) retire on their first miss.
 w = worker("flaky")
-w.runs = [ok([100, 300]), ok([100])]
+w.runs = [ok([104, 304, 305]), ok([104])]
 w.one_case(PROG)
 check("partial_repro_saved", len(saved(w)) == 1, saved(w))
-check("partial_repro_bit_retired", w.novel(bmap(100)) == 0)
-check("flaky_bit_still_new", w.novel(bmap(300)) != 0)
-w.runs = [ok([300]), ok([300])]
+check("partial_repro_bit_retired", w.novel(bmap(104)) == 0)
+check("flaky_edge_bit_still_new", w.novel(bmap(304)) != 0)
+check("flaky_count_bit_retired_after_one_miss", w.novel(bmap(305)) == 0)
+w.runs = [ok([304]), ok([304])]
 w.one_case(PROG)
-check("flaky_bit_kept_when_reproduced", len(saved(w)) == 2 and w.novel(bmap(300)) == 0,
+check("flaky_bit_kept_when_reproduced", len(saved(w)) == 2 and w.novel(bmap(304)) == 0,
       saved(w))
 w = worker("flaky2")
 for i in range(fuzz.FLAKY_MISSES):

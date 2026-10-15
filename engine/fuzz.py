@@ -64,7 +64,8 @@ HARD_MAX_WORKERS = 16
 PERIODIC_S = 30.0          # hits.json / reqstats.json / ubsan hit flush cadence
 STATE_BITS = 1 << 23       # --state-feedback: seen-state bitmap size (1 MiB)
 STATE_LOG_MAX = 5000       # new state features logged per worker (states.txt)
-FLAKY_MISSES = 3           # re-runs a new bucket bit may miss before it is retired
+FLAKY_MISSES = 3           # re-runs a new edge bit (bit 0) may miss before it is retired
+FLAKY_COUNT_MISSES = 1     # count-bucket bits (>= 2 hits) retire on first missed re-run
 BOOT_CRASH_MAX = 5         # consecutive boot crashes before a worker gives up
 VIRGIN_FILE = "virgin.bin"
 VIRGIN_META = "virgin.json"
@@ -640,12 +641,14 @@ class Worker:
     def __init__(self, wid, build, out, shared, seeds, coverage, restart_n,
                  last_k, mock, run_until, rng_seed=1234, ubsan_nonfatal=False,
                  config_variants=False, state_checks=None, exit_reports=False,
-                 x11_spec=None, ndebug_spec=None, primers=None, skip_prime=False):
+                 x11_spec=None, ndebug_spec=None, primers=None, skip_prime=False,
+                 state_feedback=True):
         self.wid = wid
         # (wid, has X11) of the workers that prime the corpus from the
         # seeds, which they split; None: worker 0 primes them all
         self.primers = primers
         self.skip_prime = skip_prime
+        self._state_feedback_enabled = state_feedback
         self.config_variants = config_variants
         self.x11_spec = x11_spec       # --x11-workers: this worker's X11 spec
         self.ndebug_spec = ndebug_spec  # --ndebug-workers: this worker's NDEBUG spec
@@ -713,10 +716,16 @@ class Worker:
         self._fuzz_boot = False        # the instance is a fuzzing one (not a re-run)
         self._boots = 0
         # --state-feedback: off, observe (count states only) or keep (also
-        # keep programs that reach a new state)
-        self.state_mode = os.environ.get("WLFZ_STATE_FB", "off")
-        self.state_max_share = float(os.environ.get("WLFZ_STATE_MAX_SHARE", "0") or 0)
-        self.state_fn, self.state_env = state_hooks(getattr(self, "mock", False))
+        # keep programs that reach a new state); per-worker toggle lets
+        # --state-feedback-workers enable it on a subset of workers.
+        if getattr(self, "_state_feedback_enabled", True):
+            self.state_mode = os.environ.get("WLFZ_STATE_FB", "off")
+            self.state_max_share = float(os.environ.get("WLFZ_STATE_MAX_SHARE", "0") or 0)
+            self.state_fn, self.state_env = state_hooks(getattr(self, "mock", False))
+        else:
+            self.state_mode = "off"
+            self.state_max_share = 0.0
+            self.state_fn, self.state_env = None, None
         # client env for runs outside exec_prog (calibration, confirmation,
         # minimization): checkpoints run, so they replay the same requests
         self.replay_env = {self.state_env: os.devnull} if self.state_fn else None
@@ -767,10 +776,12 @@ class Worker:
                 while v:
                     low = v & -v
                     v ^= low
-                    k = i * 8 + low.bit_length() - 1
+                    bit = low.bit_length() - 1
+                    k = i * 8 + bit
                     n = m[k] + 1
                     m[k] = min(n, 255)
-                    if n >= FLAKY_MISSES:
+                    limit = FLAKY_MISSES if bit == 0 else FLAKY_COUNT_MISSES
+                    if n >= limit:
                         out[i] |= low
         return int.from_bytes(out, "little")
 
@@ -1912,6 +1923,11 @@ def cmd_run(args):
         sys.stderr.write("[engine] target %r has no state features (state_features)\n"
                          % current_spec().target)
         sys.exit(2)
+    if args.state_feedback_workers is not None and not (
+            args.state_feedback != "off" and 0 <= args.state_feedback_workers <= workers):
+        sys.stderr.write("[engine] --state-feedback-workers needs --state-feedback != off "
+                         "and 0..%d\n" % workers)
+        sys.exit(2)
     if args.config_variant_workers is not None and not (
             args.config_variants and 0 <= args.config_variant_workers <= workers):
         sys.stderr.write("[engine] --config-variant-workers needs --config-variants "
@@ -2001,6 +2017,10 @@ def cmd_run(args):
     primers = [(wid, wid < (args.x11_workers or 0)) for wid in range(workers)
                if not nd_lo <= wid < nd_hi and (wid < nv or nv == 0)]
 
+    sf_workers = None
+    if args.state_feedback != "off" and args.state_feedback_workers is not None:
+        cov_wids = [wid for wid in range(workers) if not (nd_lo <= wid < nd_hi)]
+        sf_workers = set(cov_wids[:args.state_feedback_workers])
     procs = []
     for wid in range(workers):
         w = Worker(wid, args.build, out, shared, args.seeds, not args.no_cov,
@@ -2013,7 +2033,8 @@ def cmd_run(args):
                    ndebug_spec=nspec if nd_lo <= wid < nd_hi else None,
                    state_checks=None if args.state_checks == "none" else args.state_checks,
                    exit_reports=args.exit_reports, primers=primers,
-                   skip_prime=virgin_loaded)
+                   skip_prime=virgin_loaded,
+                   state_feedback=(sf_workers is None or wid in sf_workers))
         p = mp.Process(target=w.run, name="w%d" % wid)
         p.start()
         procs.append(p)
@@ -2136,6 +2157,7 @@ def write_stats(path, shared, workers, args, final=False):
         "variant": current_spec().variant,
         "workers_died": c.get("workers_died", 0),
         "state_feedback": getattr(args, "state_feedback", "off"),
+        "state_feedback_workers": getattr(args, "state_feedback_workers", None),
         "states": c.get("states", 0),                  # distinct state features
         "state_kept": c.get("state_kept", 0),          # corpus programs kept for a state
         "state_flaky": c.get("state_flaky", 0),        # new state not seen on re-run
@@ -2748,6 +2770,10 @@ def main():
     r.add_argument("--state-max-share", dest="state_max_share", type=float, default=0.0,
                    help="with --state-feedback keep, stop keeping programs for a new "
                         "state once they are this share of the corpus (0: no limit)")
+    r.add_argument("--state-feedback-workers", dest="state_feedback_workers", type=int,
+                   default=None, metavar="N",
+                   help="with --state-feedback != off: run state feedback on only the "
+                        "first N coverage workers (default: all)")
     r.set_defaults(func=cmd_run)
 
     t = sub.add_parser("triage")
