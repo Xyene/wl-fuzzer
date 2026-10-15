@@ -878,6 +878,13 @@ class Worker:
         self._local["ubsan_sites"] = self._local.get("ubsan_sites", 0) + 1
         d = os.path.join(self.ubsan_dir, k)
         os.makedirs(d, exist_ok=True)
+        # save last-K context (triggering program last; collect_ubsan runs
+        # before prog is appended to self.history)
+        hist = list(self.history)
+        if not hist or hist[-1] is not prog:
+            hist.append(prog)
+        orig_progs = hist[-self.last_k:]
+        self._write_programs(d, orig_progs, sub="orig")
         with open(os.path.join(d, "program.wlfz"), "w") as f:
             f.write(prog.serialize())
         atomic_json(os.path.join(d, "site.json"), {
@@ -885,7 +892,8 @@ class Worker:
             "summary": site.get("summary"), "stack_sig": site.get("stack_sig"),
             "first_seen_ts": time.time(), "hits": 1, "build": self.build,
             "target_spec": json.loads(self.spec().to_json()), "variant": self.variant,
-            "worker": self.wid, "history_len": len(self.history)}, indent=2)
+            "worker": self.wid, "history_len": len(self.history),
+            "orig_programs": ["orig/%03d.wlfz" % i for i in range(len(orig_progs))]}, indent=2)
         with open(os.path.join(d, "report.txt"), "w") as f:
             f.write(site.get("report", ""))
         self._write_variant(d, self.variant)
@@ -1655,18 +1663,25 @@ class Worker:
         sig = status.get("stack_sig") or ""
         sig_hash = sig_hash_of(sig, status.get("summary", "nosig"))
         # dedupe by stack_sig. A *confirmed* sig is final. An *unconfirmed* sig
-        # may be retried a few times (a later hit might reproduce).
+        # gets up to 3 confirmation attempts (3rd replays full orig/ history);
+        # later hits still refresh the latest unconfirmed context without
+        # burning more confirmation boots.
         with self.sh.vlock:
-            self.sh.hits[sig_hash] = self.sh.hits.get(sig_hash, 0) + 1  # every occurrence
+            hits = self.sh.hits.get(sig_hash, 0) + 1
+            self.sh.hits[sig_hash] = hits  # every occurrence
             self.count_build_hit(sig_hash, kind)
             st = self.sh.seen_sigs.get(sig_hash)
             if st == "confirmed":
                 return
             attempts = (st or 0)
-            if attempts >= 3:
-                return
-            self.sh.seen_sigs[sig_hash] = attempts + 1
+            do_confirm = attempts < 3
+            if do_confirm:
+                self.sh.seen_sigs[sig_hash] = attempts + 1
             first_time = (attempts == 0)
+            # after 3 misses, refresh latest context on hits <= 10 and powers of 2
+            keep_latest = (not do_confirm) and (hits <= 10 or (hits & (hits - 1)) == 0)
+        if not do_confirm and not keep_latest:
+            return
         if first_time:
             self.sh.bump(**{"state" if kind == "state" else "crashes": 1})
         cdir = self.state_dir if kind == "state" else self.crash_dir
@@ -1712,8 +1727,11 @@ class Worker:
         # 1) Persist IMMEDIATELY on detection so a late/killed worker never
         #    loses the finding (full history since compositor start, in order).
         write_meta(history or [prog], confirmed=False)
-        # 2) Confirm on a cold boot (case alone, then last-K), then minimize.
-        repro_progs = self.confirm(prog, history, target)
+        if not do_confirm:
+            return False  # updated latest context without rebooting
+        # 2) Confirm on a cold boot (case alone, then last-K; 3rd attempt
+        #    also replays full orig/ history), then minimize.
+        repro_progs = self.confirm(prog, history, target, full_history=(attempts >= 2))
         if repro_progs is None:
             return True   # unconfirmed; step-1 artifact (full ordered history) stands
         with self.sh.vlock:
@@ -1779,15 +1797,15 @@ class Worker:
             f.write(sh)
         os.chmod(p, 0o755)
 
-    # confirm on a cold boot: case alone, then last-K history
-    def confirm(self, prog, history, target_sig):
+    # confirm on a cold boot: case alone, then last-K history; 3rd attempt
+    # (and exit reports) also replays full orig/ history since boot
+    def confirm(self, prog, history, target_sig, full_history=False):
         if prog is not None and self.reproduces([prog], target_sig):
             return [prog]
         lastk = history[-self.last_k:]
         if lastk and self.reproduces(lastk, target_sig):
             return lastk
-        # a crash at exit can need the state of every program
-        if target_sig.startswith("exit|") and len(history) > len(lastk) and \
+        if (full_history or target_sig.startswith("exit|")) and len(history) > len(lastk) and \
                 self.reproduces(history, target_sig):
             return history
         return None
