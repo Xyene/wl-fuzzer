@@ -65,8 +65,11 @@ def run(s, phase="checkpoint", enabled=S.DEFAULT):
 # a clean tree: a split of two views, a floating view, a hidden empty
 # workspace kept by nothing is not here
 clean = snap([ws(10, "1", "HEADLESS-1",
-                 tiling=[con(20, [con(21), con(22)], view=False)],
+                 tiling=[con(20, [con(21, rect=(0, 0, 50, 100)),
+                                  con(22, rect=(50, 0, 50, 100))], view=False,
+                             rect=(0, 0, 100, 100))],
                  floating=[con(23, floating=True)])])
+clean["tree"]["nodes"][1]["nodes"][0]["rect"] = {"x": 0, "y": 0, "width": 100, "height": 100}
 check("clean_checkpoint", run(clean) == [], run(clean))
 check("clean_post_containers_left", any(v.startswith("tree:container_left(") for v in
                                         run(clean, "post")), run(clean, "post"))
@@ -298,9 +301,11 @@ v76["invalid_json"] = ["percent"]
 check("geom_7076", run(v76) == ["ipc:invalid_json(percent)"], run(v76))
 s = snap([gws([gcon(20, (0, 0, 1000, 800), 1.0)])])
 s["tree"]["nodes"][1]["nodes"][0]["nodes"][0]["rect"]["x"] = 1 << 30
-check("rect_range", run(s) == ["tree:rect_range(con)"], run(s))
+check("rect_range", run(s, enabled=S.names("rect_range")) == ["tree:rect_range(con)"],
+      run(s, enabled=S.names("rect_range")))
 s["tree"]["nodes"][1]["nodes"][0]["nodes"][0]["rect"]["x"] = (1 << 30) - 1
-check("rect_range_below", run(s) == [], run(s))
+check("rect_range_below", run(s, enabled=S.names("rect_range")) == [],
+      run(s, enabled=S.names("rect_range")))
 s = snap([gws(floating=[gcon(23, (0, 0, 100, 100), None, floating=True)])])
 # a floating window as big as its client asks (floating_maximum_size -1 x -1)
 s["tree"]["nodes"][1]["nodes"][0]["floating_nodes"][0]["rect"]["width"] = 1 << 30
@@ -309,7 +314,9 @@ s["tree"]["nodes"][1]["nodes"][0]["floating_nodes"][0]["rect"]["x"] = INT_MIN
 check("rect_range_floating_int_min", run(s) == ["tree:rect_range(floating_con)"], run(s))
 big = gcon(21, (0, 0, 1500, 800), 1.5)
 s = snap([gws([gcon(20, (0, 0, 1000, 800), 1.0, kids=[big], view=False)])])
-check("percent_range", run(s) == ["tree:percent_range(splith)"], run(s))
+check("percent_range", "tree:percent_range(splith)" in run(s), run(s))
+check("layout_bounds_fires", "tree:layout_bounds(splith)" in run(s), run(s))
+check("layout_tiling_end_fires", "tree:layout_tiling(splith_end)" in run(s), run(s))
 fs = gcon(22, (0, 0, 1000, 800), 1.0, fs=1)
 s = snap([gws([gcon(20, (0, 0, 1000, 800), 1.0, kids=[big], view=False), fs])])
 check("percent_range_behind_fullscreen", run(s) == [], run(s))
@@ -327,11 +334,34 @@ check("percent_range_negative_size", run(s) == [], run(s))
 s = snap([gws(floating=[gcon(23, (0, 0, 2000, 900), 2.25, floating=True)])])
 check("percent_range_floating", run(s) == [], run(s))
 s = snap([gws([gcon(20, (0, 0, 600, 800), 0.6), gcon(21, (400, 0, 600, 800), 0.6)])])
-check("percent_sum", run(s) == ["tree:percent_sum"], run(s))
+check("percent_sum", "tree:percent_sum" in run(s), run(s))
+check("layout_tiling_overlap_fires", "tree:layout_tiling(splith_overlap)" in run(s), run(s))
 w = s["tree"]["nodes"][1]["nodes"][0]
 w["nodes"].append(gcon(22, (0, 0, 1000, 800), 1.0, fs=1))
 w["focus"].append(22)
 check("percent_sum_behind_fullscreen", run(s) == [], run(s))
+
+# layout_tiling: constant inner gap ok, non-constant gap fires, splitv ok/bad, window_rect_bounds
+s = snap([gws([gcon(20, (0, 0, 320, 800), 0.32),
+               gcon(21, (340, 0, 320, 800), 0.32),
+               gcon(22, (680, 0, 320, 800), 0.32)])])
+check("layout_tiling_const_gap_ok", run(s) == [], run(s))
+s = snap([gws([gcon(20, (0, 0, 320, 800), 0.32),
+               gcon(21, (330, 0, 320, 800), 0.32),
+               gcon(22, (680, 0, 320, 800), 0.32)])])
+check("layout_tiling_bad_gap", "tree:layout_tiling(splith_gap)" in run(s), run(s))
+wsv = gws([gcon(20, (0, 0, 1000, 400), 0.5), gcon(21, (0, 400, 1000, 400), 0.5)])
+wsv["layout"] = "splitv"
+check("layout_tiling_splitv_ok", run(snap([wsv])) == [], run(snap([wsv])))
+wsv2 = gws([gcon(20, (0, 0, 990, 400), 0.5), gcon(21, (0, 400, 1000, 400), 0.5)])
+wsv2["layout"] = "splitv"
+check("layout_tiling_splitv_cross", "tree:layout_tiling(splitv_cross)" in run(snap([wsv2])),
+      run(snap([wsv2])))
+s = snap([gws([gcon(20, (0, 0, 1000, 800), 1.0)])])
+s["tree"]["nodes"][1]["nodes"][0]["nodes"][0]["window_rect"] = {"x": 0, "y": 0, "width": 1000, "height": 800}
+check("window_rect_ok", run(s) == [], run(s))
+s["tree"]["nodes"][1]["nodes"][0]["nodes"][0]["window_rect"] = {"x": 10, "y": 0, "width": 1000, "height": 800}
+check("window_rect_overflow", "tree:window_rect_bounds(con)" in run(s), run(s))
 
 # selection
 check("names_default", S.names("default") == S.DEFAULT)
@@ -354,6 +384,153 @@ except ValueError:
 s = snap([ws(10, "1", "HEADLESS-1", tiling=[con(20, [], view=False)])])
 check("disabled_check_silent", run(s, enabled=S.names("-empty_split")) == [],
       run(s, enabled=S.names("-empty_split")))
+
+# for_window_size
+def fw_snap(rect=(128, -6, 200, 150), deco_h=0, app_id="wlfz.w1", title="wlfz w1",
+            floating=True, fs=0, in_scratch=False, ws_rect=(0, 0, 1280, 800),
+            scratch_state="fresh"):
+    c = con(23, floating=floating, rect=rect, fs=fs)
+    c["app_id"] = app_id
+    c["name"] = title
+    c["scratchpad_state"] = scratch_state
+    c["deco_rect"] = {"x": 0, "y": 0, "width": rect[2], "height": deco_h}
+    w = ws(10, "1", "HEADLESS-1",
+           tiling=[] if (floating or in_scratch) else [c],
+           floating=[c] if (floating and not in_scratch) else [])
+    w["rect"] = dict(zip(("x", "y", "width", "height"), ws_rect))
+    s = snap([w], scratch=[c] if in_scratch else [])
+    s["tree"]["nodes"][1]["rect"] = dict(zip(("x", "y", "width", "height"), ws_rect))
+    return s
+
+
+BASE_PROG = """# wlfz v1
+connect c0
+bind c0 comp wl_compositor 6
+bind c0 shm wl_shm 1
+bind c0 wm xdg_wm_base 5
+req comp.create_surface new:s
+req wm.get_xdg_surface new:xs o:s
+req xs.get_toplevel new:tl
+req tl.set_app_id s:"wlfz.w1"
+req s.commit
+roundtrip c0
+req xs.ack_configure u:$ev!:xs.configure.0
+req shm.create_pool new:pool h:shm:120000 i:120000
+req pool.create_buffer new:buf i:0 i:200 i:150 i:800 u:1
+req s.attach o:buf i:0 i:0
+req s.commit
+roundtrip c0
+ctl "[con_mark=\\"wlfz_r1\\"] scratchpad show"
+roundtrip c0
+"""
+
+CFG_8018 = (
+    'for_window [app_id="wlfz.w1"] floating enable, resize set 80ppt 70ppt, '
+    'move position 10ppt -6px, mark wlfz_r1, move scratchpad\n'
+)
+ctx_8018 = S.for_window_context(CFG_8018, BASE_PROG)
+check("fw_8018_fires",
+      S.check(fw_snap((128, -6, 200, 150)), "checkpoint", S.DEFAULT, ctx=ctx_8018)
+      == ["tree:for_window_size(scratchpad)"])
+check("fw_8018_exact_ok",
+      S.check(fw_snap((128, -6, 1024, 560)), "checkpoint", S.DEFAULT, ctx=ctx_8018) == [])
+check("fw_8018_ssd_deco_ok",
+      S.check(fw_snap((128, 19, 1024, 535), deco_h=25), "checkpoint", S.DEFAULT, ctx=ctx_8018) == [])
+check("fw_8018_tol_2px_ok",
+      S.check(fw_snap((128, -6, 1022, 562)), "checkpoint", S.DEFAULT, ctx=ctx_8018) == [])
+check("fw_8018_hidden_scratch_ok",
+      S.check(fw_snap((128, -6, 200, 150), in_scratch=True), "checkpoint", S.DEFAULT, ctx=ctx_8018) == [])
+check("fw_8018_tiled_ok",
+      S.check(fw_snap((0, 0, 1280, 800), floating=False), "checkpoint", S.DEFAULT, ctx=ctx_8018) == [])
+check("fw_8018_fullscreen_ok",
+      S.check(fw_snap((0, 0, 1280, 800), fs=1), "checkpoint", S.DEFAULT, ctx=ctx_8018) == [])
+check("fw_8018_disabled_ok",
+      S.check(fw_snap((128, -6, 200, 150)), "checkpoint", S.names("-for_window_size"), ctx=ctx_8018) == [])
+check("fw_8018_post_ignored",
+      "tree:for_window_size(scratchpad)" not in
+      S.check(fw_snap((128, -6, 200, 150)), "post", S.DEFAULT, ctx=ctx_8018))
+
+CFG_DIRECT = 'for_window [app_id="wlfz.w1"] floating enable, resize set 600 px 400 px\n'
+ctx_dir = S.for_window_context(CFG_DIRECT, BASE_PROG)
+check("fw_direct_fires",
+      S.check(fw_snap((0, 0, 200, 150), scratch_state="none"), "checkpoint", S.DEFAULT, ctx=ctx_dir)
+      == ["tree:for_window_size(direct)"])
+check("fw_direct_ok",
+      S.check(fw_snap((0, 0, 600, 400), scratch_state="none"), "checkpoint", S.DEFAULT, ctx=ctx_dir) == [])
+
+# floating_maximum_size / floating_minimum_size clamping
+CFG_CLAMP = (
+    "floating_minimum_size 200 x 150\n"
+    "floating_maximum_size 800 x 500\n"
+    + CFG_8018
+)
+ctx_clamp = S.for_window_context(CFG_CLAMP, BASE_PROG)
+check("fw_clamped_ok",
+      S.check(fw_snap((0, 0, 800, 500)), "checkpoint", S.DEFAULT, ctx=ctx_clamp) == [])
+check("fw_clamped_wrong_fires",
+      S.check(fw_snap((0, 0, 200, 150)), "checkpoint", S.DEFAULT, ctx=ctx_clamp)
+      == ["tree:for_window_size(scratchpad)"])
+
+# later border rule invalidates; earlier border rule does not
+ctx_border_after = S.for_window_context(
+    CFG_DIRECT + 'for_window [floating] border normal 2\n', BASE_PROG)
+check("fw_border_after_skipped",
+      S.check(fw_snap((0, 0, 200, 150), scratch_state="none"), "checkpoint", S.DEFAULT,
+              ctx=ctx_border_after) == [])
+ctx_border_before = S.for_window_context(
+    'for_window [app_id=".*"] border pixel 2\n' + CFG_DIRECT, BASE_PROG)
+check("fw_border_before_fires",
+      S.check(fw_snap((0, 0, 200, 150), scratch_state="none"), "checkpoint", S.DEFAULT,
+              ctx=ctx_border_before) == ["tree:for_window_size(direct)"])
+# earlier [floating] border rule re-triggers on `mark` (mark.c -> view_execute_criteria)
+ctx_floating_border_mark = S.for_window_context(
+    'for_window [floating] border normal 2\n' + CFG_8018, BASE_PROG)
+check("fw_floating_border_retrigger_on_mark_skipped",
+      S.check(fw_snap((254, 200, 1028, 562), deco_h=25), "checkpoint", S.DEFAULT,
+              ctx=ctx_floating_border_mark) == [])
+
+# ctl commands that legitimately alter size / floating state suppress the check
+for cmd in ('resize set 300 300', 'floating toggle', 'fullscreen enable',
+            'border normal 2', 'synth ptr drag BTN_LEFT @focused:corner:br by 40 40'):
+    c = S.for_window_context(CFG_8018, BASE_PROG + 'ctl "%s"\n' % cmd)
+    check("fw_ctl_skip_%s" % cmd.split()[0],
+          S.check(fw_snap((128, -6, 200, 150)), "checkpoint", S.DEFAULT, ctx=c) == [])
+
+# client-driven resize / hints suppress the check; re-committing same buffer does not
+for label, extra in (
+    ("min_size", "req tl.set_min_size i:200 i:150\n"),
+    ("max_size", "req tl.set_max_size i:400 i:300\n"),
+    ("new_buf", "req pool.create_buffer new:buf2 i:0 i:180 i:120 i:720 u:1\nreq s.attach o:buf2 i:0 i:0\nreq s.commit\n"),
+    ("win_geom", "req xs.set_window_geometry i:0 i:0 i:180 i:120\nreq s.commit\n"),
+    ("buf_scale", "req s.set_buffer_scale i:2\nreq s.commit\n"),
+):
+    c = S.for_window_context(CFG_8018, BASE_PROG + extra)
+    check("fw_client_skip_%s" % label,
+          S.check(fw_snap((128, -6, 200, 150)), "checkpoint", S.DEFAULT, ctx=c) == [])
+
+ctx_same_commit = S.for_window_context(
+    CFG_8018, BASE_PROG + "req xs.ack_configure u:$ev:xs.configure.0\nreq s.commit\n")
+check("fw_same_buf_commit_still_fires",
+      S.check(fw_snap((128, -6, 200, 150)), "checkpoint", S.DEFAULT, ctx=ctx_same_commit)
+      == ["tree:for_window_size(scratchpad)"])
+check("fw_limits_dirty_skipped",
+      S.check(fw_snap((128, -6, 200, 150)), "checkpoint", S.DEFAULT,
+              ctx=S.for_window_context(CFG_8018, BASE_PROG, limits_dirty=True)) == [])
+
+# ctl_resize_size expected-size ledger
+prog_ctl_rs = BASE_PROG + 'ctl "[app_id=\\"wlfz.w1\\"] resize set 500 350"\nroundtrip c0\n'
+ctx_ctl_rs = S.for_window_context("", prog_ctl_rs)
+check("ctl_resize_size_fires",
+      S.check(fw_snap((100, 100, 200, 150)), "checkpoint", S.DEFAULT, ctx=ctx_ctl_rs)
+      == ["tree:ctl_resize_size"])
+check("ctl_resize_size_exact_ok",
+      S.check(fw_snap((100, 100, 500, 350)), "checkpoint", S.DEFAULT, ctx=ctx_ctl_rs) == [])
+check("ctl_resize_size_deco_ok",
+      S.check(fw_snap((100, 125, 500, 325), deco_h=25), "checkpoint", S.DEFAULT, ctx=ctx_ctl_rs) == [])
+prog_ctl_after = prog_ctl_rs + 'ctl "floating toggle"\n'
+ctx_ctl_after = S.for_window_context("", prog_ctl_after)
+check("ctl_resize_size_invalidated_by_later_op",
+      S.check(fw_snap((100, 100, 200, 150)), "checkpoint", S.DEFAULT, ctx=ctx_ctl_after) == [])
 
 print("\nFAILS:", FAIL)
 sys.exit(1 if FAIL else 0)

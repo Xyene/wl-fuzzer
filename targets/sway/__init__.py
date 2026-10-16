@@ -191,6 +191,7 @@ def ctl_samples():
         "kill", "sticky enable", "sticky disable",
         "mark m1", "unmark", "focus mode_toggle",
         "create_output", "output - unplug", "scratchpad show", "move scratchpad",
+        '[con_mark="wlfz_r1"] scratchpad show', '[con_mark="wlfz_r2"] scratchpad show',
         "gaps inner all set 5", "title_format %title",
         "nop test", "workspace prev", "workspace next", "reload",
     ]
