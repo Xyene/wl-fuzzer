@@ -102,6 +102,7 @@ def repro(spec, programs, settle_timeout=2.0,
             out["state"].append({"program_index": len(out["client"]), "phase": phase,
                                  "violations": v,
                                  "state": getattr(inst, "last_state", None)})
+        return inst.checkpoint_cmd() if phase == "checkpoint" and hasattr(inst, "checkpoint_cmd") else ""
     try:
         inst.start(timeout=boot_timeout)
     except StartError as e:
@@ -121,6 +122,8 @@ def repro(spec, programs, settle_timeout=2.0,
             entry["settle"] = inst.settle(timeout=settle_timeout)
             res = entry.get("result")
             leaks = checkpoint.client_violations(res, client_checks) if state_checks else []
+            if state_checks and res and hasattr(inst, "client_state_check"):
+                leaks = sorted(set(leaks) | set(inst.client_state_check(res, state_checks)))
             if state_checks and leaks:
                 out["state"].append({"program_index": len(out["client"]), "phase": "client",
                                      "violations": leaks})

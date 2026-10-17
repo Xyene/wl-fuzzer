@@ -532,5 +532,20 @@ ctx_ctl_after = S.for_window_context("", prog_ctl_after)
 check("ctl_resize_size_invalidated_by_later_op",
       S.check(fw_snap((100, 100, 200, 150)), "checkpoint", S.DEFAULT, ctx=ctx_ctl_after) == [])
 
+# keyboard-focus delivery check
+fsnap = fw_snap((100, 100, 400, 300), app_id="wlfz.w1")
+fsnap["seats"] = [{"name": "seat0", "focus": 23}]
+check("focus_probe_allowed", S.can_focus_probe(fsnap, BASE_PROG))
+check("focus_probe_skip_lock", not S.can_focus_probe(fsnap, "bind c0 lk ext_session_lock_manager_v1 1\n"))
+res_ok = [{"focus": {"probe_clients": ["c0"], "app_ids": {"c0": ["wlfz.w1"], "c1": ["wlfz.w2"]},
+                     "grab_proto": False}}]
+res_leak = [{"focus": {"probe_clients": ["c1"], "app_ids": {"c0": ["wlfz.w1"], "c1": ["wlfz.w2"]},
+                       "grab_proto": False}}]
+res_grab = [{"focus": {"probe_clients": ["c1"], "app_ids": {"c0": ["wlfz.w1"], "c1": ["wlfz.w2"]},
+                       "grab_proto": True}}]
+check("focus_delivery_ok", S.check_focus_delivery(fsnap, res_ok, BASE_PROG) == [])
+check("focus_delivery_leak", S.check_focus_delivery(fsnap, res_leak, BASE_PROG) == ["focus:leak(wlfz.w1)"])
+check("focus_delivery_grab_skipped", S.check_focus_delivery(fsnap, res_grab, BASE_PROG) == [])
+
 print("\nFAILS:", FAIL)
 sys.exit(1 if FAIL else 0)

@@ -1164,8 +1164,12 @@ class Worker:
         # before any reboot (which deletes the instance dir and its logs)
         self.collect_ubsan(prog)
         lv = self.lock_violations(results)
+        if self.state_checks and results:
+            lv = sorted(set(lv) | set(self.bk.client_state_check(results, self.state_checks)))
         if lv:
             self._cp_viol = sorted(set(self._cp_viol) | set(lv))
+            if self._cp_state is None:
+                self._cp_state = self.bk.last_state()
         if results:
             self._last_died = client_deaths(results)
             try:
@@ -1189,11 +1193,13 @@ class Worker:
         crediting the IPC requests' coverage to the program."""
         snap = self.bk.cov_read() if self.coverage else None
         v = self.bk.state_check("checkpoint", self.state_checks)
+        cmd = self.bk.checkpoint_cmd()
         if v:
             self._cp_viol = v
             self._cp_state = self.bk.last_state()
         if snap is not None:
             self.bk.cov_restore(snap)
+        return cmd
 
     def _make_mutator(self):
         """A mutator for the current spec: its ctl, x11 and proto sources,
@@ -1837,14 +1843,17 @@ class Worker:
                     f.write(p.serialize())
                 paths.append(pp)
             rp = os.path.join(self.work, "rep.jsonl")
-            cb = (lambda _i: seen.update(self.bk.state_check("checkpoint", checks))) \
-                if mode == "state" else None
+            def _rep_cp(_i):
+                seen.update(self.bk.state_check("checkpoint", checks))
+                return self.bk.checkpoint_cmd()
+            cb = _rep_cp if mode == "state" else None
             # a program with `xfercheck` may take 3 s more (its checks)
             nx = sum(1 for p in progs if any(l.kind == "xfercheck" for l in p.lines))
             rc, res = self.bk.run_client(paths, rp, timeout=12 + len(paths) // 4 + 3 * nx,
                                          on_checkpoint=cb, env=self.replay_env)
             if mode == "state":
                 seen.update(self.lock_violations(res))
+                seen.update(self.bk.client_state_check(res, checks))
             state = self.bk.settle()
             status = self.bk.status()
             if mode == "state" and not status and state == "ok":
