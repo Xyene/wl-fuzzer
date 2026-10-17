@@ -95,9 +95,48 @@ def gen_unplug(r: random.Random) -> str:
     return "output %s unplug" % r.choice(UNPLUG_OUTS)
 
 
+def gen_output_reconfig(r: random.Random) -> str:
+    """Realistic output reconfiguration (mode/scale/transform/position/power/unplug)
+    used standalone and interleaved with active drags or transactions."""
+    k = r.randrange(7)
+    if k == 0:
+        return gen_unplug(r)
+    o = "output " + r.choice(["*", "HEADLESS-1", "HEADLESS-1", "HEADLESS-2"]) + " "
+    if k == 1:
+        return o + "%s %s%s" % (r.choice(["mode", "mode", "resolution", "res"]),
+                                r.choice(["", "--custom "]), _mode(r))
+    if k == 2:
+        return o + "scale " + r.choice(SCALES)
+    if k == 3:
+        return o + "transform " + r.choice(
+            ["normal", "90", "180", "270", "flipped", "flipped-90", "flipped-180", "flipped-270"]
+        ) + r.choice(["", "", " clockwise", " anticlockwise"])
+    if k == 4:
+        return o + "position %s %s" % (
+            r.choice(["", "-"]) + _num(r, 0, 99999, (0, 99999)),
+            r.choice(["", "-"]) + _num(r, 0, 99999, (0, 99999)))
+    if k == 5:
+        return o + r.choice(["enable", "disable", "toggle", "power off", "power on", "dpms toggle"])
+    return "create_output"
+
+
+# Weighted command families in gen(): biased toward high crash-yield paths
+# (resize, swap, move, fullscreen/floating/scratchpad, gaps, output reconfig/unplug).
+_GEN_WEIGHTS = [
+    (0, 2), (1, 2), (2, 3), (3, 3), (4, 3), (5, 2), (6, 2),
+    (7, 2), (8, 2), (9, 3), (10, 3), (11, 2), (12, 2), (13, 3),
+    (14, 3), (15, 3), (16, 2), (17, 2), (18, 2), (19, 1), (20, 1),
+    (21, 2), (22, 3), (23, 1), (24, 1), (25, 2), (26, 2), (27, 2),
+    (28, 2), (29, 2), (30, 2), (31, 3), (32, 1), (33, 2), (34, 2),
+    (35, 2), (36, 2), (37, 2), (38, 1), (39, 1), (40, 3), (41, 1),
+]
+_GEN_IDS = [k for k, _ in _GEN_WEIGHTS]
+_GEN_WTS = [w for _, w in _GEN_WEIGHTS]
+
+
 def gen(r: random.Random) -> str:
     c = _crit(r) if r.random() < 0.35 else ""
-    t = r.randrange(42)
+    t = r.choices(_GEN_IDS, weights=_GEN_WTS, k=1)[0]
     if t == 0:
         return c + "focus " + r.choice(DIRS + ["parent", "child", "next", "prev", "next sibling", "prev sibling", "floating", "tiling", "mode_toggle"])
     if t == 1:
@@ -299,11 +338,19 @@ SYNTH_IDS = ["0:0:wlfz_synth_%s_%d" % (k, n) for k in ("kbd", "ptr", "touch") fo
 
 
 def gen_synth(r: random.Random) -> str:
-    t = r.randrange(33)
+    t = r.randrange(35)
     touch = "synth " + r.choice(["touch"] * 5 + ["touch2"]) + " "
     ptr = "synth " + r.choice(["ptr"] * 5 + ["ptr2"]) + " "
     kbd = "synth " + r.choice(["kbd"] * 4 + ["kbd2"]) + " "
     tool = "synth tablet %s " % r.choice(TOOLS)
+    if t >= 33:
+        # start a drag/grab and immediately reconfigure or unplug an output
+        start = r.choice([
+            "%smove %s; %spress %s" % (ptr, _pos(r), ptr, r.choice(BTNS[:4])),
+            "%sdown 0 %s" % (touch, _pos(r)),
+            "%sdown %s" % (tool, _pos(r)),
+        ])
+        return "%s; %s" % (start, gen_output_reconfig(r))
     if t < 3:
         return touch + "tap " + _pos(r)
     if t < 6:

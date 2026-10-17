@@ -76,11 +76,19 @@ def _drag(rng):
             ["synth touch motion %s %s" % (tid, q), "synth touch up %s" % tid])
 
 
+from targets.sway import ctlgen
+
+
 def cmds(rng, kind, synth=False):
     if kind == "open":
+        if rng.random() < 0.2:
+            return [ctlgen.gen_output_reconfig(rng)]
         return [rng.choice(OPEN)]
     if kind == "tree":
-        if synth and rng.random() < 0.35:
+        r = rng.random()
+        if r < 0.25:
+            return [ctlgen.gen_output_reconfig(rng)]
+        if synth and r < 0.55:
             return _synth_tree(rng)
         return list(rng.choice(TREE))
     if kind == "focus":
