@@ -554,6 +554,9 @@ class SwayInstance(Instance):
                 self._cp_client_cmd += "p"
             elif self._cp_focus_probed:
                 self._cp_client_cmd += "p"
+            if ("frame_stuck" in enabled or "frame_hidden_done" in enabled) and \
+                    statecheck.can_frame_check(snap, self._cur_program_text):
+                self._cp_client_cmd += "f"
             if self._config_text:
                 ctx = statecheck.for_window_context(
                     self._config_text, self._cur_program_text,
@@ -565,12 +568,15 @@ class SwayInstance(Instance):
 
     def client_state_check(self, results, checks=None):
         """Post-client checks combining checkpoint snapshot with client results
-        (keyboard focus delivery)."""
+        (keyboard focus delivery and frame-callback liveness)."""
         if not self._cp_snap or not results:
             return []
         enabled = statecheck.names(checks)
-        return statecheck.check_focus_delivery(
-            self._cp_snap, results, self._cp_prog_text, enabled)
+        v = list(statecheck.check_focus_delivery(
+            self._cp_snap, results, self._cp_prog_text, enabled))
+        v += list(statecheck.check_frame_liveness(
+            self._cp_snap, results, self._cp_prog_text, enabled))
+        return sorted(set(v))
 
     def _ipcsub_invalid(self):
         """What ipcsub.py found invalid in sway's events and replies so far

@@ -196,6 +196,29 @@ struct ctx {
 	unsigned focus_hit_mask;
 	char *client_app_ids[MAX_CLIENTS][MAX_CLIENT_APPIDS];
 	int n_client_app_ids[MAX_CLIENTS];
+	/* frame-callback liveness check */
+#define MAX_FRAME_SURFS 32
+	struct {
+		struct obj *surf;
+		struct obj *xs;
+		struct obj *tl;
+		char *app_id;
+		bool pend_damage;
+		bool pend_attach;
+		bool pend_buf;
+		bool has_buf;
+		struct obj *pend_cb;
+		struct obj *last_cb;
+		bool last_damaged;
+		bool last_done;
+		bool live_at_cp;
+		int commit_op;
+		int64_t commit_ms;
+		int64_t since_ctl_ms;
+	} fsurfs[MAX_FRAME_SURFS];
+	int nfsurfs;
+	bool frame_bad_buf;
+	int64_t last_ctl_ms;
 };
 
 static struct client *log_client;
@@ -609,6 +632,11 @@ static int dispatcher(const void *data, void *target, uint32_t opcode,
 	    !strcmp(o->meta->name, "wl_keyboard") && !strcmp(msg->name, "key") &&
 	    args[2].u == FOCUS_PROBE_KEY && args[3].u == 1)
 		x->focus_hit_mask |= (1u << ci);
+	if (o && o->meta && !strcmp(o->meta->name, "wl_callback") && !strcmp(msg->name, "done")) {
+		for (int k = 0; k < x->nfsurfs; k++)
+			if (x->fsurfs[k].last_cb == o)
+				x->fsurfs[k].last_done = true;
+	}
 	struct client *c = ci >= 0 ? &x->c[ci] : NULL;
 
 	const struct wlfz_msg_meta *mm = NULL;
@@ -1851,6 +1879,47 @@ static int op_req(struct ctx *x, const struct op *op)
 				dup = true;
 		if (!dup && x->n_client_app_ids[ci] < MAX_CLIENT_APPIDS)
 			x->client_app_ids[ci][x->n_client_app_ids[ci]++] = strdup(wa[0].s);
+		for (int k = 0; k < x->nfsurfs; k++)
+			if (x->fsurfs[k].tl == o) {
+				free(x->fsurfs[k].app_id);
+				x->fsurfs[k].app_id = strdup(wa[0].s);
+			}
+	}
+	if (!strcmp(o->meta->name, "wl_shm_pool") && !strcmp(op->reqname, "create_buffer") &&
+	    op->nargs >= 6) {
+		uint32_t fmt = wa[5].u;
+		int32_t bw = wa[2].i;
+		if ((fmt == 0x36314752u || fmt == 0x36314742u) && (bw & 1))
+			x->frame_bad_buf = true;
+	}
+	if (!strcmp(o->meta->name, "wl_surface")) {
+		for (int k = 0; k < x->nfsurfs; k++) {
+			if (x->fsurfs[k].surf != o)
+				continue;
+			if (!strcmp(op->reqname, "attach") && op->nargs >= 1) {
+				x->fsurfs[k].pend_attach = true;
+				x->fsurfs[k].pend_buf = wa[0].o != NULL;
+			} else if (!strcmp(op->reqname, "damage") || !strcmp(op->reqname, "damage_buffer")) {
+				x->fsurfs[k].pend_damage = true;
+			} else if (!strcmp(op->reqname, "commit")) {
+				if (x->fsurfs[k].pend_attach) {
+					x->fsurfs[k].has_buf = x->fsurfs[k].pend_buf;
+					x->fsurfs[k].pend_attach = false;
+				}
+				if (x->fsurfs[k].pend_cb) {
+					int64_t now = now_ms();
+					x->fsurfs[k].last_cb = x->fsurfs[k].pend_cb;
+					x->fsurfs[k].last_damaged = x->fsurfs[k].pend_damage && x->fsurfs[k].has_buf;
+					x->fsurfs[k].last_done = false;
+					x->fsurfs[k].commit_op = x->cur_op;
+					x->fsurfs[k].commit_ms = now;
+					x->fsurfs[k].since_ctl_ms = x->last_ctl_ms ? (now - x->last_ctl_ms) : -1;
+					x->fsurfs[k].pend_cb = NULL;
+				}
+				x->fsurfs[k].pend_damage = false;
+			}
+			break;
+		}
 	}
 	if (!strcmp(o->meta->name, "ext_session_lock_manager_v1") ||
 	    !strcmp(o->meta->name, "zwlr_layer_shell_v1") ||
@@ -1900,6 +1969,27 @@ static int op_req(struct ctx *x, const struct op *op)
 			struct obj *no = new_obj(x, ci, newm, wl_proxy_get_id(np), newver, np);
 			wl_proxy_add_dispatcher(np, dispatcher, x, no);
 			name_obj(x, no, newname, true);
+			if (!strcmp(o->meta->name, "wl_compositor") &&
+			    !strcmp(op->reqname, "create_surface") && x->nfsurfs < MAX_FRAME_SURFS) {
+				x->fsurfs[x->nfsurfs++].surf = no;
+			} else if (!strcmp(o->meta->name, "xdg_wm_base") &&
+				   !strcmp(op->reqname, "get_xdg_surface") && op->nargs >= 2 &&
+				   wa[1].o) {
+				struct obj *so = wl_proxy_get_user_data((struct wl_proxy *)wa[1].o);
+				for (int k = 0; k < x->nfsurfs; k++)
+					if (x->fsurfs[k].surf == so)
+						x->fsurfs[k].xs = no;
+			} else if (!strcmp(o->meta->name, "xdg_surface") &&
+				   !strcmp(op->reqname, "get_toplevel")) {
+				for (int k = 0; k < x->nfsurfs; k++)
+					if (x->fsurfs[k].xs == o)
+						x->fsurfs[k].tl = no;
+			} else if (!strcmp(o->meta->name, "wl_surface") &&
+				   !strcmp(op->reqname, "frame")) {
+				for (int k = 0; k < x->nfsurfs; k++)
+					if (x->fsurfs[k].surf == o)
+						x->fsurfs[k].pend_cb = no;
+			}
 		}
 	}
 	if (flush_client(x, ci, x->deadline) == -2)
@@ -2690,6 +2780,29 @@ static void write_result(struct ctx *x, const struct program *p, FILE *out)
 			jb_fmt(&b, "}, \"grab_proto\": %s}",
 			       x->focus_grab_proto ? "true" : "false");
 		}
+		bool has_fr = false;
+		for (int k = 0; k < x->nfsurfs; k++)
+			if (x->fsurfs[k].live_at_cp)
+				has_fr = true;
+		if (has_fr) {
+			jb_raw(&b, ", \"frames\": [");
+			bool ff = true;
+			for (int k = 0; k < x->nfsurfs; k++) {
+				struct obj *so = x->fsurfs[k].surf;
+				if (!so || !x->fsurfs[k].live_at_cp || !x->fsurfs[k].app_id)
+					continue;
+				jb_fmt(&b, "%s{\"client\": \"c%d\", \"app_id\": ",
+				       ff ? "" : ", ", so->client);
+				ff = false;
+				jb_str(&b, x->fsurfs[k].app_id, strlen(x->fsurfs[k].app_id));
+				jb_fmt(&b, ", \"done\": %s, \"commit_op\": %d, \"since_ctl_ms\": %lld}",
+				       x->fsurfs[k].last_done ? "true" : "false",
+				       x->fsurfs[k].commit_op,
+				       (long long)x->fsurfs[k].since_ctl_ms);
+			}
+			jb_fmt(&b, "], \"frame_bad_buf\": %s",
+			       x->frame_bad_buf ? "true" : "false");
+		}
 	}
 	if (x->xcheck)
 		xfer_json(x, &b);
@@ -2811,7 +2924,7 @@ int run_program(const struct program *p, const struct run_opts *ro)
 		case OP_RAW: r = op_raw(x, op); break;
 		case OP_ROUNDTRIP: r = op_roundtrip(x, op); break;
 		case OP_DISPATCH: r = op_dispatch(x, op); break;
-		case OP_CTL: r = op_ctl(x, op); break;
+		case OP_CTL: r = op_ctl(x, op); x->last_ctl_ms = now_ms(); break;
 		case OP_WAIT: r = op_wait(x, op); break;
 		case OP_X11: r = op_x11(x, op); break;
 		case OP_NAME: r = op_name(x, op); break;
@@ -2874,6 +2987,44 @@ int run_program(const struct program *p, const struct run_opts *ro)
 			x->deadline = saved_dl;
 			x->focus_probing = false;
 		}
+		if (strchr(cp_cmd, 'f')) {
+			/* wait up to 350 ms for pending frame callbacks on live damaged surfaces */
+			int64_t saved_dl = x->deadline;
+			int64_t end = now_ms() + 350;
+			if (end > x->deadline)
+				x->deadline = end;
+			for (;;) {
+				bool pending = false;
+				for (int k = 0; k < x->nfsurfs; k++) {
+					struct obj *so = x->fsurfs[k].surf;
+					if (!so || !so->alive || !x->c[so->client].connected ||
+					    x->c[so->client].dead)
+						continue;
+					if (x->fsurfs[k].last_cb && x->fsurfs[k].last_damaged &&
+					    x->fsurfs[k].has_buf && !x->fsurfs[k].last_done) {
+						pending = true;
+						break;
+					}
+				}
+				if (!pending || now_ms() >= end)
+					break;
+				for (int ci = 0; ci < MAX_CLIENTS; ci++) {
+					if (!x->c[ci].connected || x->c[ci].dead)
+						continue;
+					read_events(x, ci, 20);
+					client_check(x, ci);
+				}
+			}
+			x->deadline = saved_dl;
+		}
+		for (int k = 0; k < x->nfsurfs; k++) {
+			struct obj *so = x->fsurfs[k].surf;
+			if (so && so->alive && x->c[so->client].connected &&
+			    !x->c[so->client].dead && x->fsurfs[k].last_cb &&
+			    x->fsurfs[k].last_damaged && x->fsurfs[k].has_buf &&
+			    x->fsurfs[k].app_id)
+				x->fsurfs[k].live_at_cp = true;
+		}
 	}
 	/* a slow program (many waits/timeouts) is not a compositor hang: if a
 	 * fresh connection still gets a sync reply, report timeout but exit 0 */
@@ -2928,6 +3079,8 @@ int run_program(const struct program *p, const struct run_opts *ro)
 	for (int ci = 0; ci < MAX_CLIENTS; ci++)
 		for (int k = 0; k < x->n_client_app_ids[ci]; k++)
 			free(x->client_app_ids[ci][k]);
+	for (int k = 0; k < x->nfsurfs; k++)
+		free(x->fsurfs[k].app_id);
 	free(x);
 	return rc;
 }

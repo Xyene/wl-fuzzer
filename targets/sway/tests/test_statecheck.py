@@ -547,5 +547,32 @@ check("focus_delivery_ok", S.check_focus_delivery(fsnap, res_ok, BASE_PROG) == [
 check("focus_delivery_leak", S.check_focus_delivery(fsnap, res_leak, BASE_PROG) == ["focus:leak(wlfz.w1)"])
 check("focus_delivery_grab_skipped", S.check_focus_delivery(fsnap, res_grab, BASE_PROG) == [])
 
+# frame-callback liveness checks
+fr_snap = fw_snap((100, 100, 400, 300), app_id="wlfz.w1")
+fr_snap["tree"]["nodes"][1]["nodes"][0]["floating_nodes"][0]["visible"] = True
+fr_snap["tree"]["nodes"][1]["nodes"][0]["floating_nodes"][0]["window_rect"] = {
+    "x": 0, "y": 0, "width": 400, "height": 300}
+fr_prog = BASE_PROG + "req s.frame new:cb\nreq s.damage_buffer i:0 i:0 i:10 i:10\nreq s.commit\n"
+check("frame_can_check", S.can_frame_check(fr_snap, fr_prog))
+check("frame_done_ok", S.check_frame_liveness(
+    fr_snap, [{"frames": [{"client": "c0", "app_id": "wlfz.w1", "done": True, "commit_op": 15}]}],
+    fr_prog) == [])
+check("frame_stuck_fires", S.check_frame_liveness(
+    fr_snap, [{"frames": [{"client": "c0", "app_id": "wlfz.w1", "done": False, "commit_op": 15}]}],
+    fr_prog) == ["frame:stuck"])
+sc_snap = fw_snap((100, 100, 400, 300), app_id="wlfz.w1", in_scratch=True)
+sc_prog = 'connect c0\nctl "move scratchpad"\nreq s.frame new:cb\nreq s.commit\n'
+check("frame_hidden_done_fires", S.check_frame_liveness(
+    sc_snap, [{"frames": [{"client": "c0", "app_id": "wlfz.w1", "done": True,
+                           "commit_op": 3, "since_ctl_ms": 300}]}],
+    sc_prog) == ["frame:hidden_done"])
+check("frame_hidden_done_txn_window_ok", S.check_frame_liveness(
+    sc_snap, [{"frames": [{"client": "c0", "app_id": "wlfz.w1", "done": True,
+                           "commit_op": 3, "since_ctl_ms": 50}]}],
+    sc_prog) == [])
+check("frame_hidden_undone_ok", S.check_frame_liveness(
+    sc_snap, [{"frames": [{"client": "c0", "app_id": "wlfz.w1", "done": False, "commit_op": 3}]}],
+    sc_prog) == [])
+
 print("\nFAILS:", FAIL)
 sys.exit(1 if FAIL else 0)

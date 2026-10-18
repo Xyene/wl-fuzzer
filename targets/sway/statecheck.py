@@ -109,6 +109,11 @@ CHECKS = {
     # keyboard-focus delivery check: synthetic KEY_F20 tap at checkpoint
     "focus_leak": ("client", "a client other than the owner of the tree-focused "
                    "view received a synthetic keyboard probe key"),
+    # frame-callback liveness checks at checkpoint
+    "frame_stuck": ("client", "a visible view with a damaged commit and frame callback "
+                    "did not receive wl_callback.done within 350 ms"),
+    "frame_hidden_done": ("client", "a hidden scratchpad view received wl_callback.done "
+                          "for a frame callback committed while hidden"),
     # seen by wlfz-client in programs with `xfercheck` (its xfer.faults):
     # xfer:FAULT
     "xfer_short": ("client", "a Wayland client read EOF before all of an X11 selection "
@@ -1023,6 +1028,116 @@ def check_focus_delivery(snap, results, prog_text="", enabled=DEFAULT):
     if not leaked:
         return []
     return ["focus:leak(%s)" % _norm_app_id(aid)]
+
+
+_FRAME_SKIP_RE = re.compile(
+    r"ext_session_lock|get_layer_surface|^[ \t]*(raw|rawreq)[ \t]|"
+    r"set_minimized|opacity[ \t]+(set[ \t]+)?0(?![.\d])|"
+    r"output[ \t]+\S+[ \t]+(disable|power[ \t]+off|dpms[ \t]+off)",
+    re.M,
+)
+
+
+def can_frame_check(snap, prog_text=""):
+    """Whether the program uses wl_surface.frame on a snapshot with xdg views."""
+    if not snap or not snap.get("tree") or ".frame" not in (prog_text or ""):
+        return False
+    if _FRAME_SKIP_RE.search(prog_text or ""):
+        return False
+    return any(n.get("shell") == "xdg_shell"
+               for n, _p, _ws, _scratch, _top, _gfs in _walk(snap["tree"]))
+
+
+def _last_scratch_hide_op(prog_text):
+    """Op index of the last `move ... scratchpad` if no `scratchpad show` or
+    `fullscreen` ran after it; else None."""
+    op_idx = 0
+    hide_op = None
+    for raw in (prog_text or "").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("ctl "):
+            low = line.lower()
+            if "move" in low and "scratchpad" in low:
+                hide_op = op_idx
+            if "scratchpad show" in low or "fullscreen" in low:
+                hide_op = None
+        op_idx += 1
+    return hide_op
+
+
+def check_frame_liveness(snap, results, prog_text="", enabled=DEFAULT):
+    """Check frame-callback liveness against checkpoint GET_TREE/GET_WORKSPACES:
+    - frame:stuck if a uniquely-identified visible view with a damaged commit
+      and frame callback did not get wl_callback.done
+    - frame:hidden_done if a hidden scratchpad view got done for a frame
+      callback committed after moving to scratchpad."""
+    if not ({"frame_stuck", "frame_hidden_done"} & set(enabled)):
+        return []
+    if not snap or not snap.get("tree") or not results:
+        return []
+    if _FRAME_SKIP_RE.search(prog_text or ""):
+        return []
+    r = results[-1] if isinstance(results, list) else results
+    if not isinstance(r, dict) or r.get("frame_bad_buf"):
+        return []
+    frames = r.get("frames") or []
+    if not frames:
+        return []
+    tree = snap["tree"]
+    wss = snap.get("workspaces") or []
+    vis_ws = {w.get("id") for w in wss if isinstance(w, dict) and w.get("visible")}
+    outputs = [o for o in tree.get("nodes") or [] if o.get("name") != "__i3"]
+    off_ws = set()
+    for o in outputs:
+        if o.get("power") is False or o.get("active") is False:
+            off_ws |= {w.get("id") for w in o.get("nodes") or []}
+    nodes = list(_walk(tree))
+    fs_global = any(gfs for _n, _p, _ws, _s, _t, gfs in nodes)
+    fs_ws = {ws.get("id") for n, _p, ws, _s, _t, _g in nodes
+             if ws is not None and n.get("type") in ("con", "floating_con")
+             and n.get("fullscreen_mode") == 1}
+
+    by_aid = {}
+    for n, _p, ws, scratch, _top, gfs in nodes:
+        if n.get("shell") != "xdg_shell":
+            continue
+        aid = n.get("app_id")
+        if not aid:
+            continue
+        by_aid.setdefault(aid, []).append((n, ws, scratch, gfs))
+
+    # only unambiguous app_ids (1 view in tree, 1 tracked frame entry)
+    fr_by_aid = {}
+    for fe in frames:
+        if isinstance(fe, dict) and fe.get("app_id"):
+            fr_by_aid.setdefault(fe["app_id"], []).append(fe)
+
+    hide_op = _last_scratch_hide_op(prog_text)
+    out = set()
+    for aid, entries in fr_by_aid.items():
+        if len(entries) != 1 or len(by_aid.get(aid) or ()) != 1:
+            continue
+        fe = entries[0]
+        n, ws, scratch, gfs = by_aid[aid][0]
+        rect = n.get("rect") or {}
+        wrect = n.get("window_rect") or {}
+        has_area = (rect.get("width", 0) > 0 and rect.get("height", 0) > 0
+                    and wrect.get("width", 0) > 0 and wrect.get("height", 0) > 0)
+        ws_id = ws.get("id") if ws else None
+        vis_ok = (not scratch and n.get("visible") is True and has_area
+                  and ws_id in vis_ws and ws_id not in off_ws
+                  and (not fs_global or gfs)
+                  and (ws_id not in fs_ws or (n.get("fullscreen_mode") or 0) > 0)
+                  and (n.get("opacity", 1.0) or 0) > 0)
+        if "frame_stuck" in enabled and vis_ok and not fe.get("done"):
+            out.add("frame:stuck")
+        if "frame_hidden_done" in enabled and scratch and not gfs and fe.get("done") \
+                and hide_op is not None and (fe.get("commit_op") or -1) > hide_op \
+                and (fe.get("since_ctl_ms") is None or fe.get("since_ctl_ms") >= 250):
+            out.add("frame:hidden_done")
+    return sorted(out)
 
 
 class _NonFinite(ValueError):
