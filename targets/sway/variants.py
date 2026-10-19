@@ -148,8 +148,10 @@ def p_bindings(r):
     ]
     switches = [
         "bindswitch lid:toggle nop wlfz_lid_toggle",
+        "bindswitch --locked --reload lid:on nop wlfz_lid_on_rel",
+        "bindswitch --locked --reload lid:off nop wlfz_lid_off_rel",
         "bindswitch --locked --reload tablet:on layout tabbed",
-        "bindswitch tablet:off layout default",
+        "bindswitch --reload tablet:off layout default",
     ]
     out = (_some(r, keys, 8, 30) + _some(r, flagged, 2, 8) + _some(r, mouse, 2, 8) +
            _some(r, codes, 1, 4) + _some(r, switches, 1))
@@ -256,6 +258,8 @@ def _chained_for_window(r, n):
                                "move position 10 ppt -6 px",
                                "move position 10 ppt 10 ppt",
                                "move position 40 px 40 px"]))
+    if r.random() < 0.35:
+        parts.append(r.choice(["border pixel 2", "opacity 0.9", "sticky enable"]))
     scratch = r.random() < 0.6
     if r.random() < (0.75 if scratch else 0.4):
         parts.append("mark wlfz_r%d" % n)
@@ -485,6 +489,33 @@ def p_modes(r):
     return out
 
 
+def p_vars(r):
+    """Config variables (`set $var ...`) expanded in bindings, for_window
+    rules, and workspace gaps. Keys stay disjoint from all other profiles."""
+    ws5 = r.choice(["5", "7"])
+    ws6 = r.choice(["6", "8"])
+    gap = r.choice([4, 6, 10])
+    pad = r.choice([2, 4, 8])
+    act = r.choice(["floating toggle", "layout tabbed", "sticky toggle", "nop wlfz_var_act"])
+    lines = [
+        "set $wlfz_mod Mod4",
+        "set $wlfz_ws %s" % ws5,
+        "set $wlfz_ws6 %s" % ws6,
+        "set $wlfz_mark wlfz_vm1",
+        "set $wlfz_gap %d" % gap,
+        "set $wlfz_pad %d" % pad,
+        "set $wlfz_act %s" % act,
+        "bindsym $wlfz_mod+F5 workspace number $wlfz_ws",
+        "bindsym $wlfz_mod+Shift+F5 move container to workspace number $wlfz_ws",
+        "bindsym $wlfz_mod+F6 $wlfz_act",
+        "bindsym $wlfz_mod+F7 mark --add $wlfz_mark",
+        'for_window [con_mark="$wlfz_mark"] border pixel 2, opacity 0.9',
+        "workspace $wlfz_ws gaps inner $wlfz_gap",
+        "workspace $wlfz_ws6 gaps outer $wlfz_pad",
+    ]
+    return lines[:7] + _some(r, lines[7:], 3, 7)
+
+
 PROFILES = {
     "bindings": p_bindings,
     "gestures": p_gestures,
@@ -496,6 +527,7 @@ PROFILES = {
     "outputs": p_outputs,
     "bar": p_bar,
     "modes": p_modes,
+    "vars": p_vars,
 }
 
 
