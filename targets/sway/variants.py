@@ -356,11 +356,14 @@ def p_input(r):
 
 def p_seats(r):
     """Seat config: cursor hiding, fallback, grouping, idle sources, and
-    a second seat with synth devices attached. Sometimes seat0 or every
-    seat also gets all devices (`seat seat0 attach *`, `seat * attach *`),
-    as multi-seat configs do, so seat1's devices are on two seats."""
-    seat1 = _some(r, ["kbd_1", "ptr_1", "touch_1", "tablet_0", "pad_0"], 1, 3)
-    lines = ["seat seat0 hide_cursor " + r.choice(["1000", "3000", "when-typing enable"]),
+    a second seat (seat1) with ptr_1/kbd_1/touch_1 always attached so
+    multi-seat concurrency and seat1 ctl commands have two live seats.
+    Sometimes seat0 or every seat also gets all devices (`seat seat0 attach *`,
+    `seat * attach *`), as multi-seat configs do, so seat1's devices are on
+    two seats."""
+    extra = _some(r, ["tablet_0", "pad_0"], 0, 2)
+    seat1 = ["kbd_1", "ptr_1", "touch_1"] + extra
+    lines = ["seat seat0 hide_cursor " + r.choice(["200", "500", "1000", "3000", "when-typing enable"]),
              "seat * fallback true",
              "seat seat0 keyboard_grouping " + r.choice(["none", "smart"]),
              "seat seat0 xcursor_theme default %d" % r.choice([24, 32, 48]),
@@ -368,13 +371,11 @@ def p_seats(r):
              "seat * shortcuts_inhibitor " + r.choice(["enable", "disable"]),
              "seat seat0 pointer_constraint " + r.choice(["enable", "disable"])]
     out = _some(r, lines, 2)
-    if r.random() < 0.8:
-        out += ["seat seat1 attach %s%s" % (SYNTH, d) for d in seat1]
-        out += _maybe(r, 0.5, "seat seat1 fallback false")
-        out += _maybe(r, 0.5, "seat seat1 hide_cursor %d" % r.choice([500, 2000]))
-        # drawn last, so the lines above stay those of earlier revisions
-        if r.random() < 0.35:
-            out.append(r.choice(["seat seat0 attach *", "seat * attach *"]))
+    out += ["seat seat1 attach %s%s" % (SYNTH, d) for d in seat1]
+    out += _maybe(r, 0.5, "seat seat1 fallback false")
+    out += _maybe(r, 0.5, "seat seat1 hide_cursor %d" % r.choice([200, 500, 2000]))
+    if r.random() < 0.35:
+        out.append(r.choice(["seat seat0 attach *", "seat * attach *"]))
     return out
 
 
