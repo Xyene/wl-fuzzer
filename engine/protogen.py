@@ -94,6 +94,9 @@ KINDS = [
     ("fixes", 1, 1, False, False, ["wl_fixes"]),
     ("scopy", 3, 2, True, False, ["zwlr_screencopy_manager_v1", "wl_output", "wl_seat",
                                   "wl_compositor", "xdg_wm_base", "wl_shm"]),
+    ("wlsel", 4, 2, True, False, ["wl_data_device_manager", "wl_seat", "wl_compositor",
+                                  "xdg_wm_base", "wl_shm"]),
+    ("outmgr", 3, 1, False, False, ["zwlr_output_manager_v1"]),
     ("xsel", 6, 1, True, True, ["wl_data_device_manager", "wl_seat", "wl_compositor",
                                 "xdg_wm_base", "wl_shm"]),
     ("xdnd", 3, 1, True, True, ["wl_data_device_manager", "wl_seat", "wl_compositor",
@@ -482,12 +485,16 @@ class ProtoGen:
             s.ctl("touch_up" if touch else "ptr_release")
         s.rt(dst_c)
         if accepted:
-            s.req("%s.receive" % off, sq(mime), "h:pipe_w")
+            slow = rng.random() < 0.25
+            s.req("%s.receive" % off, sq(mime), "h:pipe_w_slow" if slow else "h:pipe_w")
             if dv >= 3 and rng.random() < 0.8:
                 if pref == 4:
                     a = rng.choice([b for b in (1, 2) if b & common])
                     s.req("%s.set_actions" % off, "u:%d" % a, "u:%d" % a)
                 s.req("%s.finish" % off)
+            if slow:
+                s.rt(src_c)
+                s.add("drain")
         s.rt(dst_c)
         s.rt(src_c)
         s.rt(dst_c)
@@ -623,6 +630,209 @@ class ProtoGen:
             if rng.random() < 0.8:
                 s.req("%s.destroy" % f)
         s.rt(sc)
+
+    def _wlsel(self, s, free, xfree):
+        """Wayland-to-Wayland clipboard, primary selection, and data-control
+        paste between two clients (available on all workers, no X11 needed)."""
+        rng = s.rng
+        src_c, dst_c = free[0], free[1]
+        s.ctl("add", "ptr")
+        has_prim = "zwp_primary_selection_device_manager_v1" in self.gl
+        dcs = [(g, v) for g, v in DATA_CONTROL if g in self.gl]
+        modes = ["clip", "clip"]
+        if has_prim:
+            modes.append("prim")
+        if dcs:
+            modes.append("dc")
+        mode = rng.choice(modes)
+        size = rng.choice(SIZES[:6])
+        mimes = rng.sample(MIMES, rng.randint(1, 4))
+        mime = rng.choice(mimes)
+        slow = rng.random() < 0.25
+
+        if mode == "dc":
+            dc_iface, dc_ver = rng.choice(dcs)
+            s.add("connect", src_c)
+            s_seat = s.bind(src_c, "sseat", "wl_seat", 9)
+            s_ddm = s.bind(src_c, "sddm", "wl_data_device_manager", 3)
+            s.rt(src_c)
+            s_ptr = s.n("sptr")
+            s.req("%s.get_pointer" % s_seat, "new:" + s_ptr)
+            s_dd = s.n("sdd")
+            s.req("%s.get_data_device" % s_ddm, "new:" + s_dd, "o:" + s_seat)
+            self._window(s, src_c, "sw")
+            s.add("connect", dst_c)
+            d_seat = s.bind(dst_c, "dseat", "wl_seat", 9)
+            dcm = s.bind(dst_c, "dcm", dc_iface, dc_ver)
+            s.rt(dst_c)
+            dcd = s.n("dcd")
+            s.req("%s.get_data_device" % dcm, "new:" + dcd, "o:" + d_seat)
+            s.rt(dst_c)
+            if rng.random() < 0.5:
+                # Wayland client sets selection, data-control client reads it
+                s.ctl("ptr_move", ("focused", "content"))
+                s.ctl("ptr_press")
+                s.ctl("ptr_release")
+                s.rt(src_c, 2)
+                s.add("sendsize", src_c, size)
+                src = self._source(s, src_c, s_ddm, mimes)
+                s.req("%s.set_selection" % s_dd, "o:" + src, "u:$ev:%s.button.0" % s_ptr)
+                s.rt(src_c)
+                s.rt(dst_c)
+                off = s.n("dcoff")
+                s.add("name", off, "o:$ev:%s.selection.0" % dcd)
+                s.req("%s.receive" % off, sq(mime), "h:pipe_w_slow" if slow else "h:pipe_w")
+                if rng.random() < 0.2:
+                    s.req("%s.destroy" % src)
+                s.rt(src_c)
+                if slow:
+                    s.add("drain")
+                s.rt(dst_c)
+                s.req("%s.destroy" % off)
+            else:
+                # data-control client sets selection, Wayland client reads it
+                s.add("sendsize", dst_c, size)
+                dcsrc = s.n("dcsrc")
+                s.req("%s.create_data_source" % dcm, "new:" + dcsrc)
+                for m in mimes:
+                    s.req("%s.offer" % dcsrc, sq(m))
+                s.req("%s.set_selection" % dcd, "o:" + dcsrc)
+                s.rt(dst_c)
+                s.ctl("ptr_move", ("focused", "content"))
+                s.ctl("ptr_press")
+                s.ctl("ptr_release")
+                s.rt(src_c, 2)
+                off = s.n("soff")
+                s.add("name", off, "o:$ev:%s.selection.0" % s_dd)
+                s.req("%s.receive" % off, sq(mime), "h:pipe_w_slow" if slow else "h:pipe_w")
+                s.rt(dst_c)
+                if slow:
+                    s.add("drain")
+                s.rt(src_c)
+                s.req("%s.destroy" % off)
+            s.rt(dst_c)
+            s.rt(src_c)
+            return
+
+        prim = mode == "prim"
+        devs = {}
+        for c in (dst_c, src_c):
+            s.add("connect", c)
+            seat = s.bind(c, c + "seat", "wl_seat", 9)
+            if prim:
+                dm = s.bind(c, c + "psm", "zwp_primary_selection_device_manager_v1", 1)
+            else:
+                dm = s.bind(c, c + "ddm", "wl_data_device_manager", 3)
+            s.rt(c)
+            ptr = s.n(c + "ptr")
+            s.req("%s.get_pointer" % seat, "new:" + ptr)
+            dd = s.n(c + "dd")
+            s.req("%s.%s" % (dm, "get_device" if prim else "get_data_device"),
+                  "new:" + dd, "o:" + seat)
+            devs[c] = (dm, ptr, dd)
+        wdst = self._window(s, dst_c, "dw")
+        self._window(s, src_c, "sw")
+        self._resize(s, wdst)
+        s_dm, s_ptr, s_dd = devs[src_c]
+        d_dm, _, d_dd = devs[dst_c]
+        s.ctl("ptr_move", ("focused", "content"))
+        s.ctl("ptr_press")
+        s.ctl("ptr_release")
+        s.rt(src_c, 2)
+        s.add("sendsize", src_c, size)
+        if prim:
+            src = s.n("psrc")
+            s.req("%s.create_source" % s_dm, "new:" + src)
+            for m in mimes:
+                s.req("%s.offer" % src, sq(m))
+        else:
+            src = self._source(s, src_c, s_dm, mimes)
+        s.req("%s.set_selection" % s_dd, "o:" + src, "u:$ev:%s.button.0" % s_ptr)
+        s.rt(src_c)
+        # click dst window so it receives keyboard focus + selection offer
+        s.ctl("ptr_move", ("view", 0, "content"))
+        s.ctl("ptr_press")
+        s.ctl("ptr_release")
+        s.rt(dst_c, 2)
+        off = s.n("seloff")
+        s.add("name", off, "o:$ev:%s.selection.0" % d_dd)
+        s.req("%s.receive" % off, sq(mime), "h:pipe_w_slow" if slow else "h:pipe_w")
+        r = rng.random()
+        if r < 0.15:
+            s.req("%s.destroy" % src)
+        elif r < 0.25:
+            s.add("disconnect", src_c)
+        elif r < 0.35:
+            s.req("%s.set_selection" % s_dd, "o:null", "u:$ev:%s.button.0" % s_ptr)
+        if r >= 0.25 or r < 0.15:
+            s.rt(src_c)
+        if slow:
+            s.add("drain")
+        s.rt(dst_c)
+        s.req("%s.destroy" % off)
+        s.rt(dst_c)
+
+    def _outmgr(self, s, free, xfree):
+        """wlr-output-management test/apply flow with realistic modes, scales
+        (<= 4), transforms, and positions."""
+        rng = s.rng
+        c = free[0]
+        s.add("connect", c)
+        omv = min(rng.choice([4, 4, 2]), self.gl.get("zwlr_output_manager_v1", 4))
+        om = s.bind(c, "om", "zwlr_output_manager_v1", omv)
+        s.rt(c)
+        h0 = s.n("h0")
+        s.add("name", h0, "o:$ev:%s.head.0" % om)
+        m0 = s.n("m0")
+        s.add("name", m0, "o:$ev:%s.mode.0" % h0)
+        modes = [(1280, 800, 60000), (1366, 768, 60000), (1920, 1080, 60000),
+                 (1920, 1080, 120000), (2560, 1440, 60000), (1024, 768, 75000)]
+        scales = ["1", "1.25", "1.5", "2", "3", "4"]
+
+        def configure(tag, apply_it):
+            cfg = s.n("cfg_" + tag)
+            s.req("%s.create_configuration" % om, "new:" + cfg, "u:$ev:%s.done.0" % om)
+            ch = s.n("ch_" + tag)
+            s.req("%s.enable_head" % cfg, "new:" + ch, "o:" + h0)
+            if rng.random() < 0.4:
+                s.req("%s.set_mode" % ch, "o:" + m0)
+            else:
+                w, h, hz = rng.choice(modes)
+                s.req("%s.set_custom_mode" % ch, "i:%d" % w, "i:%d" % h, "i:%d" % hz)
+            if rng.random() < 0.6:
+                s.req("%s.set_scale" % ch, "f:" + rng.choice(scales))
+            if rng.random() < 0.6:
+                s.req("%s.set_transform" % ch, "i:%d" % rng.randint(0, 7))
+            if rng.random() < 0.5:
+                s.req("%s.set_position" % ch, "i:%d" % rng.choice([0, 1280, -1280]),
+                      "i:%d" % rng.choice([0, 800]))
+            if omv >= 4 and rng.random() < 0.4:
+                s.req("%s.set_adaptive_sync" % ch, "u:%d" % rng.choice([0, 1]))
+            s.req("%s.%s" % (cfg, "apply" if apply_it else "test"))
+            s.rt(c)
+            if rng.random() < 0.85:
+                s.req("%s.destroy" % cfg)
+                s.rt(c)
+
+        if rng.random() < 0.45:
+            configure("t", False)
+        configure("a", True)
+        if rng.random() < 0.3:
+            # restore a clean baseline mode/transform/scale
+            cfg = s.n("cfg_r")
+            s.req("%s.create_configuration" % om, "new:" + cfg, "u:$ev:%s.done.0" % om)
+            ch = s.n("ch_r")
+            s.req("%s.enable_head" % cfg, "new:" + ch, "o:" + h0)
+            s.req("%s.set_custom_mode" % ch, "i:1280", "i:800", "i:60000")
+            s.req("%s.set_scale" % ch, "f:1")
+            s.req("%s.set_transform" % ch, "i:0")
+            s.req("%s.set_position" % ch, "i:0", "i:0")
+            s.req("%s.apply" % cfg)
+            s.rt(c)
+            s.req("%s.destroy" % cfg)
+        if rng.random() < 0.35:
+            s.req("%s.stop" % om)
+        s.rt(c)
 
     def _xsel(self, s, free, xfree):
         rng = s.rng
