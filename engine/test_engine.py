@@ -482,12 +482,16 @@ check("per_boot_and_int", isinstance(vb_int & vb2_int, int))
 
 # reload cap and wait budget charging in _enforce_limits
 m_lim = Mutator(MODEL, rng=random.Random(1))
-p_rel = Program.parse('connect c0\nctl "reload"\nctl "reload"\nctl "reload"\nwait 350\nroundtrip c0\n')
+p_rel = Program.parse('connect c0\nctl "reload"\nctl "reload"\nctl "reload"\nwait 550\nroundtrip c0\n')
 m_lim._enforce_limits(p_rel)
 reloads_left = [l for l in p_rel.lines if l.kind == "ctl" and l.fields == ['"reload"']]
 waits_left = [int(l.fields[0]) for l in p_rel.lines if l.kind == "wait"]
 check("enforce_reload_cap", len(reloads_left) == 1)
 check("enforce_reload_wait_charge", waits_left == [Mutator.MAX_WAIT_MS - Mutator.RELOAD_WAIT_MS])
+p_tw = Program.parse("connect c0\nroundtrip c0\n")
+m_tw = Mutator(MODEL, ctl=Ctl(allow=[r".*"], samples=["focus next"]), rng=random.Random(5))
+m_tw.m_time_wait(p_tw)
+check("m_time_wait_inserts_wait", any(l.kind == "wait" and int(l.fields[0]) >= 150 for l in p_tw.lines))
 
 # client death header: truncate dead tail ops or move killing op to tail
 from mutate import strip_died_header

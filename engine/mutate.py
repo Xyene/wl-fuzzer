@@ -112,6 +112,7 @@ class Mutator:
             # last, so that weight 0 draws exactly what it drew before
             (txn.weight if txn else 0, self.m_txn),
             (proto.weight if proto else 0, self.m_proto),
+            (1 if ctl else 0, self.m_time_wait),
         ]
 
     # -- entry points -------------------------------------------------------
@@ -212,7 +213,7 @@ class Mutator:
         return self.rng.choice(idxs) + 1
 
     MAX_OPS = 512          # keep programs small so cases + minimize stay cheap
-    MAX_WAIT_MS = 400      # cap total sleep so a program can't fake a hang (5s)
+    MAX_WAIT_MS = 600      # cap total sleep so a program can't fake a hang (5s)
     MAX_RELOADS = 1        # cap config reloads per program (each costs ~200 ms)
     RELOAD_WAIT_MS = 200   # charged against MAX_WAIT_MS per reload
 
@@ -717,6 +718,49 @@ class Mutator:
         (engine/protogen.py)."""
         if self.proto:
             self.proto.mutate(prog, self.rng, self)
+
+    def m_time_wait(self, prog):
+        """Insert a short time-dependent sequence (key repeat, urgency timer,
+        hide_cursor timer, or bar hidden_state) with a realistic wait."""
+        if not self.ctl:
+            return
+        at, _ = self._pick_insert(prog)
+        mode = self.rng.randrange(4)
+        seq = []
+        if mode == 0:
+            # key repeat hold (sway default repeat_delay 200-600 ms)
+            k = self.rng.choice(["KEY_LEFTMETA KEY_LEFT", "KEY_LEFTMETA KEY_F",
+                                 "KEY_A", "KEY_LEFT", "KEY_LEFTMETA KEY_1"])
+            ms = self.rng.choice([250, 350, 500])
+            seq = [("ctl", "synth add kbd"), ("ctl", "synth kbd press " + k),
+                   ("wait", str(ms)), ("ctl", "synth kbd release " + k)]
+        elif mode == 1:
+            # urgency hint timeout (force_display_urgency_hint 500 ms)
+            seq = [("ctl", "urgent enable"), ("wait", str(self.rng.choice([300, 550])))]
+            if self.rng.random() < 0.5:
+                seq.append(("ctl", "focus next"))
+        elif mode == 2:
+            # cursor auto-hide timer (seat hide_cursor 200 ms)
+            seq = [("ctl", "seat seat0 hide_cursor 200"),
+                   ("ctl", "seat seat0 cursor move 10 10"),
+                   ("wait", "250"),
+                   ("ctl", "seat seat0 cursor move -10 -10")]
+        else:
+            # bar hidden_state toggle across a short wait
+            seq = [("ctl", "bar mode hide"), ("ctl", "bar hidden_state show"),
+                   ("wait", str(self.rng.choice([150, 300]))),
+                   ("ctl", "bar hidden_state hide")]
+        out = []
+        for kind, val in seq:
+            if kind == "ctl":
+                if not self._ctl_ok(val):
+                    continue
+                out.append(Line("ctl", [quote(val)]))
+            else:
+                out.append(Line("wait", [val]))
+        if not out:
+            return
+        prog.lines[at:at] = out
 
     def m_op_insert_roundtrip(self, prog):
         at, st = self._pick_insert(prog)

@@ -580,7 +580,7 @@ static int parse_op(struct pstate *ps, struct op *op, char **t, int n)
 		int64_t ms;
 		if (n != 2 || !parse_num(t[1], 0, 1 << 30, &ms))
 			return perr(ps, "wait MS");
-		op->ms = ms > 100 ? 100 : (int)ms;
+		op->ms = ms > 600 ? 600 : (int)ms;
 		return 0;
 	}
 	return perr(ps, "unknown op '%.32s'", k);
