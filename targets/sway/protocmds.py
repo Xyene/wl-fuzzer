@@ -66,4 +66,34 @@ def cmd(action, *a):
         return "synth ptr2 click BTN_LEFT %s" % _pos(a[0])
     if action == "seat_attach":
         return "seat %s attach 0:0:wlfz_synth_%s" % (a[0], a[1])
+    if action == "create_output":
+        return "create_output"
+    if action == "output_unplug":
+        return "output %s unplug" % a[0]
+    if action == "output_mode":
+        return "output %s mode %s" % (a[0], a[1])
+    if action == "output_scale":
+        return "output %s scale %s" % (a[0], a[1])
+    if action == "output_transform":
+        return "output %s transform %s" % (a[0], a[1])
+    if action == "unplug":
+        return "synth unplug %s" % a[0]
+    if action == "swipe_begin":
+        return "synth ptr swipe begin %d" % a[0]
+    if action == "swipe_update":
+        return "synth ptr swipe update %d %d" % (a[0], a[1])
+    if action == "swipe_end":
+        return "synth ptr swipe end%s" % (" cancel" if a and a[0] else "")
+    if action == "pinch_begin":
+        return "synth ptr pinch begin %d" % a[0]
+    if action == "pinch_update":
+        return "synth ptr pinch update %d %d %s %s" % (a[0], a[1], a[2], a[3])
+    if action == "pinch_end":
+        return "synth ptr pinch end%s" % (" cancel" if a and a[0] else "")
+    if action == "hold_begin":
+        return "synth ptr hold begin %d" % a[0]
+    if action == "hold_end":
+        return "synth ptr hold end%s" % (" cancel" if a and a[0] else "")
+    if action == "kbd_tap":
+        return "synth kbd tap %s" % a[0]
     raise ValueError("unknown proto input action %r" % action)
