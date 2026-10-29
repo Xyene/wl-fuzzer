@@ -433,6 +433,16 @@ def classify(report, log_tail, exit_code, sig, hang=False, ubsan_fatal=True, rul
     out = {"kind": kind, "exit_code": exit_code, "signal": sig,
            "summary": summary[:500], "stack_sig": sig_str,
            "report": orig_report[-65536:], "log_tail": orig_tail[-8192:]}
+    if kind == "asan" and "use-after-free" in summary:
+        uaf_text = text[m_asan.start():] if m_asan else text
+        m_freed = re.search(r"^freed by thread T\d+ here:", uaf_text, re.M)
+        m_alloc = re.search(r"^previously allocated by thread T\d+ here:", uaf_text, re.M)
+        freed_sig = stack_signature(parse_frames(uaf_text[m_freed.end():]), rules) if m_freed else ""
+        alloc_sig = stack_signature(parse_frames(uaf_text[m_alloc.end():]), rules) if m_alloc else ""
+        if freed_sig or alloc_sig:
+            out["freed_sig"] = freed_sig
+            out["alloc_sig"] = alloc_sig
+            out["uaf_key"] = "%s||%s" % (sig_str, freed_sig or alloc_sig)
     if hinfo is not None:
         out["hang"] = hinfo
     return out
