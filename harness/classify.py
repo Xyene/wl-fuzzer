@@ -44,7 +44,8 @@ _FRAME_RE = re.compile(r"^\s*#(\d+)\s+0x[0-9a-fA-F]+\s+(?:in\s+(\S+)\s*)?(.*)$")
 _SAN_FUNC_RE = re.compile(
     r"^(__interceptor_|__interceptor_trampoline_|__asan|__ubsan|__sanitizer|"
     r"__lsan|___interceptor|_interceptor|__libc_|__GI_|_start$|raise$|abort$|"
-    r"__pthread_kill|pthread_kill|__restore_rt|__cxa_)")
+    r"__pthread_kill|pthread_kill|__restore_rt|__cxa_|"
+    r"malloc$|calloc$|realloc$|strdup$|strndup$)")
 NOT_OURS_RE = re.compile(r"(subprojects/(wayland|pixman|libdrm|libxkbcommon)/|"
                          r"libwayland|libpixman|libdrm|libxkbcommon|libc\.so|"
                          r"libasan|libubsan|ld-linux)")
@@ -90,6 +91,34 @@ def stack_signature(frames, rules=None):
             other.append(f)
     sig = ours[:3] or other[:3]
     return "|".join(sig)
+
+
+_LSAN_BLOCK_RE = re.compile(
+    r"^Direct leak of (\d+) byte\(s\) in (\d+) object\(s\) allocated from:\n((?:[ \t]+#.*\n)+)",
+    re.M)
+_LSAN_STARTUP_FUNCS = frozenset({
+    "init_signals", "server_init", "load_main_config", "root_create",
+    "root_create_scratch", "wlr_backend_start",
+})
+
+
+def lsan_direct_leaks(text, rules=None):
+    """Parse Direct leak blocks from a LeakSanitizer report, keeping only
+    leaks with at least one compositor/wlroots frame and excluding single-object
+    startup allocations. Returns [(objs, bytes, sig), ...] sorted descending."""
+    rules = rules or DEFAULT_RULES
+    found = []
+    for m in _LSAN_BLOCK_RE.finditer(text):
+        nbytes, nobjs = int(m.group(1)), int(m.group(2))
+        frames = parse_frames(m.group(3))
+        ours = [_clean_func(f) for f, loc in frames if _is_ours(f, loc, rules)]
+        if not ours:
+            continue
+        if nobjs == 1 and (_LSAN_STARTUP_FUNCS & set(ours)):
+            continue
+        found.append((nobjs, nbytes, "|".join(ours[:3])))
+    found.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    return found
 
 
 def _first_match(text, pats):
@@ -362,6 +391,7 @@ def classify(report, log_tail, exit_code, sig, hang=False, ubsan_fatal=True, rul
     text = report + "\n" + log_tail
     kind, summary, stack_from = None, "", report or log_tail
     m_asan = re.search(r"^.*ERROR: AddressSanitizer: (.*)$", text, re.M)
+    m_lsan = re.search(r"^.*ERROR: LeakSanitizer: (.*)$", text, re.M)
     m_ubsan = re.search(r"^(.*runtime error: .*)$", text, re.M)
     m_assert = _first_match(text, [r"^(.*Assertion .* failed.*)$"] + list(rules.abort_patterns))
     m_abrt = m_asan if (m_asan and "ABRT" in m_asan.group(1)) else None
@@ -371,6 +401,7 @@ def classify(report, log_tail, exit_code, sig, hang=False, ubsan_fatal=True, rul
     m_rss = re.search(r"^==\d+==AddressSanitizer: ((hard rss limit exhausted|"
                       r"out of memory|allocator is out of memory)[^\n]*)$", text, re.M)
     hinfo = None
+    lsan_ours = []
     if hang:
         kind = "hang"
         summary = rules.hang_summary
@@ -401,6 +432,19 @@ def classify(report, log_tail, exit_code, sig, hang=False, ubsan_fatal=True, rul
         kind = "asan"
         summary = "AddressSanitizer: " + m_rss.group(1).strip()
         stack_from = ""  # reported from ASan's background thread: no useful stack
+    elif m_lsan:
+        kind = "leak"
+        ms = re.search(r"^SUMMARY: AddressSanitizer: (\d+ byte\(s\) leaked in \d+ allocation\(s\)\.?)",
+                       text, re.M)
+        lsan_ours = lsan_direct_leaks(text[m_lsan.start():], rules)
+        if lsan_ours:
+            nobjs, nbytes, _lsig = lsan_ours[0]
+            summary = "LeakSanitizer: %d byte(s) in %d object(s) (%s)" % (
+                nbytes, nobjs, ms.group(1) if ms else m_lsan.group(1).strip())
+        else:
+            summary = "LeakSanitizer: " + (ms.group(1) if ms else m_lsan.group(1).strip())
+        m_dir = re.search(r"^(Direct|Indirect) leak of .*$", text[m_lsan.start():], re.M)
+        stack_from = text[m_lsan.start() + m_dir.start():] if m_dir else text[m_lsan.start():]
     elif m_ubsan:
         kind = "ubsan"
         summary = re.sub(r"^.*?runtime error: ", "UBSan: ", m_ubsan.group(1).strip())
@@ -424,6 +468,8 @@ def classify(report, log_tail, exit_code, sig, hang=False, ubsan_fatal=True, rul
         summary = "%s exited with code %s" % (rules.name, exit_code)
     if hinfo is not None:
         sig_str = hsig
+    elif kind == "leak" and lsan_ours:
+        sig_str = lsan_ours[0][2]
     else:
         sig_str = stack_signature(parse_frames(stack_from), rules)
     if not sig_str:
@@ -443,6 +489,8 @@ def classify(report, log_tail, exit_code, sig, hang=False, ubsan_fatal=True, rul
             out["freed_sig"] = freed_sig
             out["alloc_sig"] = alloc_sig
             out["uaf_key"] = "%s||%s" % (sig_str, freed_sig or alloc_sig)
+    if kind == "leak":
+        out["leak_ours"] = bool(lsan_ours)
     if hinfo is not None:
         out["hang"] = hinfo
     return out
