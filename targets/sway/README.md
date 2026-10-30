@@ -826,12 +826,30 @@ Each check holds on a correct sway in any state a program can leave:
   is `invalid_json` instead. `percent_range` and `percent_sum`: `percent` is
   (width / parent width) * (height / parent height) of the pending
   sizes, so a laid-out tiled container is within [0, 1] and a split's
-  children add up to at most 1. Not for floating or fullscreen
-  containers (they may be larger than their workspace), not for tiling
-  behind a fullscreen container (`arrange_workspace` skips it) or on a
-  powered-off output (`arrange_output` skips it), not while any
-  container is global fullscreen, even a hidden scratchpad one
-  (`arrange_root` then lays out only that one), and not for a size <= 0.
+  children add up to at most 1. `layout_tiling` checks that `splith`/`splitv`
+  children stay ordered, non-overlapping, and aligned on the cross axis
+  with consistent gaps; `layout_bounds` checks that tiled views stay within
+  their workspace; `window_rect_bounds` checks that each view's
+  `window_rect` fits within its container `rect`. `for_window_size` and
+  `ctl_resize_size` check floating container sizes against expected sizes
+  from config `for_window ... resize set` rules and the last `ctl`
+  `resize set` command (accounting for SSD decoration height and
+  floating min/max clamps). None of these geometry checks run on tiling
+  behind a fullscreen container (`arrange_workspace` skips it), on a
+  powered-off output (`arrange_output` skips it), while any container is
+  global fullscreen (`arrange_root` lays out only that one), or for a
+  size <= 0.
+- Keyboard-focus delivery (`focus_leak`): on `-input` builds, when a
+  checkpoint has an unambiguous focused `xdg_shell` view without active
+  grabs or session locks, the harness taps `KEY_F20` and verifies no other
+  client receives it (`focus:leak(APP_ID)`).
+- Frame-callback liveness (`frame_stuck`, `frame_hidden_done`): tracks
+  per-surface `wl_surface.frame` callbacks committed with damage and a
+  valid buffer; flags `frame:stuck` when a visible, unoccluded view does
+  not receive `wl_callback.done` after the checkpoint drain, and
+  `frame:hidden_done` when a view settled in the scratchpad (> 250 ms
+  after the last `ctl`, past sway's 200 ms transaction timeout) still
+  receives `done` for a callback committed after hiding.
 
 Not checked: a tiled container with a negative size. Tabs or stacks
 nested in too little space give one, and sway clamps the view

@@ -209,7 +209,13 @@ compositor to act in order. Each insertion is one whole flow on clients
 the program doesn't use: a security context with sandboxed clients,
 drag and drop between two windows by touch or pointer with a drag icon,
 a tablet tool's cursor set by `wp_cursor_shape_v1` and `set_cursor`,
-`wl_fixes`, screencopy with the cursor overlaid while it moves, and on
+`wl_fixes`, screencopy with the cursor overlaid while it moves,
+Wayland-to-Wayland clipboard/primary/data-control paste (`wlsel`),
+`zwlr_output_manager_v1` test/apply configurations (`outmgr`), wlroots
+object-lifetime sequences (transient seat destruction during active
+drag/grab/constraint/inhibitor/tablet use, output unplug/reconfigure
+during drag/popup/layer-surface use, input hotplug mid-gesture/drag,
+and manager-before-child teardown orderings), and on
 X11 workers the clipboard and primary selection both ways across
 Xwayland (with INCR) and a Wayland drag over an X window. The input comes
 from the target (sway: `synth`, so `-input` builds); flows that need it
@@ -228,10 +234,20 @@ counts but keeps nothing for a state. `stats.json` counts `states`
 (distinct features), `state_sigs` (distinct whole samples),
 `state_kept` and `state_flaky`; `worker*/states.txt` lists the first
 5000 new features per worker. `--state-max-share F` stops keeping
-programs for a state once they are F of the corpus. Findings record
+programs for a state once they are F of the corpus, and
+`--state-feedback-workers N` limits state-feedback sampling to the first
+N coverage workers. Findings record
 `state_checkpoints` in `repro.json`, and `run.sh`, `minimize` and
 `triage` replay with the checkpoints on (`cmin` keeps programs for
 their edges only).
+
+Resume and persistence: when resuming into an existing `--out`, the engine
+preloads confirmed buckets from `<out>/{crashes,hangs,state}` alongside
+`--known` and restores the persisted coverage virgin map (`virgin.bin`,
+keyed to the target build fingerprint and map size) so restarts skip
+re-priming (`--reprime` forces priming). Compositor crashes during startup
+(`BootCrash`) are recorded under `crashes/` (`boot_crashes` in
+`stats.json`) and retried with a fresh variant before failing a worker.
 
 Hangs land in `out/run1/hangs/<bucket>/`. When the compositor stops
 answering, the harness samples its stack with gdb before killing it
@@ -240,10 +256,10 @@ sha1 of `"hang|" + stack_sig`, so programs stuck in the same place share
 one bucket, counted in `hits` like crashes. `repro.json` keeps the
 `stack_sig`, the hang `type` (loop, blocked, idle, ...), the program's
 own sha1 (`program_sha`) and the re-run's sig (`confirm_stack_sig`);
-`hang-stacks.txt` and `report.txt` have the raw samples. A hang without
-a usable stack (the client timed out but the compositor still answers,
-no gdb, or a compositor busy with no common stuck point) is bucketed by
-the program's sha1 instead (`"bucket_key": "program"`).
+`hang-stacks.txt` and `report.txt` have the raw samples. Client timeouts
+where the compositor stays responsive (no compositor hang stack) are
+counted in `client_timeouts` / `client_timeouts.json` rather than creating
+per-program hang buckets.
 State checks find bugs that leave the compositor's state wrong without
 crashing. With `--state-checks` (default: the target's default set; `none`
 turns them off), every case is run with `wlfz-client --checkpoint`: when
@@ -267,7 +283,10 @@ so a use-after-free in teardown becomes a finding in `crashes/` of kind
 `exit`, keyed by `"exit|" + stack_sig`. It is confirmed by replaying the
 last programs and then the whole history since the boot, and not
 minimized (`fuzz.py minimize` can do that later). `--no-exit-reports`
-turns this off. Leak detection stays off.
+turns this off. `--lsan-worker` enables LeakSanitizer (`detect_leaks=1`)
+on one worker's fuzzing boots so periodic restarts record compositor/wlroots
+direct leaks in `crashes/` (`kind: "leak"`, keyed by `"leak|" + stack_sig`,
+skipping third-party and one-time startup allocations).
 
 `repro_c/wlfz2c.py` turns a program into a standalone C reproducer that needs
 only libwayland-client.
