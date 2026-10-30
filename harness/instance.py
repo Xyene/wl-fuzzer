@@ -43,6 +43,11 @@ REPO = os.path.dirname(HERE)
 COV_LIB_DIR = os.path.join(REPO, "coverage", "build")
 UBSAN_SUPP = os.path.join(HERE, "ubsan.supp")
 MAP_SIZE = 1024 * 1024
+# struct sockaddr_un.sun_path is 108 bytes (107 + NUL); reserve 32 bytes for
+# compositor socket names such as "sway-ipc.<uid>.<pid>.sock" and "/".
+SUN_PATH_MAX = 107
+SOCK_NAME_RESERVE = 32
+MAX_RUN_DIR_BYTES = SUN_PATH_MAX - SOCK_NAME_RESERVE
 
 
 class StartError(RuntimeError):
@@ -195,9 +200,23 @@ class Instance:
     def start(self, timeout=10):
         if self.proc is not None:
             raise RuntimeError("already started")
-        self.dir = tempfile.mkdtemp(prefix="wlfz-w%d-" % self.worker_id, dir=self.base_dir)
+        base = self.base_dir
+        self.dir = tempfile.mkdtemp(prefix="wlfz-w%d-" % self.worker_id, dir=base)
+        run = os.path.join(self.dir, "run")
+        if len(run.encode("utf-8", "surrogateescape")) > MAX_RUN_DIR_BYTES:
+            if base != "/tmp" and os.path.isdir("/tmp"):
+                shutil.rmtree(self.dir, ignore_errors=True)
+                self.dir = tempfile.mkdtemp(prefix="wlfz-w%d-" % self.worker_id, dir="/tmp")
+                run = os.path.join(self.dir, "run")
+            if len(run.encode("utf-8", "surrogateescape")) > MAX_RUN_DIR_BYTES:
+                shutil.rmtree(self.dir, ignore_errors=True)
+                self.dir = None
+                raise StartError(
+                    "XDG_RUNTIME_DIR %r is %d bytes (limit %d for Unix sun_path %d)"
+                    % (run, len(run.encode("utf-8", "surrogateescape")),
+                       MAX_RUN_DIR_BYTES, SUN_PATH_MAX))
         self._ub_offs = {}
-        self.run_dir = run = os.path.join(self.dir, "run")
+        self.run_dir = run
         os.mkdir(run, 0o700)
         os.chmod(run, 0o700)
         strip = {"WAYLAND_DISPLAY", "DISPLAY", "WAYLAND_SOCKET", "LD_PRELOAD"}
