@@ -42,7 +42,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
 COV_LIB_DIR = os.path.join(REPO, "coverage", "build")
 UBSAN_SUPP = os.path.join(HERE, "ubsan.supp")
-MAP_SIZE = 256 * 1024
+MAP_SIZE = 1024 * 1024
 
 
 class StartError(RuntimeError):
