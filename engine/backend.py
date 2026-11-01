@@ -472,7 +472,10 @@ class InstanceBackend:
                 for line in f:
                     line = line.strip()
                     if line:
-                        results.append(json.loads(line))
+                        try:
+                            results.append(json.loads(line))
+                        except json.JSONDecodeError:
+                            pass
         except FileNotFoundError:
             pass
         for r in results:

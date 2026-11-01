@@ -1023,10 +1023,11 @@ class Worker:
             # calibrate=True is a fuzzing boot; the others re-run a finding
             if calibrate and self.config_variants:
                 self.pick_variant()
+            use_lsan = (self.lsan and calibrate) or detect_leaks
             bk = make_backend(self.build, self.wid, self.coverage, self.mock,
                               seed=self.rng.randrange(1 << 30),
                               ubsan_halt=not self.ubsan_nonfatal, spec=self.spec(),
-                              detect_leaks=(self.lsan and calibrate) or detect_leaks)
+                              **({"detect_leaks": True} if use_lsan else {}))
             try:
                 bk.start()
                 self.bk = bk
