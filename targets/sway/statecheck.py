@@ -1317,14 +1317,13 @@ def _check_layout_geometry(nodes, outputs, add):
                 ws.get("id") in stale or p is None:
             continue
         if t in ("con", "floating_con") and _is_view(n):
-            r = n.get("rect") or {}
-            rw, rh = r.get("width", 0), r.get("height", 0)
+            _, _, rw, oh = _outer_box(n, p)
             wr = n.get("window_rect") or {}
-            if rw > 0 and rh > 0 and wr:
+            if rw > 0 and oh > 0 and wr:
                 wx, wy = wr.get("x", 0), wr.get("y", 0)
                 ww, wh = wr.get("width", 0), wr.get("height", 0)
                 if wx < 0 or wy < 0 or ww < 0 or wh < 0 or \
-                        (ww > 1 and wx + ww > rw) or (wh > 1 and wy + wh > rh):
+                        (ww > 1 and wx + ww > rw) or (wh > 1 and wy + wh > oh):
                     add("tree", "window_rect_bounds", t)
         kids = n.get("nodes") or []
         if not kids:
