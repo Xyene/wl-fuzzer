@@ -13,8 +13,9 @@ read yet) is not reported.
 
 `client_violations(results, names)` turns what the client itself saw
 into violations: its lock_leaks as lock:leak(EVENT), its `xfercheck`
-faults as xfer:FAULT, those whose check (lock_leak, xfer_FAULT) is in
-`names` (None: all).
+faults as xfer:FAULT, and its silently-accepted invalid enum arguments
+as enum:IFACE.REQ.ARG, filtered to those whose check (lock_leak,
+xfer_FAULT, invalid_enum) is in `names` (None: all).
 """
 import os
 import selectors
@@ -36,7 +37,66 @@ def client_violations(results, names=None):
         for f in (x.get("faults") or []) if isinstance(x, dict) else []:
             if names is None or "xfer_" + f in names:
                 out.add("xfer:%s" % f)
+        if names is None or "invalid_enum" in names:
+            for e in (r.get("enum_accepted") or []):
+                if isinstance(e, dict) and e.get("iface") and e.get("request") and e.get("arg"):
+                    out.add("enum:%s.%s.%s" % (e["iface"], e["request"], e["arg"]))
     return sorted(out)
+
+
+def client_enum_details(results):
+    """Map 'enum:IFACE.REQ.ARG' -> first enum_accepted record from client results."""
+    out = {}
+    for r in results if isinstance(results, list) else [results]:
+        if not isinstance(r, dict):
+            continue
+        for e in (r.get("enum_accepted") or []):
+            if isinstance(e, dict) and e.get("iface") and e.get("request") and e.get("arg"):
+                k = "enum:%s.%s.%s" % (e["iface"], e["request"], e["arg"])
+                out.setdefault(k, dict(e))
+    return out
+
+
+_KNOWN_IPC_ENUM_STRS = {
+    "content_type": {"none", "photo", "video", "game"},
+    "border": {"none", "normal", "pixel", "csd"},
+    "transform": {"normal", "90", "180", "270", "flipped", "flipped-90", "flipped-180", "flipped-270"},
+    "orientation": {"none", "horizontal", "vertical"},
+    "layout": {"none", "splith", "splitv", "stacked", "tabbed", "output", "dockarea"},
+}
+
+
+def enum_surfaced(snap, detail):
+    """Check whether an accepted invalid enum value surfaced in a compositor
+    state snapshot (e.g. sway IPC GET_TREE / GET_WORKSPACES / GET_SEATS).
+    Returns a sorted list of matching 'path=value' strings (empty if not seen)."""
+    if not snap or not isinstance(detail, dict):
+        return []
+    val = detail.get("value")
+    arg = str(detail.get("arg") or "")
+    hits = []
+    stack = [(snap, "")]
+    while stack:
+        obj, path = stack.pop()
+        if isinstance(obj, dict):
+            for k, v in obj.items():
+                p = "%s.%s" % (path, k) if path else str(k)
+                if k in _KNOWN_IPC_ENUM_STRS and v is not None:
+                    if isinstance(v, str) and v not in _KNOWN_IPC_ENUM_STRS[k]:
+                        hits.append("%s=%r" % (p, v))
+                    elif isinstance(v, int) and not isinstance(v, bool) and v == val:
+                        hits.append("%s=%d" % (p, v))
+                elif isinstance(v, int) and not isinstance(v, bool) and v == val and (
+                    (arg and arg in k) or (isinstance(val, int) and val >= 10000 and k not in ("id", "pid", "window"))
+                ):
+                    hits.append("%s=%d" % (p, v))
+                elif isinstance(v, (dict, list)):
+                    stack.append((v, p))
+        elif isinstance(obj, list):
+            for idx, item in enumerate(obj):
+                if isinstance(item, (dict, list)):
+                    stack.append((item, "%s[%d]" % (path, idx)))
+    return sorted(set(hits))[:16]
 
 
 def run_client(argv, env, timeout, on_checkpoint, keep_stderr=False):

@@ -574,5 +574,24 @@ check("frame_hidden_undone_ok", S.check_frame_liveness(
     sc_snap, [{"frames": [{"client": "c0", "app_id": "wlfz.w1", "done": False, "commit_op": 3}]}],
     sc_prog) == [])
 
+# invalid-enum client check and IPC surfacing detection
+from harness import checkpoint as CP
+check("invalid_enum_in_default", "invalid_enum" in S.DEFAULT)
+en_res = [{"enum_accepted": [
+    {"iface": "wp_color_representation_surface_v1", "request": "set_chroma_location",
+     "arg": "chroma_location", "value": 99, "version": 1, "op_index": 5}
+]}]
+check("invalid_enum_client_violation",
+      CP.client_violations(en_res, S.names("default")) ==
+      ["enum:wp_color_representation_surface_v1.set_chroma_location.chroma_location"])
+check("invalid_enum_disabled_silent",
+      CP.client_violations(en_res, S.names("-invalid_enum")) == [])
+surf_snap = {"tree": {"nodes": [{"content_type": "bogus_99", "id": 1}]}}
+check("enum_surfaced_detects_ipc_field",
+      bool(CP.enum_surfaced(surf_snap, {"arg": "content_type", "value": 99})))
+check("enum_surfaced_clean_snap_empty",
+      CP.enum_surfaced({"tree": {"nodes": [{"content_type": "none", "id": 1}]}},
+                       {"arg": "chroma_location", "value": 99}) == [])
+
 print("\nFAILS:", FAIL)
 sys.exit(1 if FAIL else 0)

@@ -53,6 +53,7 @@ struct evrec {
 	bool sv[MAX_ARGS];      /* s[] valid (string arg, possibly NULL) */
 };
 
+#define MAX_OBJ_DEPS 4
 struct obj {
 	char *name;
 	int client;
@@ -62,9 +63,28 @@ struct obj {
 	uint32_t version;
 	struct wl_proxy *proxy;
 	bool alive;
+	bool inert;
 	bool is_display;
 	bool server_created;
+	uint32_t seat_caps;
+	bool have_seat_caps;
+	struct obj *deps[MAX_OBJ_DEPS];
+	int ndeps;
 	struct evrec **evs;     /* meta->nev pointers, lazily */
+};
+
+#define MAX_ENUM_PEND 64
+#define MAX_ENUM_ACCEPTED 64
+struct enum_hit {
+	const char *iface;
+	const char *req;
+	const char *arg;
+	uint32_t value;
+	uint32_t version;
+	int op_index;
+	struct obj *obj;
+	struct obj *arg_objs[MAX_OBJ_DEPS];
+	int n_arg_objs;
 };
 
 struct global {
@@ -95,6 +115,8 @@ struct client {
 	uint32_t sv_id, sv_code;
 	char sv_msg[512];
 	int sendsize;           /* bytes written into each data source send fd */
+	struct enum_hit enum_pend[MAX_ENUM_PEND];
+	int n_enum_pend;
 };
 
 /* a data transfer fd: a source's send fd we write `left` more bytes into,
@@ -219,6 +241,11 @@ struct ctx {
 	int nfsurfs;
 	bool frame_bad_buf;
 	int64_t last_ctl_ms;
+	/* invalid-enum conformance oracle: requests with invalid enum/bitfield
+	 * args that survived a subsequent roundtrip without disconnecting */
+	struct enum_hit enum_acc[MAX_ENUM_ACCEPTED];
+	int n_enum_acc;
+	bool enum_no_allowlist;
 };
 
 static struct client *log_client;
@@ -728,8 +755,179 @@ static int dispatcher(const void *data, void *target, uint32_t opcode,
 	if (o && mm && mm->destructor && !o->is_display && o->proxy == p) {
 		wl_proxy_destroy(p);
 		obj_kill(x, o);
+	} else if (o && mm && (!strcmp(mm->name, "closed") || !strcmp(mm->name, "finished") ||
+			       !strcmp(mm->name, "failed") || !strcmp(mm->name, "cancelled") ||
+			       !strcmp(mm->name, "removed") || !strcmp(mm->name, "stopped"))) {
+		o->inert = true;
+	}
+	if (o && o->meta && mm && ci >= 0 &&
+	    !strcmp(o->meta->name, "wl_seat") && !strcmp(mm->name, "capabilities")) {
+		o->seat_caps = args[0].u;
+		o->have_seat_caps = true;
+		for (int i = 0; i < x->nobjs; i++) {
+			struct obj *oo = x->objs[i];
+			if (oo->client != ci || !oo->alive || !oo->meta)
+				continue;
+			bool from_seat = false;
+			for (int k = 0; k < oo->ndeps; k++)
+				if (oo->deps[k] == o)
+					from_seat = true;
+			if (!from_seat)
+				continue;
+			if ((!strcmp(oo->meta->name, "wl_pointer") && !(o->seat_caps & 1u)) ||
+			    (!strcmp(oo->meta->name, "wl_keyboard") && !(o->seat_caps & 2u)) ||
+			    (!strcmp(oo->meta->name, "wl_touch") && !(o->seat_caps & 4u)))
+				oo->inert = true;
+		}
+	}
+	if (o && o->meta && mm && ci >= 0 &&
+	    ((!strcmp(o->meta->name, "wl_data_device") &&
+	      (!strcmp(mm->name, "leave") || !strcmp(mm->name, "drop"))) ||
+	     (!strcmp(o->meta->name, "wl_data_source") && !strcmp(mm->name, "cancelled")))) {
+		for (int i = 0; i < x->nobjs; i++) {
+			struct obj *oo = x->objs[i];
+			if (oo->client == ci && oo->alive && oo->meta &&
+			    !strcmp(oo->meta->name, "wl_data_offer"))
+				oo->inert = true;
+		}
 	}
 	return 0;
+}
+
+static bool obj_is_inert_d(const struct obj *o, int depth)
+{
+	if (!o || !o->alive || o->inert)
+		return true;
+	if (depth <= 0)
+		return false;
+	for (int i = 0; i < o->ndeps; i++) {
+		if (obj_is_inert_d(o->deps[i], depth - 1))
+			return true;
+	}
+	return false;
+}
+
+static bool obj_is_inert(const struct obj *o)
+{
+	return obj_is_inert_d(o, 4);
+}
+
+static bool enum_value_valid(const struct wlfz_enum_meta *en, const char *req_proto,
+			     uint32_t obj_ver, uint32_t val)
+{
+	if (!en || en->nentries <= 0)
+		return true;
+	bool same_proto = req_proto && en->protocol && !strcmp(req_proto, en->protocol);
+	if (en->bitfield) {
+		uint32_t mask = 0;
+		for (int i = 0; i < en->nentries; i++) {
+			if (!same_proto || (uint32_t)en->entries[i].since <= obj_ver)
+				mask |= en->entries[i].value;
+		}
+		return (val & ~mask) == 0;
+	}
+	for (int i = 0; i < en->nentries; i++) {
+		if ((!same_proto || (uint32_t)en->entries[i].since <= obj_ver) &&
+		    en->entries[i].value == val)
+			return true;
+	}
+	return false;
+}
+
+/* Requests whose XML specification explicitly permits ignoring or clamping
+ * invalid enum values, or legacy pre-enum boolean arguments. */
+struct enum_allow_entry {
+	const char *iface;
+	const char *req;
+	const char *arg;
+	uint32_t max_ver; /* 0 = all versions; >0 = only when obj version <= max_ver */
+};
+
+static const struct enum_allow_entry enum_allowlist[] = {
+	/* wlr-layer-shell-unstable-v1 v1..v3 treated keyboard_interactivity as
+	 * a boolean (0 vs non-zero); v4 converted it to an enum and added
+	 * invalid_keyboard_interactivity. */
+	{"zwlr_layer_surface_v1", "set_keyboard_interactivity", "keyboard_interactivity", 3},
+	/* wayland.xml: "The compositor is free to ignore this parameter." */
+	{"wl_shell_surface", "set_fullscreen", "method", 0},
+	/* fullscreen-shell-unstable-v1.xml: "The compositor is free to ignore this parameter." */
+	{"zwp_fullscreen_shell_v1", "present_surface", "method", 0},
+	{NULL, NULL, NULL, 0},
+};
+
+static bool enum_allowlisted(const struct ctx *x, const char *iface, const char *req,
+			     const char *arg, uint32_t ver)
+{
+	if (x->enum_no_allowlist)
+		return false;
+	for (const struct enum_allow_entry *e = enum_allowlist; e->iface; e++) {
+		if (!strcmp(e->iface, iface) && !strcmp(e->req, req) && !strcmp(e->arg, arg) &&
+		    (e->max_ver == 0 || ver <= e->max_ver))
+			return true;
+	}
+	return false;
+}
+
+static void enum_record_pending(struct ctx *x, int ci, const char *iface, const char *req,
+				const char *arg, uint32_t val, uint32_t ver, struct obj *o,
+				struct obj *const *arg_objs, int n_arg_objs)
+{
+	struct client *c = &x->c[ci];
+	for (int i = 0; i < c->n_enum_pend; i++) {
+		if (!strcmp(c->enum_pend[i].iface, iface) &&
+		    !strcmp(c->enum_pend[i].req, req) &&
+		    !strcmp(c->enum_pend[i].arg, arg))
+			return;
+	}
+	if (c->n_enum_pend < MAX_ENUM_PEND) {
+		struct enum_hit *h = &c->enum_pend[c->n_enum_pend++];
+		*h = (struct enum_hit){
+			.iface = iface, .req = req, .arg = arg,
+			.value = val, .version = ver, .op_index = x->cur_op,
+			.obj = o, .n_arg_objs = n_arg_objs,
+		};
+		for (int k = 0; k < n_arg_objs && k < MAX_OBJ_DEPS; k++)
+			h->arg_objs[k] = arg_objs[k];
+	}
+}
+
+static bool enum_hit_inert(const struct enum_hit *h)
+{
+	if (h->obj && obj_is_inert(h->obj))
+		return true;
+	for (int k = 0; k < h->n_arg_objs; k++)
+		if (h->arg_objs[k] && obj_is_inert(h->arg_objs[k]))
+			return true;
+	return false;
+}
+
+static void enum_commit_pending(struct ctx *x, int ci)
+{
+	struct client *c = &x->c[ci];
+	if (c->dead || c->tainted || c->n_enum_pend == 0) {
+		c->n_enum_pend = 0;
+		return;
+	}
+	for (int i = 0; i < c->n_enum_pend; i++) {
+		const struct enum_hit *h = &c->enum_pend[i];
+		if (enum_hit_inert(h))
+			continue;
+		bool dup = false;
+		for (int k = 0; k < x->n_enum_acc; k++) {
+			if (!strcmp(x->enum_acc[k].iface, h->iface) &&
+			    !strcmp(x->enum_acc[k].req, h->req) &&
+			    !strcmp(x->enum_acc[k].arg, h->arg)) {
+				dup = true;
+				break;
+			}
+		}
+		if (!dup && x->n_enum_acc < MAX_ENUM_ACCEPTED) {
+			x->enum_acc[x->n_enum_acc++] = *h;
+			trace("    !! enum accepted: %s.%s.%s=%u (v%u, op %d)\n",
+			      h->iface, h->req, h->arg, h->value, h->version, h->op_index);
+		}
+	}
+	c->n_enum_pend = 0;
 }
 
 /* ---- connection pumping ---- */
@@ -785,6 +983,7 @@ static void client_check(struct ctx *x, int ci)
 	if (!err)
 		return;
 	c->dead = true;
+	c->n_enum_pend = 0;
 	const struct wl_interface *iface = NULL;
 	uint32_t id = 0;
 	uint32_t code = wl_display_get_protocol_error(c->d, &iface, &id);
@@ -960,6 +1159,10 @@ static int do_sync(struct ctx *x, int ci, int timeout_ms)
 		x->timed_out = true;
 	if (rc == 0 && lock && x->lock_obj == lock)
 		x->lock_armed[ci] = true;
+	if (rc == 0 && !c->dead && !wl_display_get_error(c->d))
+		enum_commit_pending(x, ci);
+	else if (rc == -1)
+		c->n_enum_pend = 0;
 	return rc;
 }
 
@@ -1683,6 +1886,10 @@ static int op_req(struct ctx *x, const struct op *op)
 	union wl_argument wa[MAX_ARGS + 4];
 	struct wl_array arrs[MAX_ARGS];
 	int fdarg[MAX_ARGS];
+	uint32_t arg_uval[MAX_ARGS] = {0};
+	struct obj *arg_objs[MAX_OBJ_DEPS];
+	int n_arg_objs = 0;
+	bool any_arg_inert = false;
 	int nwa = 0, nfd = 0;
 	size_t wire = 8;
 	const struct wlfz_iface_meta *newm = NULL;
@@ -1704,7 +1911,8 @@ static int op_req(struct ctx *x, const struct op *op)
 				add_skip(x, "argtype");
 				return 1;
 			}
-			wa[nwa++].u = resolve_num(x, ci, t);
+			arg_uval[j] = resolve_num(x, ci, t);
+			wa[nwa++].u = arg_uval[j];
 			wire += 4;
 			break;
 		case 'f':
@@ -1779,6 +1987,10 @@ static int op_req(struct ctx *x, const struct op *op)
 					add_skip(x, "iface");
 					return 1;
 				}
+				if (obj_is_inert(ao))
+					any_arg_inert = true;
+				if (n_arg_objs < MAX_OBJ_DEPS)
+					arg_objs[n_arg_objs++] = ao;
 				wa[nwa++].o = (struct wl_object *)ao->proxy;
 			}
 			wire += 4;
@@ -1871,6 +2083,23 @@ static int op_req(struct ctx *x, const struct op *op)
 	for (int i = 0; i < nfd; i++)
 		close(wa[fdarg[i]].h);
 	ev_consume(x, op);
+	if (!c->tainted && !obj_is_inert(o) && !any_arg_inert) {
+		for (int j = 0; j < mm->nargs; j++) {
+			const struct wlfz_arg_meta *am = &mm->args[j];
+			if (!am->en)
+				continue;
+			if (!enum_value_valid(am->en, o->meta->protocol, o->version, arg_uval[j]) &&
+			    !enum_allowlisted(x, o->meta->name, mm->name, am->name, o->version)) {
+				enum_record_pending(x, ci, o->meta->name, mm->name, am->name,
+						    arg_uval[j], o->version,
+						    mm->destructor ? NULL : o,
+						    arg_objs, n_arg_objs);
+			}
+		}
+	}
+	if (!strcmp(o->meta->name, "zwlr_output_configuration_v1") &&
+	    (!strcmp(op->reqname, "apply") || !strcmp(op->reqname, "test")))
+		o->inert = true;
 	if (!strcmp(o->meta->name, "xdg_toplevel") && !strcmp(op->reqname, "set_app_id") &&
 	    op->nargs >= 1 && wa[0].s && wa[0].s[0]) {
 		bool dup = false;
@@ -1967,6 +2196,18 @@ static int op_req(struct ctx *x, const struct op *op)
 	if (newm) {
 		if (np) {
 			struct obj *no = new_obj(x, ci, newm, wl_proxy_get_id(np), newver, np);
+			for (int k = 0; k < n_arg_objs && no->ndeps < MAX_OBJ_DEPS; k++)
+				no->deps[no->ndeps++] = arg_objs[k];
+			if ((!strcmp(o->meta->name, "zwlr_output_configuration_v1") ||
+			     !strcmp(o->meta->name, "wl_seat")) &&
+			    no->ndeps < MAX_OBJ_DEPS)
+				no->deps[no->ndeps++] = o;
+			if (!strcmp(o->meta->name, "wl_seat") && o->have_seat_caps) {
+				if ((!strcmp(op->reqname, "get_pointer") && !(o->seat_caps & 1u)) ||
+				    (!strcmp(op->reqname, "get_keyboard") && !(o->seat_caps & 2u)) ||
+				    (!strcmp(op->reqname, "get_touch") && !(o->seat_caps & 4u)))
+					no->inert = true;
+			}
 			wl_proxy_add_dispatcher(np, dispatcher, x, no);
 			name_obj(x, no, newname, true);
 			if (!strcmp(o->meta->name, "wl_compositor") &&
@@ -2270,6 +2511,7 @@ static int op_raw(struct ctx *x, const struct op *op)
 	x->lock_off = true;     /* it may lock or unlock */
 	x->lock_obj = NULL;
 	x->c[ci].tainted = true;
+	x->c[ci].n_enum_pend = 0;
 	x->tainted_mask |= 1u << ci;
 	int f = flush_client(x, ci, x->deadline);
 	if (f == -2 || (f == 0 && raw_send(x, ci, op->bytes, op->nbytes, NULL, 0) == -2)) {
@@ -2804,6 +3046,25 @@ static void write_result(struct ctx *x, const struct program *p, FILE *out)
 			       x->frame_bad_buf ? "true" : "false");
 		}
 	}
+	if (x->n_enum_acc > 0) {
+		jb_raw(&b, ", \"enum_accepted\": [");
+		for (int k = 0; k < x->n_enum_acc; k++) {
+			const struct enum_hit *h = &x->enum_acc[k];
+			if (k)
+				jb_raw(&b, ", ");
+			jb_raw(&b, "{\"iface\": ");
+			jb_cstr(&b, h->iface);
+			jb_raw(&b, ", \"request\": ");
+			jb_cstr(&b, h->req);
+			jb_raw(&b, ", \"arg\": ");
+			jb_cstr(&b, h->arg);
+			jb_fmt(&b, ", \"value\": %u, \"version\": %u, \"op_index\": %d}",
+			       h->value, h->version, h->op_index);
+		}
+		jb_raw(&b, "]");
+	} else {
+		jb_raw(&b, ", \"enum_accepted\": []");
+	}
 	if (x->xcheck)
 		xfer_json(x, &b);
 	if (x11_used()) {
@@ -2861,6 +3122,7 @@ int run_program(const struct program *p, const struct run_opts *ro)
 	x->o = ro;
 	x->start = now_ms();
 	x->deadline = x->start + PROGRAM_TIMEOUT_MS;
+	x->enum_no_allowlist = getenv("WLFZ_ENUM_NO_ALLOWLIST") != NULL;
 	for (int i = 0; i < MAX_CLIENTS; i++)
 		x->c[i].fd = -1;
 	jb_init(&x->skipped);

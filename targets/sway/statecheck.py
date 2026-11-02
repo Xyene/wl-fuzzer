@@ -129,6 +129,9 @@ CHECKS = {
     "xfer_xwin_leak": ("client", "once the program's clients were gone, the X server "
                        "had more 10x10 transfer windows than when the program "
                        "started"),
+    # seen by wlfz-client (its enum_accepted): enum:IFACE.REQUEST.ARG
+    "invalid_enum": ("client", "compositor accepted a request with an invalid enum "
+                     "or bitfield argument without disconnecting the client"),
 }
 
 DEFAULT = frozenset(CHECKS)

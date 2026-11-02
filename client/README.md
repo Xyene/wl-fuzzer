@@ -159,6 +159,16 @@ Additions (all backwards compatible):
     read what they got. Counting stops at any `unlock_and_destroy`, at
     `finished`, at a `lock` request that may replace an abandoned lock
     (until its `locked`), and for good at the first `raw` or `rawreq`.
+  - `enum_accepted`: `[{iface, request, arg, value, version, op_index}]`
+    for requests sent on a non-inert object and untainted connection with
+    an enum or bitfield argument invalid for the bound version (entries
+    checked against `since`, unknown bits for bitfields) where the client
+    survived the next roundtrip without being disconnected. Requests
+    whose specification permits ignoring or clamping invalid values
+    (or pre-enum legacy boolean versions such as
+    `zwlr_layer_surface_v1.set_keyboard_interactivity` v1..v3) are
+    allowlisted (`WLFZ_ENUM_NO_ALLOWLIST=1` disables the allowlist for
+    sweeps).
   - `compositor_responsive`: null unless `timeout`; see deviation 4.
 - **Index convention.** `op_index` and the indices in `skipped` and
   `degraded` are 0-based over op lines. Blank and comment lines are not
