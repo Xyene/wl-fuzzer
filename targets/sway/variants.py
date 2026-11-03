@@ -24,6 +24,10 @@ the app_ids/titles the seeds use (wlfz.w0, "wlfz w1", ...).
 import os
 import random
 
+HERE = os.path.dirname(os.path.abspath(__file__))
+FIXTURES = os.path.join(HERE, "fixtures")
+XKB_FIXTURE = os.path.join(FIXTURES, "us.xkb")
+ICC_FIXTURE = os.path.join(FIXTURES, "srgb.icc")
 SYNTH = "0:0:wlfz_synth_"
 PICK_WEIGHTS = ((1, 25), (2, 30), (3, 25), (4, 20))   # profiles per variant
 
@@ -344,18 +348,25 @@ def p_input(r):
         "input type:touchpad natural_scroll enabled",
         "input type:touchpad dwt enabled",
         "input type:touchpad click_method clickfinger",
+        "input type:touchpad clickfinger_button_map " + r.choice(["lrm", "lmr"]),
+        "input type:touchpad three_finger_drag " + r.choice(["disabled", "three_finger", "four_finger"]),
+        "input type:pointer scroll_button_lock " + r.choice(["enabled", "disabled"]),
         "input type:keyboard repeat_delay %d" % r.choice([200, 250, 300, 600]),
         "input type:keyboard repeat_rate %d" % r.choice([25, 40, 50]),
         "input type:keyboard xkb_layout %s" % r.choice(["us", "us,de", "us,ru", "gb"]),
         "input type:keyboard xkb_options %s" % r.choice(
             ["caps:escape", "grp:alt_shift_toggle", "ctrl:nocaps", "compose:ralt"]),
         "input type:keyboard xkb_numlock enabled",
+        "input type:keyboard xkb_capslock " + r.choice(["enabled", "disabled"]),
+        "input * natural_scroll " + r.choice(["disabled", "enabled"]),
         "input %sptr_1 left_handed enabled" % SYNTH,
         "input %sptr_1 map_to_output %s" % (SYNTH, out),
         "input %stouch_1 map_to_output HEADLESS-2" % SYNTH,
         "input %skbd_1 xkb_layout de" % SYNTH,
     ]
-    return _some(r, lines, 4, 14)
+    if os.path.isfile(XKB_FIXTURE):
+        lines.append("input %skbd_1 xkb_file %s" % (SYNTH, r.choice([XKB_FIXTURE, XKB_FIXTURE, "-"])))
+    return _some(r, lines, 5, 16)
 
 
 def p_seats(r):
@@ -389,6 +400,13 @@ MODES = ["1280x800@60Hz", "1366x768@60Hz", "1920x1080@60Hz", "1920x1080@144Hz",
          "1024x768@75Hz", "800x1280@60Hz"]
 
 
+# real VESA DMT / CTA-861 modelines (parsed by output_cmd_modeline)
+MODELINES = [
+    "83.50 1280 1352 1480 1680 800 803 809 831 -hsync +vsync",
+    "148.50 1920 2008 2052 2200 1080 1084 1089 1125 +hsync -vsync",
+]
+
+
 def p_outputs(r):
     """Output modes, scale, transform and position for HEADLESS-1 and for
     outputs made later by create_output, plus output * settings."""
@@ -405,12 +423,22 @@ def p_outputs(r):
         "output HEADLESS-2 scale %s" % r.choice(["1", "1.5", "2"]),
         "output HEADLESS-3 transform 90",
         "output HEADLESS-3 disable",
+        "output MODELINE-1 modeline " + r.choice(MODELINES),
         "output * adaptive_sync " + r.choice(["on", "off"]),
         "output * max_render_time %s" % r.choice(["off", "1", "4", "8"]),
         "output * allow_tearing " + r.choice(["yes", "no"]),
         "output * render_bit_depth " + r.choice(["8", "10"]),
     ]
-    return _some(r, lines, 3, 10)
+    if os.path.isfile(ICC_FIXTURE):
+        cp = r.choice([
+            "icc " + ICC_FIXTURE,
+            "icc " + ICC_FIXTURE,
+            "srgb",
+            "--device-primaries srgb",
+            "gamma22",
+        ])
+        lines.append("output HEADLESS-2 color_profile " + cp)
+    return _some(r, lines, 4, 12)
 
 
 def p_bar(r):
@@ -531,6 +559,7 @@ def p_vars(r):
         "set $wlfz_gap %d" % gap,
         "set $wlfz_pad %d" % pad,
         "set $wlfz_act %s" % act,
+        "set $wlfz_noop /bin/true",
         "bindsym $wlfz_mod+F5 workspace number $wlfz_ws",
         "bindsym $wlfz_mod+Shift+F5 move container to workspace number $wlfz_ws",
         "bindsym $wlfz_mod+F6 $wlfz_act",
@@ -538,8 +567,10 @@ def p_vars(r):
         'for_window [con_mark="$wlfz_mark"] border pixel 2, opacity 0.9',
         "workspace $wlfz_ws gaps inner $wlfz_gap",
         "workspace $wlfz_ws6 gaps outer $wlfz_pad",
+        "exec_always " + r.choice(["$wlfz_noop", "--no-startup-id $wlfz_noop"]),
+        "exec " + r.choice(["$wlfz_noop", "--no-startup-id $wlfz_noop"]),
     ]
-    return lines[:7] + _some(r, lines[7:], 3, 7)
+    return lines[:8] + _some(r, lines[8:], 4, 9)
 
 
 PROFILES = {
@@ -582,8 +613,10 @@ def canonical(variant):
     return "+".join("%s:%d" % ps for ps in parse(variant))
 
 
-def render(variant):
-    """Config text for a variant ("" for None/empty)."""
+def render(variant, lcms2=True):
+    """Config text for a variant ("" for None/empty). When `lcms2` is False,
+    ICC `color_profile icc ...` lines are omitted so builds compiled without
+    LittleCMS still parse cleanly."""
     parts = parse(variant)
     if not parts:
         return ""
@@ -591,7 +624,10 @@ def render(variant):
     for name, seed in parts:
         r = random.Random("%s:%d" % (name, seed))
         text.append("# profile %s:%d" % (name, seed))
-        text.extend(PROFILES[name](r))
+        for ln in PROFILES[name](r):
+            if not lcms2 and " color_profile icc " in ln:
+                continue
+            text.append(ln)
     return "\n".join(text) + "\n"
 
 

@@ -184,6 +184,31 @@ def has_xwayland(build=None, root=None):
     return bool(build_info(root).get("xwayland"))
 
 
+def has_lcms2(root):
+    """Whether the installed wlroots in `root` was built with lcms2 (for ICC
+    color_profile config variants). WLFZ_SWAY_ICC=0|1 overrides."""
+    v = os.environ.get("WLFZ_SWAY_ICC")
+    if v in ("0", "1"):
+        return v == "1"
+    if not root:
+        return True
+    lib_dir = os.path.join(root, "lib")
+    if not os.path.isdir(lib_dir):
+        return True
+    for d, _, files in os.walk(lib_dir):
+        for fn in files:
+            if fn.startswith("libwlroots") and ".so" in fn:
+                p = os.path.join(d, fn)
+                try:
+                    with open(p, "rb") as f:
+                        if b"liblcms2" in f.read():
+                            return True
+                except OSError:
+                    continue
+                return False
+    return True
+
+
 def ipc_request(sock_path, msg_type, payload=b"", timeout=2.0, problems=None):
     """One i3-ipc request on a new connection -> parsed JSON reply or None.
     What makes the reply invalid JSON goes into `problems` (a set; see
@@ -276,7 +301,7 @@ class SwayInstance(Instance):
             bg = os.environ.get("WLFZ_SWAY_BINDGESTURE")
             if bg == "1" or (bg != "0" and not self.ubsan_halt):
                 cfg.append(GESTURE_CONFIG)
-        cfg.append(variants.render(self.variant))
+        cfg.append(variants.render(self.variant, lcms2=has_lcms2(self.root)))
         self._config_text = "".join(cfg)
         with open(os.path.join(self.dir, "config"), "w") as f:
             f.write(self._config_text)

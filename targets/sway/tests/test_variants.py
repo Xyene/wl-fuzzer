@@ -260,6 +260,21 @@ check("seats_attach_star_with_seat1",
 # output modes: the real ones the ctl allowlist has
 outs = [ln for ln in per_profile["outputs"] if " mode " in ln]
 check("output_modes_allowed", all(policy_ok(ln) for ln in outs), outs)
+check("outputs_has_modeline", any(" modeline " in ln for ln in per_profile["outputs"]))
+check("outputs_has_icc", any(" color_profile icc " in ln for ln in per_profile["outputs"]))
+check("outputs_no_icc_without_lcms2",
+      not any(" color_profile icc " in V.render("outputs:%d" % s, lcms2=False) for s in range(50)))
+check("input_has_xkb_file", any(" xkb_file " in ln for ln in per_profile["input"]))
+check("input_has_three_finger_drag", any(" three_finger_drag " in ln for ln in per_profile["input"]))
+check("input_has_clickfinger_button_map",
+      any(" clickfinger_button_map " in ln for ln in per_profile["input"]))
+check("input_has_wildcard", any(ln.startswith("input * ") for ln in per_profile["input"]))
+check("bar_has_id", any(ln.startswith("bar id ") for ln in per_profile["bar"]))
+check("bar_has_tray_output", any(" tray_output " in ln for ln in per_profile["bar"]))
+check("bar_has_tray_bind", any(" tray_bindsym " in ln for ln in per_profile["bar"])
+      and any(" tray_bindcode " in ln for ln in per_profile["bar"]))
+check("bar_has_tray_padding", any(" tray_padding " in ln for ln in per_profile["bar"]))
+check("vars_has_exec_always", any(ln.startswith("exec_always ") for ln in per_profile["vars"]))
 
 print("\nFAILS:", FAIL)
 sys.exit(1 if FAIL else 0)
