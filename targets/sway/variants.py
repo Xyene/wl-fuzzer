@@ -419,20 +419,28 @@ def p_bar(r):
     swaybar_command for it; /bin/true stands in for a bar that exits at
     once, so no bar client runs. Runtime `bar ID mode|hidden_state`
     commands (ctlgen_cov) and IPC GET_BAR_CONFIG then reach its config."""
-    b = "bar " + r.choice(["bar-0", "wlfz-top"]) + " "
+    bar_id = r.choice(["bar-0", "wlfz-top"])
+    b = "bar " + bar_id + " "
     lines = [
+        "bar id " + bar_id,
         b + "swaybar_command /bin/true",
+        b + "status_command /bin/true",
         b + "position " + r.choice(["top", "bottom"]),
         b + "mode " + r.choice(["dock", "hide", "invisible", "overlay"]),
         b + "hidden_state " + r.choice(["hide", "show"]),
-        b + "modifier " + r.choice(["Mod4", "Mod1", "none"]),
+        b + "modifier " + r.choice(["Mod4", "Mod1", "Mod4+Shift", "none"]),
         b + "height %d" % r.choice([0, 20, 24, 30]),
         b + "gaps %s" % r.choice(["4", "4 8", "0 0 4 0"]),
         b + "output " + r.choice(["HEADLESS-1", "*"]),
-        b + "font pango:" + r.choice(["monospace 10", "DejaVu Sans Mono 9"]),
+        b + "output HEADLESS-2",
+        b + "tray_output " + r.choice(["HEADLESS-1", "none", "*"]),
+        b + "tray_output HEADLESS-2",
+        b + "tray_padding %s" % r.choice(["0", "2px", "4 px", "6"]),
+        b + "icon_theme " + r.choice(["hicolor", "Adwaita"]),
+        b + "font " + r.choice(["pango:monospace 10", "pango:DejaVu Sans Mono 9", "monospace 10"]),
         b + "pango_markup " + r.choice(["enabled", "disabled"]),
         b + "workspace_buttons " + r.choice(["yes", "no"]),
-        b + "workspace_min_width %d" % r.choice([0, 30, 50]),
+        b + "workspace_min_width %s" % r.choice(["0", "30px", "40 px", "50"]),
         b + "strip_workspace_numbers " + r.choice(["yes", "no"]),
         b + "strip_workspace_name " + r.choice(["yes", "no"]),
         b + "wrap_scroll " + r.choice(["yes", "no"]),
@@ -440,20 +448,38 @@ def p_bar(r):
         b + "separator_symbol |",
         b + "status_padding %d" % r.choice([0, 1, 4]),
         b + "status_edge_padding %d" % r.choice([0, 3, 6]),
+        b + "bindsym button2 nop wlfz_bar_mid",
+        b + "bindsym button3 nop wlfz_bar_rmb",
         b + "bindsym button4 workspace prev_on_output",
         b + "bindsym --release button5 workspace next_on_output",
+        b + "bindsym button6 nop wlfz_bar_sleft",
+        b + "bindsym button7 nop wlfz_bar_sright",
+        b + "bindsym button9 nop wlfz_bar_extra",
+        b + "bindsym BTN_TASK nop wlfz_bar_task",
         b + "bindcode 275 nop wlfz_bar_side",
+        b + "tray_bindsym button1 Activate",
+        b + "tray_bindcode 272 SecondaryActivate",
+        b + "tray_bindsym button2 ContextMenu",
+        b + "tray_bindsym button3 SecondaryActivate",
+        b + "tray_bindsym button4 ScrollUp",
+        b + "tray_bindsym button5 ScrollDown",
+        b + "tray_bindsym button6 ScrollLeft",
+        b + "tray_bindsym button7 ScrollRight",
+        b + "tray_bindsym button9 nop",
+        b + "tray_bindsym BTN_TASK Activate",
         b + "colors background #222222",
         b + "colors statusline #ffffff",
         b + "colors separator #666666",
         b + "colors focused_background #000000",
+        b + "colors focused_statusline #ffffff",
+        b + "colors focused_separator #666666",
         b + "colors focused_workspace #4c7899 #285577 #ffffff",
         b + "colors active_workspace #333333 #5f676a #ffffff",
         b + "colors inactive_workspace #333333 #222222 #888888",
         b + "colors urgent_workspace #2f343a #900000 #ffffff",
         b + "colors binding_mode #2f343a #900000 #ffffff",
     ]
-    return lines[:1] + _some(r, lines[1:], 4, 16)
+    return lines[:2] + _some(r, lines[2:], 6, 22)
 
 
 def p_modes(r):
