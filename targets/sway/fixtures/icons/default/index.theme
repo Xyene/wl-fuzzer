@@ -1,0 +1,4 @@
+[Icon Theme]
+Name=Default
+Comment=wl-fuzzer default cursor theme
+Inherits=parent,fallback

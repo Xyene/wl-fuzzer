@@ -35,6 +35,7 @@ from targets.sway import variants
 from targets.sway import xwl
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+XCURSOR_DIR = os.path.join(HERE, "fixtures", "icons")
 BUILD_DIR = os.environ.get("WLFZ_SWAY_BUILDS", os.path.join(HERE, "build"))
 _BASE_VARIANTS = ("asan", "planted", "plain", "asan-input", "planted-input", "plain-input")
 _SUFFIXES = ("", "-ndebug", "-xwl", "-ndebug-xwl")
@@ -310,6 +311,8 @@ class SwayInstance(Instance):
             "WLR_RENDERER": "pixman",
             "WLR_LIBINPUT_NO_DEVICES": "1",
         })
+        if os.environ.get("WLFZ_SWAY_XCURSOR", "1") != "0" and os.path.isdir(XCURSOR_DIR):
+            env["XCURSOR_PATH"] = XCURSOR_DIR
         if self.xwayland:
             env["WLR_XWAYLAND"] = xwl.write_wrapper(self.dir)
             env["WLFZ_XWL_DIR"] = self.dir
