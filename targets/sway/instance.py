@@ -28,9 +28,10 @@ import sys
 import time
 
 from harness import classify
-from harness.instance import Instance
+from harness.instance import Instance, StartError
 from targets.sway import lockreset
 from targets.sway import statecheck
+from targets.sway import uinput
 from targets.sway import variants
 from targets.sway import xwl
 
@@ -250,7 +251,8 @@ class SwayInstance(Instance):
     env_strip = ("SWAYSOCK", "I3SOCK")
 
     def __init__(self, worker_id=0, build="asan", root=None, coverage=True,
-                 uninstrumented_pixman=False, plain_root=None, variant=None, **kw):
+                 uninstrumented_pixman=False, plain_root=None, variant=None,
+                 libinput_uinput=False, **kw):
         if root is None:
             if build not in VARIANTS:
                 raise ValueError("unknown build %r" % build)
@@ -261,6 +263,8 @@ class SwayInstance(Instance):
         self.synth_input = has_synth_input(root=root)
         # config profiles appended to the config (variants.py)
         self.variant = variants.canonical(variant) if variant else None
+        self.libinput_uinput = bool(libinput_uinput or os.environ.get("WLFZ_SWAY_LIBINPUT") == "1")
+        self._uinput = None
         self.xwayland = has_xwayland(build=build if root == build_root(build) else None,
                                      root=root)
         self._xwl_status = None
@@ -307,10 +311,12 @@ class SwayInstance(Instance):
         with open(os.path.join(self.dir, "config"), "w") as f:
             f.write(self._config_text)
         env.update({
-            "WLR_BACKENDS": "headless",
+            "WLR_BACKENDS": "headless,libinput" if self.libinput_uinput else "headless",
             "WLR_RENDERER": "pixman",
             "WLR_LIBINPUT_NO_DEVICES": "1",
         })
+        if self.libinput_uinput and not env.get("LIBSEAT_BACKEND") and not env.get("SEATD_SOCK"):
+            env["LIBSEAT_BACKEND"] = "noop"
         if os.environ.get("WLFZ_SWAY_XCURSOR", "1") != "0" and os.path.isdir(XCURSOR_DIR):
             env["XCURSOR_PATH"] = XCURSOR_DIR
         if self.xwayland:
@@ -318,7 +324,21 @@ class SwayInstance(Instance):
             env["WLFZ_XWL_DIR"] = self.dir
 
     def start(self, timeout=10):
-        super().start(timeout)
+        if self.libinput_uinput:
+            self._uinput = uinput.UinputDevices(worker_id=self.worker_id)
+            try:
+                self._uinput.start()
+            except OSError as e:
+                self._uinput = None
+                if os.environ.get("WLFZ_SWAY_LIBINPUT_ALLOW_EMPTY") != "1":
+                    raise StartError("uinput setup failed: %s" % e) from e
+        try:
+            super().start(timeout)
+        except Exception:
+            if self._uinput is not None:
+                self._uinput.stop()
+                self._uinput = None
+            raise
         self._maybe_locked = False
         self._lock_fails = 0
         self.lock_resets = {}
@@ -344,6 +364,9 @@ class SwayInstance(Instance):
         finally:
             self.keep_dir = keep
             self._ipcsub_stop()
+            if self._uinput is not None:
+                self._uinput.stop()
+                self._uinput = None
             if self.dir and not keep:
                 shutil.rmtree(self.dir, ignore_errors=True)
 

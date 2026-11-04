@@ -35,22 +35,29 @@ DEFAULT_CLIENT = os.path.join(REPO, "client", "build", "wlfz-client")
 
 
 class TargetSpec:
-    FIELDS = ("target", "build", "root", "compositor", "client", "variant")
+    FIELDS = ("target", "build", "root", "compositor", "client", "variant", "libinput_uinput")
 
     def __init__(self, target=None, build=None, root=None, compositor=None, client=None,
-                 variant=None):
+                 variant=None, libinput_uinput=False):
         self.target = target or os.environ.get("WLFZ_TARGET") or "none"
         self.build = build
         self.root = root
         self.compositor = compositor
         self.client = client or DEFAULT_CLIENT
         self.variant = variant or None
+        self.libinput_uinput = bool(libinput_uinput)
         if self.variant:
             if self.compositor:
                 raise SystemExit("--variant needs a target launcher, not --compositor")
             if not self.has_variants():
                 raise SystemExit("--variant: target %r has no instance variants "
                                  "(instance_variant)" % self.target)
+        if self.libinput_uinput:
+            if self.compositor:
+                raise SystemExit("--libinput-uinput needs a target launcher, not --compositor")
+            if not getattr(self.module(), "HAS_LIBINPUT_UINPUT", False):
+                raise SystemExit("--libinput-uinput: target %r does not support uinput libinput "
+                                 "devices" % self.target)
 
     def has_variants(self):
         """True when the target boots instance variants: it defines
@@ -69,13 +76,19 @@ class TargetSpec:
         ap.add_argument("--client", default=None, help="wlfz-client binary")
         ap.add_argument("--variant", default=None,
                         help="instance variant known to the target (e.g. sway config profiles)")
+        ap.add_argument("--libinput-uinput", action="store_true", default=False,
+                        help="enable wlroots libinput backend with simulated uinput devices "
+                             "(requires /dev/uinput)")
 
     @classmethod
     def from_args(cls, a):
         return cls(**{k: getattr(a, k, None) for k in cls.FIELDS})
 
     def to_json(self):
-        return json.dumps({k: getattr(self, k) for k in self.FIELDS}, sort_keys=True)
+        d = {k: getattr(self, k) for k in self.FIELDS}
+        if not d.get("libinput_uinput"):
+            d.pop("libinput_uinput", None)
+        return json.dumps(d, sort_keys=True)
 
     @classmethod
     def from_json(cls, s):
@@ -97,6 +110,8 @@ class TargetSpec:
             v = getattr(self, k)
             if v:
                 out += ["--" + k, v]
+        if self.libinput_uinput:
+            out.append("--libinput-uinput")
         if self.client != DEFAULT_CLIENT:
             out += ["--client", self.client]
         return out
@@ -129,4 +144,6 @@ class TargetSpec:
             kw["root"] = self.root
         if self.variant:
             kw["variant"] = self.variant
+        if self.libinput_uinput:
+            kw["libinput_uinput"] = True
         return Inst(worker_id=worker_id, coverage=coverage, **kw)
