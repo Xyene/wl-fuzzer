@@ -68,7 +68,11 @@ for seed in range(300):
                     -32768 <= int(f[4]) <= 32767):
                 ok_sizes = False
         elif f[0] in ("map", "unmap", "destroy", "prop", "delprop", "configure", "focus",
-                      "reparent", "convsel") and f[1] not in seen:
+                      "reparent", "convsel", "cursor", "shape") and f[1] not in seen:
+            ok_refs = False
+        elif f[0] in ("hidecursor", "showcursor") and f[2] not in seen | {"root"}:
+            ok_refs = False
+        elif f[0] == "dndtarget" and f[2] not in seen | {"none"}:
             ok_refs = False
     if len(created) != len(set(created)):
         ok_names = False
@@ -115,7 +119,7 @@ for seed in range(300):
         g.mutate(prog, rng)
     texts.append(prog.serialize())
 check("gen_input_off_unchanged",
-      hashlib.sha256("\x00".join(texts).encode()).hexdigest()[:16] == "5a7c9ef53c1e0c53")
+      hashlib.sha256("\x00".join(texts).encode()).hexdigest()[:16] == "636f7fab8c17fc3a")
 
 # input=True: the input ops appear, parse, and refer to windows that exist
 g = X11Gen(weight=6, input=True)
@@ -277,7 +281,7 @@ for seed in range(300):
             texts.append(prog.serialize())
 check("gen_kill_off", n_kill == 0)
 check("gen_input_kill_off_unchanged",
-      hashlib.sha256("\x00".join(texts).encode()).hexdigest()[:16] == "b7d3c714984457b7")
+      hashlib.sha256("\x00".join(texts).encode()).hexdigest()[:16] == "5d65441782000416")
 check("kill_p_low", 0 < KILL_P <= 0.1)
 
 # structure=True: the sequences appear and parse; where the generator
@@ -301,12 +305,17 @@ def refs_ok(prog, at, n):
         if op in ("connect", "disconnect"):
             # disconnect also reaps a killed client's connection
             continue
-        if op in ("sync", "msg", "selown", "killclient") and f[1] not in st.conns:
+        if op in ("sync", "msg", "selown", "killclient", "hidecursor", "showcursor",
+                  "dndtarget") and f[1] not in st.conns:
             return False
         if op == "create" and (f[1] not in st.conns or f[3] not in live | {"root"}):
             return False
         if op in ("map", "unmap", "destroy", "configure", "attr", "prop", "getprop",
-                  "getgeom") and f[1] not in live:
+                  "getgeom", "cursor", "shape") and f[1] not in live:
+            return False
+        if op in ("hidecursor", "showcursor") and f[2] not in live | {"root"}:
+            return False
+        if op == "dndtarget" and f[2] not in live | {"none"}:
             return False
         if op == "reparent":
             by = [x[3:] for x in f[5:] if x.startswith("by=")]
@@ -395,6 +404,96 @@ check("xstate_untracked", st.live() == ["c", "d", "k"])
 p = Program.parse("# wlfz v1\nx11 attr a or=1\n")
 gs.reroll(random.Random(1), p, 1)
 check("reroll_attr", p.lines[1].fields == ["attr", "a", "or=0"])
+
+# new X11 ops: cursor, hide/showcursor, shape, dndtarget, grab ptr cursor=,
+# multi-part _NET_STARTUP_INFO_BEGIN/_NET_STARTUP_INFO, and _NET_WM_MOVERESIZE 0..11
+g_all = X11Gen(weight=6, input=True)
+ops_seen = set()
+cur_kinds = set()
+shape_kinds = set()
+dnd_opts = set()
+mr_dirs = set()
+grab_cur = False
+startup_multi = False
+startup_ok = True
+for seed in range(600):
+    rng = random.Random(seed)
+    prog = Program.parse("# wlfz v1\nconnect c0\n")
+    for _ in range(35):
+        g_all.mutate(prog, rng)
+    xl = [l for l in prog.lines if l.kind == "x11"]
+    for i, l in enumerate(xl):
+        f = l.fields
+        ops_seen.add(f[0])
+        if f[0] == "cursor":
+            cur_kinds.add(f[2])
+        elif f[0] == "shape":
+            shape_kinds.add(f[2])
+            if f[2] in ("input", "bounding", "clip") and len(f) > 3 and f[3] in ("empty", "none"):
+                shape_kinds.add(f[3])
+        elif f[0] == "dndtarget":
+            if f[2] == "none":
+                dnd_opts.add("none")
+            for tok in f[3:]:
+                dnd_opts.add(tok)
+        elif f[0] == "grab" and f[3] == "ptr" and any(x.startswith("cursor=") for x in f):
+            grab_cur = True
+        elif f[0] == "msg" and f[3] == "_NET_WM_MOVERESIZE":
+            mr_dirs.add(int(f[6]))
+        elif f[0] == "msg" and f[3] == "_NET_STARTUP_INFO_BEGIN":
+            if i + 1 < len(xl) and xl[i + 1].fields[0] == "msg" and \
+                    xl[i + 1].fields[3] == "_NET_STARTUP_INFO":
+                startup_multi = True
+# verify startup_info_lines produces valid 20-byte NUL-terminated chunks with ID=
+for seed in range(40):
+    lines = g_all.startup_info_lines(random.Random(seed), "x0", "w0")
+    if len(lines) < 2:
+        startup_ok = False
+    chunks = []
+    for k, l in enumerate(lines):
+        f = l.fields
+        want_atom = "_NET_STARTUP_INFO_BEGIN" if k == 0 else "_NET_STARTUP_INFO"
+        if f[0] != "msg" or f[3] != want_atom or f[4] != "fmt=8" or not (f[5].startswith('s:"') and f[5].endswith('"')):
+            startup_ok = False
+            break
+        raw = re.sub(r"\\x([0-9a-fA-F]{2})", lambda m: chr(int(m.group(1), 16)), f[5][3:-1]).encode("latin1")
+        if k < len(lines) - 1 and len(raw) != 20:
+            startup_ok = False
+        if len(raw) > 20:
+            startup_ok = False
+        chunks.append(raw)
+    joined = b"".join(chunks)
+    if not joined.endswith(b"\x00") or b"ID=" not in joined[:-1]:
+        startup_ok = False
+check("gen_new_ops", {"cursor", "hidecursor", "showcursor", "shape", "dndtarget"} <= ops_seen)
+check("gen_cursor_kinds", {"font", "pixmap", "none"} <= cur_kinds)
+check("gen_shape_kinds", {"input", "bounding", "clip", "select", "empty", "none"} <= shape_kinds)
+check("gen_dndtarget_opts", {"accept=0", "accept=1", "action=copy", "action=move", "action=ask",
+                             "finish=0", "finish=1", "none"} <= dnd_opts)
+check("gen_grab_ptr_cursor", grab_cur)
+check("gen_moveresize_all_dirs", mr_dirs == set(range(12)))
+check("gen_startup_info_multipart", startup_multi and startup_ok)
+# reroll on cursor, shape, dndtarget
+p = Program.parse("# wlfz v1\nx11 cursor w0 font 68\nx11 shape w0 input 0,0,50,50\n"
+                  "x11 dndtarget x0 w0 accept=1 action=copy finish=1\n"
+                  "x11 grab x0 w0 ptr cursor=none\n")
+for idx in (1, 2, 3, 4):
+    g_all.reroll(random.Random(idx + 7), p, idx)
+check("reroll_new_ops_parse", Program.parse(p.serialize(), strict=True).serialize() == p.serialize())
+# shape_snippet in structure=True
+gs_shape = set()
+for seed in range(200):
+    rng = random.Random(seed)
+    prog = Program.parse("# wlfz v1\nconnect c0\nx11 connect x0\nx11 create x0 w0 root 0 0 100 100\nx11 map w0\n")
+    x11gen.KILL_P, x11gen.KILLCLIENT_P, x11gen.STRUCT_P = 0.0, 0.0, 1.0
+    try:
+        gs.mutate(prog, rng)
+    finally:
+        x11gen.KILL_P, x11gen.KILLCLIENT_P, x11gen.STRUCT_P = KILL_P, KILLCLIENT_P, STRUCT_P
+    for l in prog.lines:
+        if l.kind == "x11" and l.fields[0] == "shape":
+            gs_shape.add(l.fields[2])
+check("gen_struct_shape_snippet", {"select", "input"} <= gs_shape)
 
 # the seeds parse
 sd = os.path.join(HERE, "..", "targets", "sway", "seeds-xwl")

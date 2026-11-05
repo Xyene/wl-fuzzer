@@ -144,9 +144,61 @@ def main():
         pa = a.mutate(pa)
         pb = b.mutate(pb)
     check("weight 0 draws what no generator draws", pa.serialize() == pb.serialize())
+    xdnd_and_xsel_checks(g, gx)
     model_name_checks()
     print("%d passed, %d failed" % (PASS, FAIL))
     return 1 if FAIL else 0
+
+
+def xdnd_and_xsel_checks(g, gx):
+    dnd_features = set()
+    for seed in range(200):
+        lines = gx.snippet(random.Random(seed), "xdnd", "p0_", ["c1", "c2"], ["x2", "x3"])
+        txt = "\n".join(l.render() for l in lines)
+        if "x11 dndtarget " in txt:
+            dnd_features.add("dndtarget")
+        if "zwlr_virtual_pointer_manager_v1" in txt:
+            dnd_features.add("vptr")
+        if "accept=0" in txt:
+            dnd_features.add("accept0")
+        if "accept=1" in txt:
+            dnd_features.add("accept1")
+        if "finish=0" in txt:
+            dnd_features.add("finish0")
+        if "finish=1" in txt:
+            dnd_features.add("finish1")
+        for act in ("copy", "move", "ask", "private", "none"):
+            if "action=" + act in txt:
+                dnd_features.add("action:" + act)
+        if txt.count(".offer ") >= 4:
+            dnd_features.add("many_mimes")
+        if "x11 destroy " in txt:
+            dnd_features.add("destroy")
+        if "x11 killclient " in txt:
+            dnd_features.add("killclient")
+    check("xdnd covers dndtarget, vptr, actions, >3 mimes, destroy and killclient",
+          {"dndtarget", "vptr", "accept0", "accept1", "finish0", "finish1",
+           "action:copy", "action:move", "action:ask", "action:private", "action:none",
+           "many_mimes", "destroy", "killclient"} <= dnd_features,
+          sorted(dnd_features))
+
+    xsel_features = set()
+    for seed in range(150):
+        lines = g.snippet(random.Random(seed), "xsel", "p0_", ["c1", "c2"], ["x2", "x3"])
+        txt = "\n".join(l.render() for l in lines)
+        if "x11 selown " in txt and ".set_selection " in txt:
+            xsel_features.add("takeover_clip")
+        if "x11 selown " in txt and ".set_selection " in txt and "PRIMARY" in txt:
+            xsel_features.add("takeover_prim")
+        if "x11 convsel " in txt:
+            xsel_features.add("convsel")
+        if ".receive " in txt:
+            xsel_features.add("wl_receive")
+        if txt.count("x11 selown ") >= 2:
+            xsel_features.add("x_reclaim")
+    check("xsel covers bidirectional Wayland/X11 selection takeover",
+          {"takeover_clip", "takeover_prim", "convsel", "wl_receive", "x_reclaim"} <= xsel_features,
+          sorted(xsel_features))
 
 
 def m_proto_fresh(g, base):
