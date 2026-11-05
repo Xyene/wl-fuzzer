@@ -275,7 +275,8 @@ protocol sources ahead of the target's and the system's.
 X server in `$WLFZ_DISPLAY` (never `$DISPLAY`, so that a program can not
 open windows on the desktop of whoever runs it), to fuzz the window
 manager a compositor runs for Xwayland (wlroots' XWM in sway). All of it
-is in `src/x11.c` (libc + libxcb only, inlined into C reproducers).
+is in `src/x11.c` (libc + libxcb, xcb-shape and xcb-xfixes only, inlined
+into C reproducers).
 
 ```
 x11 connect X                     X = x0..x3; waits up to 1 s for a WM (WM_S0 owner);
@@ -307,11 +308,27 @@ x11 msg X WINDOW TYPE [to=root|W] [mask=redirect|notify|none] [fmt=8|16|32] VALU
                                   with SubstructureRedirect|SubstructureNotify (EWMH)
 x11 select X WINDOW MASK          XSelectInput (ChangeWindowAttributes event-mask)
 x11 grab X WINDOW kbd [owner]     GrabKeyboard, async, CurrentTime (dmenu grabs root)
-x11 grab X WINDOW ptr [owner] [confine=WINDOW] [ev=MASK]
+x11 grab X WINDOW ptr [owner] [confine=WINDOW] [ev=MASK] [cursor=font:N|pixmap|none]
                                   GrabPointer; MASK of button, motion, enter
-                                  (default button); no cursor
+                                  (default button); optional cursor (freed after grab)
 x11 ungrab X kbd|ptr              UngrabKeyboard / UngrabPointer
 x11 warp X WINDOW X Y             WarpPointer to X,Y in WINDOW
+x11 cursor W font N|pixmap|none   CreateGlyphCursor from the "cursor" font (N in 0..152)
+                                  or CreatePixmap + CreateCursor (16x16 with mask), set
+                                  CWCursor and FreeCursor; none sets cursor 0
+x11 hidecursor X WINDOW           XFixes HideCursor on WINDOW (root or window name)
+x11 showcursor X WINDOW           XFixes ShowCursor on WINDOW (root or window name)
+x11 shape W input|bounding|clip RECT...|empty|none
+                                  Shape extension: ShapeRectangles with X,Y,W,H rects
+                                  (or 0 rects for empty), or ShapeMask None to reset
+x11 shape W select 0|1            ShapeSelectInput for ShapeNotify events on W
+x11 dndtarget X W|none [accept=0|1] [action=copy|move|ask|private|none] [finish=0|1]
+                                  set XdndAware v5 on W; X answers XdndEnter and
+                                  XdndPosition with XdndStatus (sent to the source
+                                  window), XdndDrop with ConvertSelection on
+                                  XdndSelection (incl. INCR), then XdndFinished;
+                                  defaults accept=1 action=copy finish=1; none drops
+                                  X's targets
 x11 log X                         log every event and error read on X until it
                                   disconnects
 x11 selown X SELECTION W|none [data=N [incr] [stall=K|exit=K]]
@@ -392,6 +409,7 @@ XIDs or timestamps, so logs compare across runs:
 "12 x0 PropertyNotify p0 _NET_WM_STATE new"
 "12 x0 ClientMessage p0 WM_PROTOCOLS WM_TAKE_FOCUS fmt=32"
 "12 x0 MappingNotify request=1"
+"12 x0 ShapeNotify p0 kind=input shaped=1 x=10 y=10 w=50 h=50"
 "14 x0 Error BadWindow major=12 minor=0"
 ```
 
@@ -406,12 +424,13 @@ exact index, where it matters.
 A selection owner with `data=` adds `sel` to the result: requests
 `answered` and `refused` (an unknown target, answered with property
 None) and data `bytes` sent; with owners that stopped (`stall=`,
-`exit=`), how many `stalled` and `exited`.
+`exit=`), how many `stalled` and `exited`. An XDnD target (`dndtarget`)
+that received events adds `dnd`: `enter`, `position`, `status`, `drop`,
+and `finished` counts.
 
 Not covered: passive grabs (GrabKey, GrabButton), synchronous grab modes
 and AllowEvents, XInput2, and the XDND source side (an X window that
-starts a drag; the XDND target messages can be sent with `msg`,
-XdndAware set with `prop`). Skip
+starts a drag). Skip
 reasons: `x11_unsupported` (client built with `X11=0`), `x11_no_display`,
 `x11_connect_failed`, `x11_already_connected`, `x11_no_conn`,
 `x11_conn_dead`, `x11_unknown_name`, `x11_name_taken`, `x11_syntax`,

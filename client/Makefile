@@ -24,10 +24,10 @@ ASAN_CFLAGS = -O1 -g -Wall -fsanitize=address,undefined -fno-omit-frame-pointer 
 # client, but the client must always use the system libraries.
 LIBDIR ?= $(shell pkg-config --variable=libdir wayland-client)
 LIBS = -Wl,--disable-new-dtags,-rpath,$(LIBDIR) -lwayland-client -lxkbcommon -lm
-X11 ?= $(shell pkg-config --exists xcb && echo 1 || echo 0)
+X11 ?= $(shell pkg-config --exists xcb xcb-shape xcb-xfixes && echo 1 || echo 0)
 ifeq ($(X11),1)
-X11_CFLAGS = -DWLFZ_X11 $(shell pkg-config --cflags xcb)
-LIBS += $(shell pkg-config --libs xcb)
+X11_CFLAGS = -DWLFZ_X11 $(shell pkg-config --cflags xcb xcb-shape xcb-xfixes)
+LIBS += $(shell pkg-config --libs xcb xcb-shape xcb-xfixes)
 endif
 GEN = build/gen
 SRCS = src/main.c src/parse.c src/run.c src/json.c src/x11.c $(TARGET_SRCS)

@@ -56,6 +56,8 @@ enum x11_result x11_exec(const char *cmd, size_t len, int64_t deadline_ms, const
 #include <unistd.h>
 #include <xcb/xcb.h>
 #include <xcb/xcbext.h>     /* xcb_poll_for_reply */
+#include <xcb/shape.h>
+#include <xcb/xfixes.h>
 
 #define X11_MAX_CONN 4
 #define X11_MAX_WIN 256
@@ -77,6 +79,10 @@ struct x11_conn {
 	xcb_window_t root;
 	bool used, dead;
 	unsigned gen;   /* bumped when the slot is freed */
+	xcb_font_t cursor_font;
+	bool shape_checked, shape_ok;
+	uint8_t shape_event;    /* shape first_event + XCB_SHAPE_NOTIFY */
+	bool xfixes_checked, xfixes_ok;
 };
 
 struct x11_win {
@@ -157,6 +163,31 @@ struct x11_owner {
 	int unfinished;
 };
 
+/* `dndtarget X W|none [accept=0|1] [action=copy|move|ask|private|none] [finish=0|1]`:
+ * W sets XdndAware v5 and X answers XdndEnter/XdndPosition with XdndStatus and
+ * XdndDrop with ConvertSelection on XdndSelection, then XdndFinished */
+#define X11_MAX_DND 8
+#define X11_MAX_SHAPE_RECTS 32
+enum x11_dnd_action {
+	X11_DND_NONE = 0,
+	X11_DND_COPY,
+	X11_DND_MOVE,
+	X11_DND_ASK,
+	X11_DND_PRIVATE,
+};
+struct x11_dndtarget {
+	int conn;
+	xcb_window_t win;
+	bool accept;
+	enum x11_dnd_action action;
+	bool finish;
+	xcb_window_t src;
+	xcb_atom_t target;
+	xcb_atom_t prop;
+	bool waiting_sel;
+	bool incr;
+};
+
 /* what getprop / getgeom read, by "WIN.ATOM" / "WIN.geometry" */
 struct x11_read {
 	char key[80];
@@ -199,6 +230,10 @@ static struct {
 	struct x11_owner owners[X11_MAX_OWNERS];
 	int nowners;
 	int xwin_base;          /* transfer-sized windows at the first connect, or -1 */
+	/* dndtarget */
+	struct x11_dndtarget dnd[X11_MAX_DND];
+	int ndnd;
+	unsigned dnd_enter, dnd_position, dnd_status, dnd_drop, dnd_finished;
 } x11g;
 
 static int x11_op;              /* x11_set_op */
@@ -383,14 +418,28 @@ static void x11_mark_dead(int ci)
 	x11_owners_gone(ci);
 }
 
+static void x11_dnd_drop(int ci, xcb_window_t w)
+{
+	for (int i = 0; i < x11g.ndnd; i++) {
+		struct x11_dndtarget *dt = &x11g.dnd[i];
+		if ((ci < 0 || dt->conn == ci) && (w == XCB_WINDOW_NONE || dt->win == w))
+			x11g.dnd[i--] = x11g.dnd[--x11g.ndnd];
+	}
+}
+
 /* close connection ci and free its slot */
 static void x11_free_conn(int ci)
 {
 	struct x11_conn *c = &x11g.conn[ci];
 	x11_owners_gone(ci);
+	x11_dnd_drop(ci, XCB_WINDOW_NONE);
 	xcb_disconnect(c->c);
 	c->c = NULL;
 	c->used = c->dead = false;
+	c->cursor_font = XCB_NONE;
+	c->shape_checked = c->shape_ok = false;
+	c->shape_event = 0;
+	c->xfixes_checked = c->xfixes_ok = false;
 	c->gen++;
 	x11g.log_mask &= ~(1u << ci);
 }
@@ -525,6 +574,16 @@ static void x11_log_event(int ci, xcb_generic_event_t *ev, const char *k, int64_
 	uint8_t t = ev->response_type & 0x7f;
 	const char *sent = ev->response_type & 0x80 ? " sent" : "";
 	char a[40], b[40], c[40];
+	if (x11g.conn[ci].shape_event && t == x11g.conn[ci].shape_event) {
+		xcb_shape_notify_event_t *e = (xcb_shape_notify_event_t *)ev;
+		const char *sk = e->shape_kind == XCB_SHAPE_SK_BOUNDING ? "bounding" :
+				 e->shape_kind == XCB_SHAPE_SK_CLIP ? "clip" :
+				 e->shape_kind == XCB_SHAPE_SK_INPUT ? "input" : "?";
+		x11_log(ci, "ShapeNotify %s kind=%s shaped=%u x=%d y=%d w=%u h=%u%s",
+			x11_label(ci, e->affected_window), sk, e->shaped,
+			e->extents_x, e->extents_y, e->extents_width, e->extents_height, sent);
+		return;
+	}
 	switch (t) {
 	case XCB_KEY_PRESS:
 	case XCB_KEY_RELEASE: {
@@ -855,6 +914,221 @@ static void x11_serve(int ci, xcb_generic_event_t *ev, int64_t deadline)
 	}
 }
 
+static xcb_atom_t x11_dnd_action_atom(int ci, enum x11_dnd_action act, int64_t deadline)
+{
+	switch (act) {
+	case X11_DND_COPY:    return x11_atom_q(ci, "XdndActionCopy", deadline);
+	case X11_DND_MOVE:    return x11_atom_q(ci, "XdndActionMove", deadline);
+	case X11_DND_ASK:     return x11_atom_q(ci, "XdndActionAsk", deadline);
+	case X11_DND_PRIVATE: return x11_atom_q(ci, "XdndActionPrivate", deadline);
+	default:              return XCB_ATOM_NONE;
+	}
+}
+
+static void x11_dnd_send_status(int ci, struct x11_dndtarget *dt, int64_t deadline)
+{
+	if (dt->src == XCB_WINDOW_NONE)
+		return;
+	xcb_atom_t status = x11_atom_q(ci, "XdndStatus", deadline);
+	if (status == XCB_ATOM_NONE)
+		return;
+	xcb_client_message_event_t m;
+	memset(&m, 0, sizeof m);
+	m.response_type = XCB_CLIENT_MESSAGE;
+	m.format = 32;
+	m.window = dt->src;
+	m.type = status;
+	m.data.data32[0] = dt->win;
+	m.data.data32[1] = dt->accept ? 1u : 0u;
+	m.data.data32[4] = x11_dnd_action_atom(ci, dt->action, deadline);
+	xcb_send_event(x11g.conn[ci].c, 0, dt->src, XCB_EVENT_MASK_NO_EVENT, (const char *)&m);
+	x11g.dnd_status++;
+	x11g.answered = true;
+}
+
+static void x11_dnd_send_finished(int ci, struct x11_dndtarget *dt, int64_t deadline)
+{
+	if (!dt->finish || dt->src == XCB_WINDOW_NONE)
+		return;
+	xcb_atom_t fin = x11_atom_q(ci, "XdndFinished", deadline);
+	if (fin == XCB_ATOM_NONE)
+		return;
+	xcb_client_message_event_t m;
+	memset(&m, 0, sizeof m);
+	m.response_type = XCB_CLIENT_MESSAGE;
+	m.format = 32;
+	m.window = dt->src;
+	m.type = fin;
+	m.data.data32[0] = dt->win;
+	m.data.data32[1] = dt->accept ? 1u : 0u;
+	m.data.data32[2] = dt->accept ? x11_dnd_action_atom(ci, dt->action, deadline) : XCB_ATOM_NONE;
+	xcb_send_event(x11g.conn[ci].c, 0, dt->src, XCB_EVENT_MASK_NO_EVENT, (const char *)&m);
+	x11g.dnd_finished++;
+	x11g.answered = true;
+}
+
+/* pick a target atom offered by XdndEnter (preferring UTF8_STRING) */
+static xcb_atom_t x11_dnd_pick_target(int ci, const xcb_client_message_event_t *cm, int64_t deadline)
+{
+	xcb_atom_t utf8 = x11_atom_q(ci, "UTF8_STRING", deadline);
+	xcb_atom_t first = XCB_ATOM_NONE;
+	if (cm->data.data32[1] & 1u) {
+		xcb_atom_t tl = x11_atom_q(ci, "XdndTypeList", deadline);
+		if (tl != XCB_ATOM_NONE && cm->data.data32[0] != XCB_WINDOW_NONE) {
+			xcb_get_property_cookie_t ck = xcb_get_property(
+				x11g.conn[ci].c, 0, cm->data.data32[0], tl,
+				XCB_ATOM_ATOM, 0, 64);
+			xcb_get_property_reply_t *r;
+			if (!x11_wait_reply(ci, ck.sequence, deadline, (void **)&r) && r) {
+				if (r->format == 32) {
+					int n = xcb_get_property_value_length(r) / 4;
+					const xcb_atom_t *a = xcb_get_property_value(r);
+					for (int i = 0; i < n; i++) {
+						if (a[i] == XCB_ATOM_NONE)
+							continue;
+						if (first == XCB_ATOM_NONE)
+							first = a[i];
+						if (a[i] == utf8) {
+							first = utf8;
+							break;
+						}
+					}
+				}
+				free(r);
+			}
+		}
+	} else {
+		for (int i = 2; i < 5; i++) {
+			xcb_atom_t a = cm->data.data32[i];
+			if (a == XCB_ATOM_NONE)
+				continue;
+			if (first == XCB_ATOM_NONE)
+				first = a;
+			if (a == utf8) {
+				first = utf8;
+				break;
+			}
+		}
+	}
+	return first != XCB_ATOM_NONE ? first : utf8;
+}
+
+/* XDnD targets answer XdndEnter/XdndPosition/XdndDrop/SelectionNotify */
+static void x11_dnd_serve(int ci, xcb_generic_event_t *ev, int64_t deadline)
+{
+	uint8_t t = ev->response_type & 0x7f;
+	xcb_connection_t *c = x11g.conn[ci].c;
+	if (t == XCB_CLIENT_MESSAGE) {
+		xcb_client_message_event_t *cm = (xcb_client_message_event_t *)ev;
+		struct x11_dndtarget *dt = NULL;
+		for (int i = 0; i < x11g.ndnd; i++)
+			if (x11g.dnd[i].conn == ci && x11g.dnd[i].win == cm->window) {
+				dt = &x11g.dnd[i];
+				break;
+			}
+		if (!dt || cm->format != 32)
+			return;
+		xcb_atom_t enter = x11_atom_q(ci, "XdndEnter", deadline);
+		xcb_atom_t pos = x11_atom_q(ci, "XdndPosition", deadline);
+		xcb_atom_t drop = x11_atom_q(ci, "XdndDrop", deadline);
+		xcb_atom_t leave = x11_atom_q(ci, "XdndLeave", deadline);
+		if (cm->type == enter && enter != XCB_ATOM_NONE) {
+			x11g.dnd_enter++;
+			dt->src = cm->data.data32[0];
+			dt->target = x11_dnd_pick_target(ci, cm, deadline);
+			dt->waiting_sel = false;
+			dt->incr = false;
+			x11_dnd_send_status(ci, dt, deadline);
+		} else if (cm->type == pos && pos != XCB_ATOM_NONE) {
+			x11g.dnd_position++;
+			if (cm->data.data32[0] != XCB_WINDOW_NONE)
+				dt->src = cm->data.data32[0];
+			x11_dnd_send_status(ci, dt, deadline);
+		} else if (cm->type == drop && drop != XCB_ATOM_NONE) {
+			x11g.dnd_drop++;
+			if (cm->data.data32[0] != XCB_WINDOW_NONE)
+				dt->src = cm->data.data32[0];
+			xcb_atom_t sel = x11_atom_q(ci, "XdndSelection", deadline);
+			xcb_atom_t prop = x11_atom_q(ci, "WLFZ_DND", deadline);
+			xcb_atom_t tgt = dt->target != XCB_ATOM_NONE ? dt->target :
+					 x11_atom_q(ci, "UTF8_STRING", deadline);
+			if (sel != XCB_ATOM_NONE && prop != XCB_ATOM_NONE && tgt != XCB_ATOM_NONE) {
+				dt->prop = prop;
+				dt->waiting_sel = true;
+				dt->incr = false;
+				xcb_convert_selection(c, dt->win, sel, tgt, prop, XCB_CURRENT_TIME);
+				x11g.answered = true;
+			} else {
+				x11_dnd_send_finished(ci, dt, deadline);
+			}
+		} else if (cm->type == leave && leave != XCB_ATOM_NONE) {
+			/* wlroots sends XdndLeave right after XdndDrop: keep src/waiting_sel
+			 * until SelectionNotify completes and XdndFinished goes out */
+			if (!dt->waiting_sel) {
+				dt->src = XCB_WINDOW_NONE;
+				dt->incr = false;
+			}
+		}
+	} else if (t == XCB_SELECTION_NOTIFY) {
+		xcb_selection_notify_event_t *e = (xcb_selection_notify_event_t *)ev;
+		xcb_atom_t sel = x11_atom_q(ci, "XdndSelection", deadline);
+		if (sel == XCB_ATOM_NONE || e->selection != sel)
+			return;
+		for (int i = 0; i < x11g.ndnd; i++) {
+			struct x11_dndtarget *dt = &x11g.dnd[i];
+			if (dt->conn != ci || dt->win != e->requestor || !dt->waiting_sel)
+				continue;
+			if (e->property == XCB_ATOM_NONE) {
+				dt->waiting_sel = false;
+				x11_dnd_send_finished(ci, dt, deadline);
+				return;
+			}
+			xcb_atom_t incr = x11_atom_q(ci, "INCR", deadline);
+			xcb_get_property_cookie_t ck = xcb_get_property(
+				c, 1, dt->win, e->property, XCB_GET_PROPERTY_TYPE_ANY, 0, 0x10000);
+			xcb_get_property_reply_t *r;
+			bool is_incr = false;
+			if (!x11_wait_reply(ci, ck.sequence, deadline, (void **)&r) && r) {
+				is_incr = incr != XCB_ATOM_NONE && r->type == incr;
+				free(r);
+			}
+			if (is_incr) {
+				dt->incr = true;
+				dt->prop = e->property;
+				x11g.answered = true;
+			} else {
+				dt->waiting_sel = false;
+				x11_dnd_send_finished(ci, dt, deadline);
+			}
+			return;
+		}
+	} else if (t == XCB_PROPERTY_NOTIFY) {
+		xcb_property_notify_event_t *e = (xcb_property_notify_event_t *)ev;
+		if (e->state != XCB_PROPERTY_NEW_VALUE)
+			return;
+		for (int i = 0; i < x11g.ndnd; i++) {
+			struct x11_dndtarget *dt = &x11g.dnd[i];
+			if (dt->conn != ci || dt->win != e->window || !dt->incr || dt->prop != e->atom)
+				continue;
+			xcb_get_property_cookie_t ck = xcb_get_property(
+				c, 1, dt->win, e->atom, XCB_GET_PROPERTY_TYPE_ANY, 0, 0x10000);
+			xcb_get_property_reply_t *r;
+			int len = 0;
+			if (!x11_wait_reply(ci, ck.sequence, deadline, (void **)&r) && r) {
+				len = xcb_get_property_value_length(r);
+				free(r);
+			}
+			x11g.answered = true;
+			if (len == 0) {
+				dt->incr = false;
+				dt->waiting_sel = false;
+				x11_dnd_send_finished(ci, dt, deadline);
+			}
+			return;
+		}
+	}
+}
+
 static void x11_record(int ci, xcb_generic_event_t *ev, int64_t deadline)
 {
 	uint8_t t = ev->response_type & 0x7f;
@@ -864,7 +1138,9 @@ static void x11_record(int ci, xcb_generic_event_t *ev, int64_t deadline)
 	}
 	x11g.events++;
 	char k[96];
-	if (t == XCB_CLIENT_MESSAGE) {
+	if (x11g.conn[ci].shape_event && t == x11g.conn[ci].shape_event) {
+		snprintf(k, sizeof k, "ShapeNotify");
+	} else if (t == XCB_CLIENT_MESSAGE) {
 		xcb_client_message_event_t *cm = (xcb_client_message_event_t *)ev;
 		char a[40], b[40] = "";
 		x11_atom_name(ci, cm->type, deadline, a, sizeof a);
@@ -881,6 +1157,8 @@ static void x11_record(int ci, xcb_generic_event_t *ev, int64_t deadline)
 		x11_log_event(ci, ev, k, deadline);
 	if (x11g.nselown || x11g.nincr || x11g.nowners)
 		x11_serve(ci, ev, deadline);
+	if (x11g.ndnd)
+		x11_dnd_serve(ci, ev, deadline);
 }
 
 static void x11_drain(int ci, int64_t deadline)
@@ -1775,8 +2053,307 @@ static enum x11_result x11_getgeom(int ci, xcb_window_t w, const struct x11_tok 
 	return X11_OK;
 }
 
-/* grab X WINDOW kbd|ptr [owner] [confine=WINDOW] [ev=LIST]: GrabKeyboard
- * or GrabPointer (both modes async, CurrentTime, no cursor). The reply's
+/* ---- extensions, cursors, shape, xdnd ---- */
+
+static int x11_ensure_shape(int ci, int64_t deadline, const char **why)
+{
+	struct x11_conn *cn = &x11g.conn[ci];
+	if (cn->shape_checked) {
+		if (!cn->shape_ok)
+			*why = "x11_unsupported";
+		return cn->shape_ok ? 0 : -4;
+	}
+	const xcb_query_extension_reply_t *ext = xcb_get_extension_data(cn->c, &xcb_shape_id);
+	if (!ext || !ext->present) {
+		cn->shape_checked = true;
+		cn->shape_ok = false;
+		*why = "x11_unsupported";
+		return -4;
+	}
+	xcb_shape_query_version_cookie_t ck = xcb_shape_query_version(cn->c);
+	xcb_shape_query_version_reply_t *r;
+	int rc = x11_wait_reply(ci, ck.sequence, deadline, (void **)&r);
+	if (rc)
+		return rc;
+	cn->shape_checked = true;
+	if (!r) {
+		cn->shape_ok = false;
+		return -3;
+	}
+	cn->shape_ok = true;
+	cn->shape_event = (uint8_t)(ext->first_event + XCB_SHAPE_NOTIFY);
+	free(r);
+	return 0;
+}
+
+static int x11_ensure_xfixes(int ci, int64_t deadline, const char **why)
+{
+	struct x11_conn *cn = &x11g.conn[ci];
+	if (cn->xfixes_checked) {
+		if (!cn->xfixes_ok)
+			*why = "x11_unsupported";
+		return cn->xfixes_ok ? 0 : -4;
+	}
+	const xcb_query_extension_reply_t *ext = xcb_get_extension_data(cn->c, &xcb_xfixes_id);
+	if (!ext || !ext->present) {
+		cn->xfixes_checked = true;
+		cn->xfixes_ok = false;
+		*why = "x11_unsupported";
+		return -4;
+	}
+	xcb_xfixes_query_version_cookie_t ck = xcb_xfixes_query_version(cn->c, 5, 0);
+	xcb_xfixes_query_version_reply_t *r;
+	int rc = x11_wait_reply(ci, ck.sequence, deadline, (void **)&r);
+	if (rc)
+		return rc;
+	cn->xfixes_checked = true;
+	if (!r) {
+		cn->xfixes_ok = false;
+		return -3;
+	}
+	cn->xfixes_ok = r->major_version >= 4;
+	free(r);
+	if (!cn->xfixes_ok) {
+		*why = "x11_unsupported";
+		return -4;
+	}
+	return 0;
+}
+
+/* create a cursor on connection ci: glyph from the "cursor" font, or a 16x16
+ * depth-1 pixmap cursor with a small mask; caller frees with xcb_free_cursor */
+static xcb_cursor_t x11_make_cursor(int ci, bool is_font, uint16_t glyph)
+{
+	struct x11_conn *cn = &x11g.conn[ci];
+	xcb_connection_t *c = cn->c;
+	xcb_cursor_t cur = xcb_generate_id(c);
+	if (is_font) {
+		if (cn->cursor_font == XCB_NONE) {
+			cn->cursor_font = xcb_generate_id(c);
+			xcb_open_font(c, cn->cursor_font, 6, "cursor");
+		}
+		xcb_create_glyph_cursor(c, cur, cn->cursor_font, cn->cursor_font,
+					glyph, (uint16_t)(glyph + 1),
+					0, 0, 0, 0xffff, 0xffff, 0xffff);
+		return cur;
+	}
+	xcb_pixmap_t src = xcb_generate_id(c);
+	xcb_pixmap_t msk = xcb_generate_id(c);
+	xcb_gcontext_t gc = xcb_generate_id(c);
+	xcb_create_pixmap(c, 1, src, cn->root, 16, 16);
+	xcb_create_pixmap(c, 1, msk, cn->root, 16, 16);
+	uint32_t fg = 0;
+	xcb_create_gc(c, gc, src, XCB_GC_FOREGROUND, &fg);
+	xcb_rectangle_t full = {0, 0, 16, 16};
+	xcb_poly_fill_rectangle(c, src, gc, 1, &full);
+	xcb_poly_fill_rectangle(c, msk, gc, 1, &full);
+	fg = 1;
+	xcb_change_gc(c, gc, XCB_GC_FOREGROUND, &fg);
+	xcb_rectangle_t mrect = {1, 1, 12, 12};
+	xcb_rectangle_t srect = {2, 2, 10, 10};
+	xcb_poly_fill_rectangle(c, msk, gc, 1, &mrect);
+	xcb_poly_fill_rectangle(c, src, gc, 1, &srect);
+	xcb_create_cursor(c, cur, src, msk, 0, 0, 0, 0xffff, 0xffff, 0xffff, 1, 1);
+	xcb_free_gc(c, gc);
+	xcb_free_pixmap(c, src);
+	xcb_free_pixmap(c, msk);
+	return cur;
+}
+
+static enum x11_result x11_cursor(int ci, xcb_window_t w, struct x11_tok *t, int n,
+				  const char **why)
+{
+	/* cursor W font N | pixmap | none */
+	xcb_connection_t *c = x11g.conn[ci].c;
+	if (n == 1 && x11_is(&t[0], "none")) {
+		uint32_t cur = XCB_CURSOR_NONE;
+		xcb_change_window_attributes(c, w, XCB_CW_CURSOR, &cur);
+		return x11_sent(ci, why);
+	}
+	if (n == 1 && x11_is(&t[0], "pixmap")) {
+		xcb_cursor_t cur = x11_make_cursor(ci, false, 0);
+		xcb_change_window_attributes(c, w, XCB_CW_CURSOR, &cur);
+		xcb_free_cursor(c, cur);
+		return x11_sent(ci, why);
+	}
+	int64_t glyph;
+	if (n == 2 && x11_is(&t[0], "font") && x11_num(&t[1], 0, 152, &glyph)) {
+		xcb_cursor_t cur = x11_make_cursor(ci, true, (uint16_t)glyph);
+		xcb_change_window_attributes(c, w, XCB_CW_CURSOR, &cur);
+		xcb_free_cursor(c, cur);
+		return x11_sent(ci, why);
+	}
+	*why = "x11_syntax";
+	return X11_SKIPPED;
+}
+
+static bool x11_rect(const struct x11_tok *t, xcb_rectangle_t *out)
+{
+	struct x11_tok parts[4];
+	int np = 0;
+	size_t i = 0;
+	while (i <= t->n && np < 4) {
+		size_t j = i;
+		while (j < t->n && t->s[j] != ',')
+			j++;
+		parts[np].s = t->s + i;
+		parts[np++].n = j - i;
+		if (j == t->n)
+			break;
+		i = j + 1;
+		if (i == t->n)
+			return false;
+	}
+	if (np != 4 || i > t->n)
+		return false;
+	/* reject extra commas */
+	for (size_t k = 0; k < parts[3].n; k++)
+		if (parts[3].s[k] == ',')
+			return false;
+	int64_t x, y, w, h;
+	if (!x11_num(&parts[0], -32768, 32767, &x) || !x11_num(&parts[1], -32768, 32767, &y) ||
+	    !x11_num(&parts[2], 0, 65535, &w) || !x11_num(&parts[3], 0, 65535, &h))
+		return false;
+	out->x = (int16_t)x;
+	out->y = (int16_t)y;
+	out->width = (uint16_t)w;
+	out->height = (uint16_t)h;
+	return true;
+}
+
+static enum x11_result x11_shape(int ci, xcb_window_t w, struct x11_tok *t, int n,
+				 int64_t deadline, const char **why)
+{
+	/* shape W input|bounding|clip RECT...|empty|none
+	 * shape W select 0|1 */
+	if (n < 2) {
+		*why = "x11_syntax";
+		return X11_SKIPPED;
+	}
+	int rc = x11_ensure_shape(ci, deadline, why);
+	if (rc)
+		return x11_fail(rc, why);
+	xcb_connection_t *c = x11g.conn[ci].c;
+	if (x11_is(&t[0], "select")) {
+		int64_t en;
+		if (n != 2 || !x11_num(&t[1], 0, 1, &en)) {
+			*why = "x11_syntax";
+			return X11_SKIPPED;
+		}
+		xcb_shape_select_input(c, w, (uint8_t)en);
+		return x11_sent(ci, why);
+	}
+	uint8_t kind;
+	if (x11_is(&t[0], "input"))
+		kind = XCB_SHAPE_SK_INPUT;
+	else if (x11_is(&t[0], "bounding"))
+		kind = XCB_SHAPE_SK_BOUNDING;
+	else if (x11_is(&t[0], "clip"))
+		kind = XCB_SHAPE_SK_CLIP;
+	else {
+		*why = "x11_syntax";
+		return X11_SKIPPED;
+	}
+	if (n == 2 && x11_is(&t[1], "none")) {
+		xcb_shape_mask(c, XCB_SHAPE_SO_SET, kind, w, 0, 0, XCB_PIXMAP_NONE);
+		return x11_sent(ci, why);
+	}
+	if (n == 2 && x11_is(&t[1], "empty")) {
+		xcb_shape_rectangles(c, XCB_SHAPE_SO_SET, kind, XCB_CLIP_ORDERING_UNSORTED,
+				     w, 0, 0, 0, NULL);
+		return x11_sent(ci, why);
+	}
+	if (n - 1 > X11_MAX_SHAPE_RECTS) {
+		*why = "x11_limit";
+		return X11_SKIPPED;
+	}
+	xcb_rectangle_t rects[X11_MAX_SHAPE_RECTS];
+	int nr = n - 1;
+	for (int i = 0; i < nr; i++) {
+		if (!x11_rect(&t[1 + i], &rects[i])) {
+			*why = "x11_syntax";
+			return X11_SKIPPED;
+		}
+	}
+	xcb_shape_rectangles(c, XCB_SHAPE_SO_SET, kind, XCB_CLIP_ORDERING_UNSORTED,
+			     w, 0, 0, (uint32_t)nr, rects);
+	return x11_sent(ci, why);
+}
+
+static enum x11_result x11_dndtarget(struct x11_tok *t, int n, int64_t deadline, const char **why)
+{
+	/* dndtarget X W|none [accept=0|1] [action=copy|move|ask|private|none] [finish=0|1] */
+	int ci;
+	xcb_window_t w;
+	if (n < 3) {
+		*why = "x11_syntax";
+		return X11_SKIPPED;
+	}
+	if ((*why = x11_live_conn(&t[1], &ci)) || (*why = x11_window_ref(ci, &t[2], &w)))
+		return X11_SKIPPED;
+	int64_t acc = 1, fin = 1;
+	enum x11_dnd_action act = X11_DND_COPY;
+	for (int i = 3; i < n; i++) {
+		struct x11_tok r;
+		if (x11_prefix(&t[i], "accept=", &r) && x11_num(&r, 0, 1, &acc))
+			continue;
+		if (x11_prefix(&t[i], "finish=", &r) && x11_num(&r, 0, 1, &fin))
+			continue;
+		if (x11_prefix(&t[i], "action=", &r)) {
+			if (x11_is(&r, "copy"))
+				act = X11_DND_COPY;
+			else if (x11_is(&r, "move"))
+				act = X11_DND_MOVE;
+			else if (x11_is(&r, "ask"))
+				act = X11_DND_ASK;
+			else if (x11_is(&r, "private"))
+				act = X11_DND_PRIVATE;
+			else if (x11_is(&r, "none"))
+				act = X11_DND_NONE;
+			else {
+				*why = "x11_syntax";
+				return X11_SKIPPED;
+			}
+			continue;
+		}
+		*why = "x11_syntax";
+		return X11_SKIPPED;
+	}
+	if (w == XCB_WINDOW_NONE) {
+		x11_dnd_drop(ci, XCB_WINDOW_NONE);
+		return X11_OK;
+	}
+	xcb_atom_t aware;
+	int rc = x11_atom(ci, "XdndAware", 9, deadline, &aware);
+	if (rc)
+		return x11_fail(rc, why);
+	struct x11_dndtarget *dt = NULL;
+	for (int i = 0; i < x11g.ndnd; i++)
+		if (x11g.dnd[i].conn == ci && x11g.dnd[i].win == w) {
+			dt = &x11g.dnd[i];
+			break;
+		}
+	if (!dt) {
+		if (x11g.ndnd == X11_MAX_DND) {
+			*why = "x11_limit";
+			return X11_SKIPPED;
+		}
+		dt = &x11g.dnd[x11g.ndnd++];
+		memset(dt, 0, sizeof *dt);
+		dt->conn = ci;
+		dt->win = w;
+	}
+	dt->accept = acc != 0;
+	dt->action = act;
+	dt->finish = fin != 0;
+	uint32_t ver = 5;
+	xcb_change_property(x11g.conn[ci].c, XCB_PROP_MODE_REPLACE, w, aware,
+			    XCB_ATOM_ATOM, 32, 1, &ver);
+	return x11_sent(ci, why);
+}
+
+/* grab X WINDOW kbd|ptr [owner] [confine=WINDOW] [ev=LIST] [cursor=font:N|pixmap|none]:
+ * GrabKeyboard or GrabPointer (both modes async, CurrentTime). The reply's
  * status goes into the result as WINDOW.grab_kbd / WINDOW.grab_ptr. */
 static enum x11_result x11_grab(struct x11_tok *t, int n, int64_t deadline, const char **why)
 {
@@ -1798,8 +2375,10 @@ static enum x11_result x11_grab(struct x11_tok *t, int n, int64_t deadline, cons
 	}
 	bool owner = false;
 	uint32_t evmask = XCB_EVENT_MASK_BUTTON_PRESS | XCB_EVENT_MASK_BUTTON_RELEASE;
+	int cur_mode = 0;       /* 0: none, 1: font, 2: pixmap */
+	int64_t cur_glyph = 0;
 	for (int i = 4; i < n; i++) {
-		struct x11_tok r;
+		struct x11_tok r, f;
 		if (x11_is(&t[i], "owner")) {
 			owner = true;
 		} else if (!kbd && x11_prefix(&t[i], "confine=", &r)) {
@@ -1808,6 +2387,17 @@ static enum x11_result x11_grab(struct x11_tok *t, int n, int64_t deadline, cons
 		} else if (!kbd && x11_prefix(&t[i], "ev=", &r) && x11_mask(&r, &evmask) &&
 			   !(evmask & ~X11_POINTER_MASK)) {
 			;
+		} else if (!kbd && x11_prefix(&t[i], "cursor=", &r)) {
+			if (x11_is(&r, "none")) {
+				cur_mode = 0;
+			} else if (x11_is(&r, "pixmap")) {
+				cur_mode = 2;
+			} else if (x11_prefix(&r, "font:", &f) && x11_num(&f, 0, 152, &cur_glyph)) {
+				cur_mode = 1;
+			} else {
+				*why = "x11_syntax";
+				return X11_SKIPPED;
+			}
 		} else {
 			*why = "x11_syntax";
 			return X11_SKIPPED;
@@ -1815,13 +2405,18 @@ static enum x11_result x11_grab(struct x11_tok *t, int n, int64_t deadline, cons
 	}
 	xcb_connection_t *c = x11g.conn[ci].c;
 	unsigned int seq;
-	if (kbd)
+	if (kbd) {
 		seq = xcb_grab_keyboard(c, owner, w, XCB_CURRENT_TIME, XCB_GRAB_MODE_ASYNC,
 					XCB_GRAB_MODE_ASYNC).sequence;
-	else
+	} else {
+		xcb_cursor_t cur = cur_mode == 1 ? x11_make_cursor(ci, true, (uint16_t)cur_glyph) :
+				   cur_mode == 2 ? x11_make_cursor(ci, false, 0) : XCB_CURSOR_NONE;
 		seq = xcb_grab_pointer(c, owner, w, (uint16_t)evmask, XCB_GRAB_MODE_ASYNC,
-				       XCB_GRAB_MODE_ASYNC, confine, XCB_CURSOR_NONE,
+				       XCB_GRAB_MODE_ASYNC, confine, cur,
 				       XCB_CURRENT_TIME).sequence;
+		if (cur != XCB_CURSOR_NONE)
+			xcb_free_cursor(c, cur);
+	}
 	/* both replies have the status in the same place */
 	xcb_grab_keyboard_reply_t *r;
 	int rc = x11_wait_reply(ci, seq, deadline, (void **)&r);
@@ -1882,6 +2477,24 @@ static enum x11_result x11_conn_op(const struct x11_tok *op, struct x11_tok *t, 
 		if ((*why = x11_window_ref(ci, &t[2], &w)))
 			return X11_SKIPPED;
 		xcb_warp_pointer(c, XCB_WINDOW_NONE, w, 0, 0, 0, 0, (int16_t)px, (int16_t)py);
+		return x11_sent(ci, why);
+	}
+	if (x11_is(op, "hidecursor") || x11_is(op, "showcursor")) {
+		/* hidecursor|showcursor X WINDOW: XFixes Hide/ShowCursor */
+		xcb_window_t w;
+		if (n != 3) {
+			*why = "x11_syntax";
+			return X11_SKIPPED;
+		}
+		if ((*why = x11_window_ref(ci, &t[2], &w)))
+			return X11_SKIPPED;
+		int rc = x11_ensure_xfixes(ci, deadline, why);
+		if (rc)
+			return x11_fail(rc, why);
+		if (x11_is(op, "hidecursor"))
+			xcb_xfixes_hide_cursor(c, w);
+		else
+			xcb_xfixes_show_cursor(c, w);
 		return x11_sent(ci, why);
 	}
 	/* log X: record the events and errors read on X from now on */
@@ -2001,9 +2614,14 @@ static void x11_server_gone(const char *display, pid_t old, int64_t deadline)
 		xcb_disconnect(c->c);
 		c->c = NULL;
 		c->used = c->dead = false;
+		c->cursor_font = XCB_NONE;
+		c->shape_checked = c->shape_ok = false;
+		c->shape_event = 0;
+		c->xfixes_checked = c->xfixes_ok = false;
 	}
 	x11g.log_mask = 0;
 	x11g.nwin = 0;
+	x11g.ndnd = 0;
 	for (;;) {
 		pid_t pp, now;
 		int64_t age;
@@ -2265,7 +2883,10 @@ enum x11_result x11_exec(const char *cmd, size_t len, int64_t deadline, const ch
 		return x11_msg(t, n, deadline, why);
 	if (x11_is(op, "grab"))
 		return x11_grab(t, n, deadline, why);
-	if (x11_is(op, "ungrab") || x11_is(op, "select") || x11_is(op, "warp") || x11_is(op, "log"))
+	if (x11_is(op, "dndtarget"))
+		return x11_dndtarget(t, n, deadline, why);
+	if (x11_is(op, "ungrab") || x11_is(op, "select") || x11_is(op, "warp") || x11_is(op, "log") ||
+	    x11_is(op, "hidecursor") || x11_is(op, "showcursor"))
 		return x11_conn_op(op, t, n, deadline, why);
 	if (x11_is(op, "selown")) {
 		/* selown X SELECTION WIN|none [data=N] [incr] [stall=K|exit=K] */
@@ -2341,9 +2962,14 @@ enum x11_result x11_exec(const char *cmd, size_t len, int64_t deadline, const ch
 		else {
 			xcb_destroy_window(c, w);
 			x11_owners_destroyed(ci, w);
+			x11_dnd_drop(-1, w);
 		}
 		return x11_sent(ci, why);
 	}
+	if (x11_is(op, "cursor"))
+		return x11_cursor(ci, w, t + 2, n - 2, why);
+	if (x11_is(op, "shape"))
+		return x11_shape(ci, w, t + 2, n - 2, deadline, why);
 	if (x11_is(op, "attr")) {
 		/* attr W or=0|1: ChangeWindowAttributes override-redirect, as
 		 * toolkits do on an unmapped window before mapping it as a
@@ -2622,6 +3248,13 @@ void x11_result_json(char *buf, size_t size)
 				x11g.sel_exited);
 		X11_PUT("}");
 	}
+	/* only for programs whose XDnD targets answered */
+	if (x11g.dnd_enter || x11g.dnd_position || x11g.dnd_status || x11g.dnd_drop ||
+	    x11g.dnd_finished)
+		X11_PUT(", \"dnd\": {\"enter\": %u, \"position\": %u, \"status\": %u, "
+			"\"drop\": %u, \"finished\": %u}",
+			x11g.dnd_enter, x11g.dnd_position, x11g.dnd_status,
+			x11g.dnd_drop, x11g.dnd_finished);
 	/* only for programs that used killserver / killwm / killclient */
 	if (x11g.kill_server || x11g.kill_wm || x11g.kill_young || x11g.kill_client)
 		X11_PUT(", \"kill\": {\"server\": %u, \"wm\": %u, \"young\": %u, \"back\": %u, "
