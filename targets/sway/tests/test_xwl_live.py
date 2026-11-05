@@ -135,6 +135,22 @@ EXPECT = {
         fail={"f2", "f4"},
         reads={"w0.geometry": lambda v: v == "100,100,200,150",
                "w0.WM_STATE": wm_state_normal}),
+    "xwl_dnd_accept_drop": dict(
+        events={"ClientMessage:XdndEnter": 5, "ClientMessage:XdndDrop": 4,
+                "SelectionNotify": 4}),
+    "xwl_dnd_destroy_mid_drag": dict(
+        events={"ClientMessage:XdndEnter": 2, "ClientMessage:XdndDrop": 1}),
+    "xwl_dnd_killclient": dict(
+        dead={"x1"},
+        events={"ClientMessage:XdndEnter": 1}),
+    "xwl_cursor": dict(
+        reads={"w0.grab_ptr": lambda v: v == "success",
+               "w0.grab_ptr.2": lambda v: v == "success"}),
+    "xwl_shape": dict(
+        events={"ShapeNotify": 6, "EnterNotify": 3, "LeaveNotify": 3}),
+    "xwl_startup_moveresize": dict(),
+    "xwl_sel_takeover": dict(
+        events={"SelectionClear": 2, "SelectionNotify": 2}),
 }
 
 

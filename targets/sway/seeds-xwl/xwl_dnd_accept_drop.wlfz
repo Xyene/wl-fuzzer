@@ -1,0 +1,199 @@
+# wlfz v1
+# xwl/dnd_accept_drop: Wayland virtual-pointer drags dropped on an XDnD target across actions (copy, move, ask, private), XdndTypeList (>3 mimes), INCR transfer, and rejected cancel
+x11 connect x0
+x11 create x0 w0 root 0 0 640 480
+x11 prop w0 _NET_WM_NAME UTF8_STRING 8 s:"wlfz-dnd-target"
+x11 dndtarget x0 w0 accept=1 action=copy finish=1
+x11 map w0
+x11 sync x0
+wait 50
+x11 sync x0
+
+connect c0
+bind c0 comp wl_compositor 6
+bind c0 shm wl_shm 1
+bind c0 wm xdg_wm_base 5
+bind c0 seat wl_seat 9
+bind c0 ddm wl_data_device_manager 3
+bind c0 vpm zwlr_virtual_pointer_manager_v1 2
+req vpm.create_virtual_pointer o:seat new:vptr
+roundtrip c0
+req seat.get_pointer new:ptr
+req ddm.get_data_device new:dd o:seat
+req comp.create_surface new:s0
+req wm.get_xdg_surface new:xs0 o:s0
+req xs0.get_toplevel new:tl0
+req tl0.set_title s:"wlfz-dnd-src"
+req s0.commit
+roundtrip c0
+req xs0.ack_configure u:$ev!:xs0.configure.0
+req shm.create_pool new:pool h:shm:4096000:80 i:4096000
+req pool.create_buffer new:b0 i:0 i:640 i:800 i:2560 u:1
+req s0.attach o:b0 i:0 i:0
+req s0.damage_buffer i:0 i:0 i:640 i:800
+req s0.commit
+roundtrip c0
+req xs0.ack_configure u:$ev!:xs0.configure.0
+req s0.commit
+roundtrip c0
+wait 20
+
+# Drag 1: copy, 5 MIME types (XdndTypeList), 300 bytes
+sendsize c0 300
+req vptr.motion_absolute u:1 u:960 u:400 u:1280 u:800
+req vptr.frame
+req vptr.button u:2 u:272 u:1
+req vptr.frame
+roundtrip c0
+roundtrip c0
+req ddm.create_data_source new:src1
+req src1.offer s:"text/plain;charset=utf-8"
+req src1.offer s:"text/plain"
+req src1.offer s:"text/html"
+req src1.offer s:"text/uri-list"
+req src1.offer s:"application/x-wlfz"
+req src1.set_actions u:1
+req dd.start_drag o:src1 o:s0 o:null u:$ev:ptr.button.0
+roundtrip c0
+req vptr.motion_absolute u:3 u:200 u:400 u:1280 u:800
+req vptr.frame
+req vptr.motion_absolute u:4 u:240 u:420 u:1280 u:800
+req vptr.frame
+roundtrip c0
+x11 sync x0
+x11 sync x0
+req vptr.button u:5 u:272 u:0
+req vptr.frame
+roundtrip c0
+x11 sync x0
+roundtrip c0
+x11 sync x0
+x11 sync x0
+roundtrip c0
+req src1.destroy
+roundtrip c0
+
+# Drag 2: move, 2 MIME types (inline), 70000 bytes (INCR over XdndSelection)
+x11 dndtarget x0 w0 accept=1 action=move finish=1
+x11 sync x0
+sendsize c0 70000
+req vptr.motion_absolute u:10 u:960 u:400 u:1280 u:800
+req vptr.frame
+req vptr.button u:11 u:272 u:1
+req vptr.frame
+roundtrip c0
+roundtrip c0
+req ddm.create_data_source new:src2
+req src2.offer s:"text/plain;charset=utf-8"
+req src2.offer s:"text/plain"
+req src2.set_actions u:2
+req dd.start_drag o:src2 o:s0 o:null u:$ev:ptr.button.0
+roundtrip c0
+req vptr.motion_absolute u:12 u:200 u:400 u:1280 u:800
+req vptr.frame
+roundtrip c0
+x11 sync x0
+x11 sync x0
+req vptr.button u:13 u:272 u:0
+req vptr.frame
+roundtrip c0
+x11 sync x0
+roundtrip c0
+x11 sync x0
+roundtrip c0
+x11 sync x0
+roundtrip c0
+x11 sync x0
+roundtrip c0
+req src2.destroy
+roundtrip c0
+
+# Drag 3: ask action
+x11 dndtarget x0 w0 accept=1 action=ask finish=1
+x11 sync x0
+sendsize c0 32
+req vptr.motion_absolute u:20 u:960 u:400 u:1280 u:800
+req vptr.frame
+req vptr.button u:21 u:272 u:1
+req vptr.frame
+roundtrip c0
+roundtrip c0
+req ddm.create_data_source new:src3
+req src3.offer s:"text/plain;charset=utf-8"
+req src3.set_actions u:4
+req dd.start_drag o:src3 o:s0 o:null u:$ev:ptr.button.0
+roundtrip c0
+req vptr.motion_absolute u:22 u:200 u:400 u:1280 u:800
+req vptr.frame
+roundtrip c0
+x11 sync x0
+x11 sync x0
+req vptr.button u:23 u:272 u:0
+req vptr.frame
+roundtrip c0
+x11 sync x0
+roundtrip c0
+x11 sync x0
+x11 sync x0
+roundtrip c0
+req src3.destroy
+roundtrip c0
+
+# Drag 4: private action -> maps to copy in wlroots
+x11 dndtarget x0 w0 accept=1 action=private finish=1
+x11 sync x0
+req vptr.motion_absolute u:30 u:960 u:400 u:1280 u:800
+req vptr.frame
+req vptr.button u:31 u:272 u:1
+req vptr.frame
+roundtrip c0
+roundtrip c0
+req ddm.create_data_source new:src4
+req src4.offer s:"text/plain;charset=utf-8"
+req src4.set_actions u:1
+req dd.start_drag o:src4 o:s0 o:null u:$ev:ptr.button.0
+roundtrip c0
+req vptr.motion_absolute u:32 u:200 u:400 u:1280 u:800
+req vptr.frame
+roundtrip c0
+x11 sync x0
+x11 sync x0
+req vptr.button u:33 u:272 u:0
+req vptr.frame
+roundtrip c0
+x11 sync x0
+roundtrip c0
+x11 sync x0
+x11 sync x0
+roundtrip c0
+req src4.destroy
+roundtrip c0
+
+# Drag 5: accept=0 action=none -> drag cancelled over X window (XdndLeave)
+x11 dndtarget x0 w0 accept=0 action=none finish=0
+x11 sync x0
+req vptr.motion_absolute u:40 u:960 u:400 u:1280 u:800
+req vptr.frame
+req vptr.button u:41 u:272 u:1
+req vptr.frame
+roundtrip c0
+roundtrip c0
+req ddm.create_data_source new:src5
+req src5.offer s:"text/plain;charset=utf-8"
+req src5.set_actions u:1
+req dd.start_drag o:src5 o:s0 o:null u:$ev:ptr.button.0
+roundtrip c0
+req vptr.motion_absolute u:42 u:200 u:400 u:1280 u:800
+req vptr.frame
+roundtrip c0
+x11 sync x0
+x11 sync x0
+req vptr.button u:43 u:272 u:0
+req vptr.frame
+roundtrip c0
+x11 sync x0
+req src5.destroy
+req vptr.destroy
+roundtrip c0
+x11 destroy w0
+x11 sync x0

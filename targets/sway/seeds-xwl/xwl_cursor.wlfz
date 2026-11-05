@@ -1,0 +1,73 @@
+# wlfz v1
+# xwl/cursor: font glyph cursors, pixmap cursor, CWCursor none, pointer grab cursors, and XFixes HideCursor/ShowCursor
+x11 connect x0
+x11 create x0 w0 root 0 0 640 480 ev=button,motion,enter,focus,structure,property
+x11 prop w0 _NET_WM_NAME UTF8_STRING 8 s:"wlfz-cursor"
+x11 map w0
+x11 sync x0
+wait 20
+x11 sync x0
+
+connect c0
+bind c0 seat wl_seat 9
+bind c0 vpm zwlr_virtual_pointer_manager_v1 2
+req vpm.create_virtual_pointer o:seat new:vptr
+roundtrip c0
+req vptr.motion_absolute u:1 u:320 u:300 u:1280 u:800
+req vptr.frame
+roundtrip c0
+x11 sync x0
+
+# Window cursors: glyph, different glyph, pixmap, reset to none
+x11 cursor w0 font 68
+x11 sync x0
+req vptr.motion_absolute u:2 u:340 u:310 u:1280 u:800
+req vptr.frame
+roundtrip c0
+x11 cursor w0 font 152
+x11 sync x0
+req vptr.motion_absolute u:3 u:360 u:320 u:1280 u:800
+req vptr.frame
+roundtrip c0
+x11 cursor w0 pixmap
+x11 sync x0
+req vptr.motion_absolute u:4 u:380 u:330 u:1280 u:800
+req vptr.frame
+roundtrip c0
+x11 cursor w0 none
+x11 sync x0
+
+# Pointer grab with font cursor and pixmap cursor
+x11 grab x0 w0 ptr owner ev=button,motion cursor=font:60
+x11 sync x0
+req vptr.motion_absolute u:5 u:400 u:340 u:1280 u:800
+req vptr.frame
+roundtrip c0
+x11 ungrab x0 ptr
+x11 sync x0
+
+x11 grab x0 w0 ptr owner ev=button,motion cursor=pixmap
+x11 sync x0
+req vptr.motion_absolute u:6 u:420 u:350 u:1280 u:800
+req vptr.frame
+roundtrip c0
+x11 ungrab x0 ptr
+x11 sync x0
+
+# XFixes HideCursor / ShowCursor on window and root
+x11 hidecursor x0 w0
+x11 sync x0
+req vptr.motion_absolute u:7 u:440 u:360 u:1280 u:800
+req vptr.frame
+roundtrip c0
+x11 showcursor x0 w0
+x11 sync x0
+x11 hidecursor x0 root
+x11 sync x0
+x11 showcursor x0 root
+x11 sync x0
+
+req vptr.destroy
+roundtrip c0
+x11 destroy w0
+x11 sync x0

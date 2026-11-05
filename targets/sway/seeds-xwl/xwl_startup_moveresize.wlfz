@@ -1,0 +1,56 @@
+# wlfz v1
+# xwl/startup_moveresize: multi-part _NET_STARTUP_INFO_BEGIN + _NET_STARTUP_INFO (20-byte chunks) and every _NET_WM_MOVERESIZE direction 0..11
+x11 connect x0
+x11 create x0 w0 root 0 0 320 240
+x11 prop w0 _NET_WM_NAME UTF8_STRING 8 s:"wlfz-smr"
+x11 prop w0 _NET_WM_WINDOW_TYPE ATOM 32 a:_NET_WM_WINDOW_TYPE_DIALOG
+x11 map w0
+x11 sync x0
+wait 30
+x11 sync x0
+
+# Multi-part startup-notification remove (2 chunks, 38 bytes incl NUL)
+x11 msg x0 w0 _NET_STARTUP_INFO_BEGIN fmt=8 s:"remove: ID=wlfz-laun"
+x11 msg x0 w0 _NET_STARTUP_INFO fmt=8 s:"ch-0001_TIME12345\x00"
+x11 sync x0
+
+# Multi-part startup-notification remove (3 chunks)
+x11 msg x0 w0 _NET_STARTUP_INFO_BEGIN fmt=8 s:"remove: ID=\"wlfz-app"
+x11 msg x0 w0 _NET_STARTUP_INFO fmt=8 s:"-0042_TIME0\" SCREEN="
+x11 msg x0 w0 _NET_STARTUP_INFO fmt=8 s:"0\x00"
+x11 sync x0
+
+# Multi-part startup-notification new (unhandled message cleanup after realloc)
+x11 msg x0 w0 _NET_STARTUP_INFO_BEGIN fmt=8 s:"new: ID=wlfz-launch-"
+x11 msg x0 w0 _NET_STARTUP_INFO fmt=8 s:"0002_TIME99 NAME=wlf"
+x11 msg x0 w0 _NET_STARTUP_INFO fmt=8 s:"z\x00"
+x11 sync x0
+
+# Every _NET_WM_MOVERESIZE direction 0..11 (edges 0-7, move 8, keyboard 9-10, cancel 11)
+x11 msg x0 w0 _NET_WM_MOVERESIZE 100 100 0 1 1
+x11 sync x0
+x11 msg x0 w0 _NET_WM_MOVERESIZE 100 100 1 1 1
+x11 sync x0
+x11 msg x0 w0 _NET_WM_MOVERESIZE 100 100 2 1 1
+x11 sync x0
+x11 msg x0 w0 _NET_WM_MOVERESIZE 100 100 3 1 1
+x11 sync x0
+x11 msg x0 w0 _NET_WM_MOVERESIZE 100 100 4 1 1
+x11 sync x0
+x11 msg x0 w0 _NET_WM_MOVERESIZE 100 100 5 1 1
+x11 sync x0
+x11 msg x0 w0 _NET_WM_MOVERESIZE 100 100 6 1 1
+x11 sync x0
+x11 msg x0 w0 _NET_WM_MOVERESIZE 100 100 7 1 1
+x11 sync x0
+x11 msg x0 w0 _NET_WM_MOVERESIZE 100 100 8 1 1
+x11 sync x0
+x11 msg x0 w0 _NET_WM_MOVERESIZE 100 100 9 1 1
+x11 sync x0
+x11 msg x0 w0 _NET_WM_MOVERESIZE 100 100 10 1 1
+x11 sync x0
+x11 msg x0 w0 _NET_WM_MOVERESIZE 0 0 11 0 1
+x11 sync x0
+
+x11 destroy w0
+x11 sync x0

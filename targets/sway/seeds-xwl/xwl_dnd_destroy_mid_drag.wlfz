@@ -1,0 +1,106 @@
+# wlfz v1
+# xwl/dnd_destroy_mid_drag: XDnD target destroyed after drop before finish (drop_focus destroy) and destroyed mid-drag (drag_focus destroy)
+x11 connect x0
+x11 create x0 w0 root 0 0 320 480
+x11 dndtarget x0 w0 accept=1 action=copy finish=0
+x11 map w0
+x11 create x0 w1 root 0 0 320 480
+x11 dndtarget x0 w1 accept=1 action=copy finish=1
+x11 map w1
+x11 sync x0
+wait 60
+x11 sync x0
+
+connect c0
+bind c0 comp wl_compositor 6
+bind c0 shm wl_shm 1
+bind c0 wm xdg_wm_base 5
+bind c0 seat wl_seat 9
+bind c0 ddm wl_data_device_manager 3
+bind c0 vpm zwlr_virtual_pointer_manager_v1 2
+req vpm.create_virtual_pointer o:seat new:vptr
+roundtrip c0
+req seat.get_pointer new:ptr
+req ddm.get_data_device new:dd o:seat
+req comp.create_surface new:s0
+req wm.get_xdg_surface new:xs0 o:s0
+req xs0.get_toplevel new:tl0
+req tl0.set_title s:"wlfz-dnd-destroy"
+req s0.commit
+roundtrip c0
+req xs0.ack_configure u:$ev!:xs0.configure.0
+req shm.create_pool new:pool h:shm:8192000:80 i:8192000
+req pool.create_buffer new:b0 i:0 i:422 i:773 i:5120 u:1
+req s0.attach o:b0 i:0 i:0
+req s0.damage_buffer i:0 i:0 i:422 i:773
+req s0.commit
+roundtrip c0
+wait 20
+roundtrip c0
+req xs0.ack_configure u:$ev!:xs0.configure.0
+req s0.commit
+roundtrip c0
+wait 20
+
+# Case 1: w0 (leftmost) destroyed after drop with finish=0 (drop_focus_handle_destroy)
+sendsize c0 64
+req vptr.motion_absolute u:1 u:1120 u:400 u:1280 u:800
+req vptr.frame
+req vptr.button u:2 u:272 u:1
+req vptr.frame
+roundtrip c0
+roundtrip c0
+req ddm.create_data_source new:src1
+req src1.offer s:"text/plain;charset=utf-8"
+req src1.set_actions u:1
+req dd.start_drag o:src1 o:s0 o:null u:$ev:ptr.button.0
+roundtrip c0
+req vptr.motion_absolute u:3 u:200 u:400 u:1280 u:800
+req vptr.frame
+roundtrip c0
+x11 sync x0
+x11 sync x0
+req vptr.button u:4 u:272 u:0
+req vptr.frame
+roundtrip c0
+x11 sync x0
+x11 destroy w0
+x11 sync x0
+roundtrip c0
+req src1.destroy
+roundtrip c0
+wait 20
+roundtrip c0
+req xs0.ack_configure u:$ev!:xs0.configure.0
+req pool.create_buffer new:b1 i:0 i:636 i:773 i:5120 u:1
+req s0.attach o:b1 i:0 i:0
+req s0.damage_buffer i:0 i:0 i:636 i:773
+req s0.commit
+roundtrip c0
+wait 20
+
+# Case 2: w1 (now leftmost) destroyed mid-drag (drag_focus_handle_destroy)
+req vptr.motion_absolute u:10 u:1000 u:400 u:1280 u:800
+req vptr.frame
+req vptr.button u:11 u:272 u:1
+req vptr.frame
+roundtrip c0
+roundtrip c0
+req ddm.create_data_source new:src2
+req src2.offer s:"text/plain;charset=utf-8"
+req src2.set_actions u:1
+req dd.start_drag o:src2 o:s0 o:null u:$ev:ptr.button.0
+roundtrip c0
+req vptr.motion_absolute u:12 u:200 u:400 u:1280 u:800
+req vptr.frame
+roundtrip c0
+x11 sync x0
+x11 destroy w1
+x11 sync x0
+req vptr.button u:13 u:272 u:0
+req vptr.frame
+roundtrip c0
+req src2.destroy
+req vptr.destroy
+roundtrip c0
+x11 disconnect x0

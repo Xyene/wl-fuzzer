@@ -1,0 +1,135 @@
+# wlfz v1
+# xwl/sel_takeover: bidirectional CLIPBOARD and PRIMARY selection takeover between Wayland and X11 clients (XFixes selection-owner change), unfocused denial, and XdndSelection clear
+connect c0
+bind c0 comp wl_compositor 6
+bind c0 shm wl_shm 1
+bind c0 wm xdg_wm_base 5
+bind c0 seat wl_seat 9
+bind c0 ddm wl_data_device_manager 3
+bind c0 psm zwp_primary_selection_device_manager_v1 1
+bind c0 vpm zwlr_virtual_pointer_manager_v1 2
+req vpm.create_virtual_pointer o:seat new:vptr
+roundtrip c0
+req seat.get_pointer new:ptr
+req ddm.get_data_device new:dd o:seat
+req psm.get_device new:pd o:seat
+req comp.create_surface new:s0
+req wm.get_xdg_surface new:xs0 o:s0
+req xs0.get_toplevel new:tl0
+req tl0.set_title s:"wlfz-sel-wl"
+req s0.commit
+roundtrip c0
+req xs0.ack_configure u:$ev!:xs0.configure.0
+req shm.create_pool new:pool h:shm:4096000:80 i:4096000
+req pool.create_buffer new:b0 i:0 i:640 i:800 i:2560 u:1
+req s0.attach o:b0 i:0 i:0
+req s0.damage_buffer i:0 i:0 i:640 i:800
+req s0.commit
+roundtrip c0
+req xs0.ack_configure u:$ev!:xs0.configure.0
+req s0.commit
+roundtrip c0
+wait 20
+
+# Wayland client clicks itself and claims CLIPBOARD and PRIMARY
+sendsize c0 128
+req vptr.motion_absolute u:1 u:320 u:400 u:1280 u:800
+req vptr.frame
+req vptr.button u:2 u:272 u:1
+req vptr.frame
+req vptr.button u:3 u:272 u:0
+req vptr.frame
+roundtrip c0
+roundtrip c0
+req ddm.create_data_source new:wsrc1
+req wsrc1.offer s:"text/plain;charset=utf-8"
+req wsrc1.offer s:"text/plain"
+req dd.set_selection o:wsrc1 u:$ev:ptr.button.0
+req psm.create_source new:psrc1
+req psrc1.offer s:"text/plain;charset=utf-8"
+req pd.set_selection o:psrc1 u:$ev:ptr.button.0
+roundtrip c0
+
+# X client connects and attempts selection while Wayland still has focus, then maps & focuses
+x11 connect x0
+x11 create x0 w0 root 0 0 640 480
+x11 prop w0 _NET_WM_NAME UTF8_STRING 8 s:"wlfz-sel-x"
+x11 selown x0 CLIPBOARD w0 data=64
+x11 sync x0
+x11 convsel w0 CLIPBOARD UTF8_STRING WLFZ_DENY
+x11 sync x0
+x11 map w0
+x11 sync x0
+wait 40
+x11 sync x0
+roundtrip c0
+req xs0.ack_configure u:$ev!:xs0.configure.0
+req s0.commit
+roundtrip c0
+wait 20
+x11 focus w0
+x11 sync x0
+
+# X client takes CLIPBOARD and PRIMARY while Wayland owns them (XFixes owner change)
+x11 selown x0 CLIPBOARD w0 data=96
+x11 selown x0 PRIMARY w0 data=48
+x11 sync x0
+x11 sync x0
+roundtrip c0
+
+# Wayland focuses back (left half: view 0), reads X's selections, then retakes both
+req vptr.motion_absolute u:10 u:320 u:400 u:1280 u:800
+req vptr.frame
+req vptr.button u:11 u:272 u:1
+req vptr.frame
+req vptr.button u:12 u:272 u:0
+req vptr.frame
+roundtrip c0
+roundtrip c0
+name coff o:$ev:dd.selection.0
+req coff.receive s:"text/plain;charset=utf-8" h:pipe_w
+name poff o:$ev:pd.selection.0
+req poff.receive s:"text/plain;charset=utf-8" h:pipe_w
+roundtrip c0
+x11 sync x0
+roundtrip c0
+x11 sync x0
+roundtrip c0
+
+req ddm.create_data_source new:wsrc2
+req wsrc2.offer s:"text/plain;charset=utf-8"
+req dd.set_selection o:wsrc2 u:$ev:ptr.button.0
+req psm.create_source new:psrc2
+req psrc2.offer s:"text/plain;charset=utf-8"
+req pd.set_selection o:psrc2 u:$ev:ptr.button.0
+roundtrip c0
+
+# X client focuses back (right half) and reads Wayland's selections
+req vptr.motion_absolute u:20 u:960 u:400 u:1280 u:800
+req vptr.frame
+req vptr.button u:21 u:272 u:1
+req vptr.frame
+req vptr.button u:22 u:272 u:0
+req vptr.frame
+roundtrip c0
+x11 sync x0
+x11 convsel w0 CLIPBOARD UTF8_STRING WLFZ_C
+x11 convsel w0 PRIMARY UTF8_STRING WLFZ_P
+x11 sync x0
+roundtrip c0
+x11 sync x0
+x11 getprop w0 WLFZ_C
+x11 getprop w0 WLFZ_P
+
+# X client claims and clears XdndSelection
+x11 selown x0 XdndSelection w0
+x11 sync x0
+x11 selown x0 XdndSelection none
+x11 sync x0
+
+req coff.destroy
+req poff.destroy
+req vptr.destroy
+roundtrip c0
+x11 destroy w0
+x11 sync x0
