@@ -135,6 +135,58 @@ def max_outputs():
 
 IPC_MAGIC = b"i3-ipc"
 IPC_GET_VERSION = 7
+IPC_GET_INPUTS = 100
+
+_VIRTUAL_INPUT_NAMES = frozenset({
+    "wlr_keyboard_group",
+    "wlr_virtual_keyboard_v1",
+    "wlr_virtual_pointer_v1",
+})
+
+
+def _is_allowed_uinput_boot_input(dev):
+    """True if a GET_INPUTS entry is allowed at boot in --libinput-uinput mode:
+    either one of our wlfz_uinput_* devices or a non-libinput target
+    synth/virtual device."""
+    if not isinstance(dev, dict):
+        return False
+    name = dev.get("name") or ""
+    if name.startswith("wlfz_uinput_"):
+        return True
+    if "libinput" in dev:
+        return False
+    return (name.startswith("wlfz synth ")
+            or name.startswith("wlr_virtual_")
+            or name in _VIRTUAL_INPUT_NAMES)
+
+
+def check_libinput_uinput_inputs(inputs, expected_names=None):
+    """Validate sway's GET_INPUTS list at boot in --libinput-uinput mode.
+    Returns None when the invariant holds, or a clear error message."""
+    if not isinstance(inputs, list):
+        return "GET_INPUTS failed during --libinput-uinput boot check"
+    bad = []
+    seen_libinput = set()
+    for dev in inputs:
+        if not _is_allowed_uinput_boot_input(dev):
+            if isinstance(dev, dict):
+                bad.append("%r (id=%r, type=%r, libinput=%s)" % (
+                    dev.get("name"), dev.get("identifier"), dev.get("type"),
+                    "libinput" in dev))
+            else:
+                bad.append(repr(dev))
+        elif isinstance(dev, dict) and "libinput" in dev:
+            seen_libinput.add(dev.get("name") or "")
+    if bad:
+        return ("unexpected input device(s) in --libinput-uinput mode "
+                "(only wlfz_uinput_* and target synth/virtual devices allowed): "
+                + ", ".join(bad))
+    if expected_names:
+        missing = [n for n in expected_names if n not in seen_libinput]
+        if missing:
+            return ("expected uinput libinput device(s) missing from GET_INPUTS: "
+                    + ", ".join(missing))
+    return None
 
 RULES = classify.Rules(
     name="sway",
@@ -339,6 +391,12 @@ class SwayInstance(Instance):
                 self._uinput.stop()
                 self._uinput = None
             raise
+        if self.libinput_uinput:
+            expected = self._uinput.names if self._uinput is not None else None
+            err = check_libinput_uinput_inputs(self.ipc(IPC_GET_INPUTS), expected_names=expected)
+            if err:
+                self.stop()
+                raise StartError(err)
         self._maybe_locked = False
         self._lock_fails = 0
         self.lock_resets = {}
