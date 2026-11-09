@@ -76,7 +76,7 @@ class Ctl:
 class Mutator:
     def __init__(self, model: Model, ctl: Ctl | None = None,
                  corpus: list[Program] | None = None, rng: random.Random | None = None,
-                 x11=None, upload=None, txn=None, proto=None):
+                 x11=None, upload=None, txn=None, proto=None, max_wait_ms: int | None = None):
         self.model = model
         self.rng = rng or random.Random()
         self.corpus = corpus or []
@@ -85,6 +85,7 @@ class Mutator:
         self.upload = upload        # bufgen.UploadFailGen (--upload-fail-weight)
         self.txn = txn              # txngen.TxnGen with --txn-weight
         self.proto = proto          # protogen.ProtoGen with --proto-weight
+        self.max_wait_ms = self.MAX_WAIT_MS if max_wait_ms is None else max(0, int(max_wait_ms))
         # (weight, method)
         self._weighted = [
             (10, self.m_insert_request),       # valid lifecycle — highest
@@ -241,6 +242,7 @@ class Mutator:
             for i in reversed(ops[self.MAX_OPS:]):
                 del prog.lines[i]
         # clamp total wait time (charging each reload against the wait budget)
+        cap = self.max_wait_ms
         total = reloads * self.RELOAD_WAIT_MS
         for l in prog.lines:
             if l.kind == "wait" and l.fields:
@@ -248,9 +250,9 @@ class Mutator:
                     v = int(l.fields[0])
                 except ValueError:
                     v = 0
-                if total + v > self.MAX_WAIT_MS:
-                    l.set_field(0, str(max(0, self.MAX_WAIT_MS - total)))
-                    v = max(0, self.MAX_WAIT_MS - total)
+                if total + v > cap:
+                    l.set_field(0, str(max(0, cap - total)))
+                    v = max(0, cap - total)
                 total += v
 
     # -- argument token synthesis ------------------------------------------
@@ -811,7 +813,9 @@ class Mutator:
     def m_op_insert_roundtrip(self, prog):
         at, st = self._pick_insert(prog)
         cs = st.usable_clients()
-        ops = [Line("wait", [str(self.rng.choice([0, 1, 5, 20, 100]))])]
+        waits = [0, 1, 5, 20, 100] if self.max_wait_ms >= self.MAX_WAIT_MS else \
+            [0, 1, 5, 10, min(40, self.max_wait_ms)]
+        ops = [Line("wait", [str(self.rng.choice(waits))])]
         if cs:
             client = self.rng.choice(cs)
             ops += [Line("roundtrip", [client]), Line("dispatch", [client])]
