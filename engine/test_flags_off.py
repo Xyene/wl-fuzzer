@@ -26,10 +26,10 @@ import targets  # noqa: E402
 from targets.sway import protocmds  # noqa: E402
 
 PINNED = {
-    "ctlgen": "079ea630dce199b6",
+    "ctlgen": "0da6a4101c164e7e",
     "m_proto": "5696aa0be1404dde",
-    "mut:c3": "48436128ca2966e1",
-    "mut:plain": "742f111453635e30",
+    "mut:c3": "84832f9feac803db",
+    "mut:plain": "4d87c7a705090fb3",
     "proto:dnd": "38421cc27f08e037",
     "proto:fixes": "4692309fac5c043f",
     "proto:kinds": "b5fa23dec22e4ff8",

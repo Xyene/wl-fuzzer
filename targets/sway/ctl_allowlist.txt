@@ -128,9 +128,10 @@ input (type:keyboard|0:0:wlfz_synth_kbd_[01]) (xkb_layout (us|"us,(de|ru|fr|gb|u
 input (type:(touch|tablet_tool|pointer)|0:0:wlfz_synth_((touch|ptr)_[01]|tablet_0)) (map_to_output (HEADLESS-[0-9]{1,2}|\*)|map_to_region (0 0 1280 800|640 0 640 400|0 0 1920 1080|1280 0 1280 800))
 input (type:tablet_tool|0:0:wlfz_synth_tablet_0) (map_from_region (0\.0x0\.0 1\.0x1\.0|0\.0x0\.0 0\.5x0\.5|0\.1x0\.1 0\.9x0\.9)|tool_mode (pen|eraser|brush|pencil|airbrush|mouse|lens) (absolute|relative))
 input (type:touch|0:0:wlfz_synth_touch_0) calibration_matrix (1 0 0 0 1 0|0 -1 1 1 0 0|-1 0 1 0 -1 1|0 1 0 -1 0 1)
-input (type:(pointer|touchpad)|0:0:wlfz_synth_ptr_[01]) (scroll_factor (0\.5|1|1\.5|2|3)|accel_profile (flat|adaptive)|pointer_accel (-0\.5|0|0\.3|1)|(natural_scroll|left_handed|middle_emulation) (enabled|disabled)|scroll_method (two_finger|edge|on_button_down|none)|scroll_button (BTN_MIDDLE|BTN_SIDE|disable)|rotation_angle (0|90|180|270))
+input (type:(pointer|touchpad)|0:0:wlfz_synth_ptr_[01]) (scroll_factor (0\.5|1|1\.5|2|3)|accel_profile (flat|adaptive)|pointer_accel (-0\.5|0|0\.3|1)|(natural_scroll|left_handed|middle_emulation|scroll_button_lock) (enabled|disabled)|scroll_method (two_finger|edge|on_button_down|none)|scroll_button (BTN_MIDDLE|BTN_SIDE|disable)|rotation_angle (0|90|180|270))
 input type:touchpad ((tap|drag|drag_lock|dwt|dwtp) (enabled|disabled)|tap_button_map (lrm|lmr)|click_method (none|button_areas|clickfinger)|events (enabled|disabled|disabled_on_external_mouse))
 input 0:0:wlfz_synth_(ptr|touch)_1 events (enabled|disabled|toggle)
+input (\*|type:(keyboard|pointer|touchpad|touch|tablet_tool|tablet_pad|switch)) events toggle( (enabled|disabled|disabled_on_external_mouse)){0,3}
 # bar: runtime visibility of the bars the "bar" config profile defines
 # (`bar mode VALUE [ID]`; `bar ID mode VALUE` creates a bar for a new ID)
 bar (mode (dock|hide|invisible|overlay|toggle)|hidden_state (hide|show|toggle))( (bar-0|wlfz-top))?

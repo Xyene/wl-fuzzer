@@ -67,6 +67,15 @@ def crit(r, xwl=False):
 
 KBDS = ["type:keyboard", SYNTH + "kbd_0", SYNTH + "kbd_1", "*"]
 PTRS = ["type:pointer", SYNTH + "ptr_0", SYNTH + "ptr_1"]
+INPUT_TYPES = ["keyboard", "pointer", "touchpad", "touch",
+               "tablet_tool", "tablet_pad", "switch"]
+EVENT_TOGGLE_MODES = [
+    "", "", "",
+    " enabled disabled",
+    " disabled enabled",
+    " enabled disabled_on_external_mouse",
+    " enabled disabled_on_external_mouse disabled",
+]
 # (layout, variant) pairs of real two-language setups; "us" stays the
 # first group so the instance's bindings keep their keysyms
 LAYOUTS = [("us", ""), ("us,de", ",nodeadkeys"), ("us,ru", ","), ("us,fr", ",oss"),
@@ -78,7 +87,7 @@ REGIONS = ["0 0 1280 800", "640 0 640 400", "0 0 1920 1080", "1280 0 1280 800"]
 
 
 def gen_input(r):
-    t = r.randrange(12)
+    t = r.randrange(13)
     if t < 3:
         # mostly back to group 0 ("us"), which the instance's bindings use
         return "input %s xkb_switch_layout %s" % (r.choice(KBDS), r.choice(["next", "prev", "1"] + ["0"] * 3))
@@ -122,6 +131,7 @@ def gen_input(r):
             "middle_emulation " + r.choice(["enabled", "disabled"]),
             "scroll_method " + r.choice(["two_finger", "edge", "on_button_down", "none"]),
             "scroll_button " + r.choice(["BTN_MIDDLE", "BTN_SIDE", "disable"]),
+            "scroll_button_lock " + r.choice(["enabled", "disabled"]),
             "rotation_angle " + r.choice(["0", "90", "180", "270"])]))
     if t == 10:
         return "input type:touchpad " + r.choice([
@@ -130,9 +140,14 @@ def gen_input(r):
             "dwt " + r.choice(["enabled", "disabled"]), "dwtp " + r.choice(["enabled", "disabled"]),
             "click_method " + r.choice(["none", "button_areas", "clickfinger"]),
             "events " + r.choice(["enabled", "disabled", "disabled_on_external_mouse"])])
-    # second devices only: the primary keyboard and pointer stay enabled
-    return "input %s events %s" % (r.choice([SYNTH + "ptr_1", SYNTH + "touch_1"]),
-                                   r.choice(["enabled", "disabled", "toggle"]))
+    if t == 11:
+        # second devices only: the primary keyboard and pointer stay enabled
+        return "input %s events %s" % (r.choice([SYNTH + "ptr_1", SYNTH + "touch_1"]),
+                                       r.choice(["enabled", "disabled", "toggle"]))
+    # wildcard/type toggle: send_events only acts on libinput devices, leaving
+    # synth input enabled across a boot
+    sel = r.choice(["*", "*"] + ["type:" + k for k in INPUT_TYPES])
+    return "input %s events toggle%s" % (sel, r.choice(EVENT_TOGGLE_MODES))
 
 
 # ---- bar, mode, bindings ----------------------------------------------------
