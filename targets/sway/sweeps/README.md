@@ -84,7 +84,13 @@ It records per program (`results.jsonl`):
   hidden empty workspace that no seat focuses lingers;
 - the client's executed op count, timeouts and failed `ctl` commands,
   to spot vacuous programs, and its `x11` result (with the event log
-  of the `--x11` programs).
+  of the `--x11` programs);
+- with `--kbd`, the keyboard-focus check at each program's checkpoint
+  (windows still mapped): sway's focused view against the surface the
+  client's keyboard holds (`kbd:focus_mismatch(DETAIL)`, see
+  `../README.md`). Programs end with `synth reset`, which takes the
+  keyboard away before the checkpoint, so generate them with
+  `gen_sweep.py --keep-devices` for this.
 
 `--summarize` buckets all of these into `buckets.json`.
 
