@@ -547,6 +547,78 @@ check("focus_delivery_ok", S.check_focus_delivery(fsnap, res_ok, BASE_PROG) == [
 check("focus_delivery_leak", S.check_focus_delivery(fsnap, res_leak, BASE_PROG) == ["focus:leak(wlfz.w1)"])
 check("focus_delivery_grab_skipped", S.check_focus_delivery(fsnap, res_grab, BASE_PROG) == [])
 
+# keyboard-focus state check (kbd_focus_mismatch): sway's focus against the
+# client's kbd report
+def kview(i, app_id, title, pid=77, shell="xdg_shell"):
+    n = con(i)
+    n.update({"shell": shell, "pid": pid, "app_id": app_id, "name": title})
+    return n
+
+
+def ksnap(focus, views=None, seats=1):
+    views = views if views is not None else [kview(10, "wlfz.f", "wlfz f"),
+                                             kview(11, "wlfz.w", "wlfz w")]
+    return snap([ws(5, "1", "HEADLESS-1", tiling=list(views))],
+                seats=[{"name": "seat%d" % i, "focus": focus} for i in range(seats)])
+
+
+def kres(held=(), clients=("c0",), stable=True, grab=False, tops=None, **kw):
+    tops = tops if tops is not None else [("wlfz.f", "wlfz f"), ("wlfz.w", "wlfz w")]
+    kbd = {"pid": 77, "stable": stable, "grab": grab, "full": False,
+           "unnamed": kw.pop("unnamed", False), "clients": list(clients),
+           "held": [dict(h, client=h.get("client", "c0")) for h in held],
+           "toplevels": [{"client": "c0", "role": "toplevel", "app_id": a, "title": t}
+                         for a, t in tops]}
+    return [dict({"kbd": kbd, "tainted": []}, **kw)]
+
+
+HELD_F = {"role": "toplevel", "app_id": "wlfz.f", "title": "wlfz f"}
+HELD_W = {"role": "toplevel", "app_id": "wlfz.w", "title": "wlfz w"}
+KM = "kbd:focus_mismatch(%s)"
+check("kbd_in_default", "kbd_focus_mismatch" in S.DEFAULT)
+check("kbd_ok", S.check_kbd_focus(ksnap(10), kres([HELD_F])) == [])
+check("kbd_other_view", S.check_kbd_focus(ksnap(10), kres([HELD_W])) == [KM % "other_view"])
+check("kbd_no_enter", S.check_kbd_focus(ksnap(10), kres([])) == [KM % "no_enter"])
+check("kbd_held_ws", S.check_kbd_focus(ksnap(5), kres([HELD_W])) == [KM % "held_ws"])
+check("kbd_ws_focus_none_held_ok", S.check_kbd_focus(ksnap(5), kres([])) == [])
+check("kbd_disabled", S.check_kbd_focus(ksnap(10), kres([HELD_W]),
+                                        enabled=S.names("-kbd_focus_mismatch")) == [])
+check("kbd_skip_unstable", S.check_kbd_focus(ksnap(10), kres([HELD_W], stable=False)) == [])
+check("kbd_skip_popup_grab", S.check_kbd_focus(ksnap(10), kres([HELD_W], grab=True)) == [])
+check("kbd_skip_no_keyboard", S.check_kbd_focus(ksnap(10), kres([], clients=())) == [])
+check("kbd_skip_x11_or_create", S.check_kbd_focus(ksnap(10), kres([]),
+      "x11 create x0 m0 root 0 0 50 50 or\nx11 map m0\n") == [])
+check("kbd_skip_x11_or_attr", S.check_kbd_focus(ksnap(10), kres([]),
+      "x11 create x0 m0 root 0 0 50 50\nx11 attr m0 or=1\n") == [])
+check("kbd_x11_no_or", S.check_kbd_focus(ksnap(10), kres([]),
+      "x11 create x0 m0 root 0 0 50 50 bw=1\nx11 attr m0 or=0\n") == [KM % "no_enter"])
+check("kbd_tainted_other_conn_ok", S.check_kbd_focus(ksnap(10), kres([HELD_W], tainted=["c1"]))
+      == [KM % "other_view"])
+check("kbd_skip_lock_prog", S.check_kbd_focus(
+    ksnap(10), kres([]), "bind c0 lk ext_session_lock_manager_v1 1\n") == [])
+check("kbd_skip_lock_left", S.check_kbd_focus(ksnap(10), kres([]), lock_left=True) == [])
+check("kbd_two_seats_seat0", S.check_kbd_focus(ksnap(10, seats=2), kres([HELD_W]))
+      == [KM % "other_view"])
+check("kbd_skip_two_seats_unnamed", S.check_kbd_focus(ksnap(10, seats=2),
+                                                      kres([HELD_W], unnamed=True)) == [])
+check("kbd_skip_focus_not_node", S.check_kbd_focus(ksnap(0), kres([HELD_W])) == [])
+check("kbd_skip_layer_held", S.check_kbd_focus(ksnap(10), kres([{"role": "layer"}])) == [])
+check("kbd_skip_other_client_view", S.check_kbd_focus(
+    ksnap(10, [kview(10, "wlfz.f", "wlfz f", pid=78), kview(11, "wlfz.w", "wlfz w")]),
+    kres([HELD_W])) == [])
+check("kbd_skip_xwayland_view", S.check_kbd_focus(
+    ksnap(10, [kview(10, None, "x", shell="xwayland"), kview(11, "wlfz.w", "wlfz w")]),
+    kres([HELD_W])) == [])
+check("kbd_skip_ambiguous_key", S.check_kbd_focus(
+    ksnap(10, [kview(10, "wlfz.f", "t"), kview(11, "wlfz.f", "t")]),
+    kres([], tops=[("wlfz.f", "t"), ("wlfz.f", "t")])) == [])
+check("kbd_skip_non_ascii_key", S.check_kbd_focus(
+    ksnap(10, [kview(10, "wlfz.f", "\u2713"), kview(11, "wlfz.w", "wlfz w")]),
+    kres([], tops=[("wlfz.f", "\u00e2\u009c\u0093"), ("wlfz.w", "wlfz w")])) == [])
+nout = ksnap(10)
+nout["tree"]["nodes"] = [o for o in nout["tree"]["nodes"] if o.get("name") == "__i3"]
+check("kbd_skip_no_output", S.check_kbd_focus(nout, kres([HELD_W])) == [])
+
 # frame-callback liveness checks
 fr_snap = fw_snap((100, 100, 400, 300), app_id="wlfz.w1")
 fr_snap["tree"]["nodes"][1]["nodes"][0]["floating_nodes"][0]["visible"] = True

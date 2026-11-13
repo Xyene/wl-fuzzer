@@ -84,6 +84,20 @@ def tree_check(inst):
     return statecheck.check(statecheck.snapshot(inst.ipc), "post", statecheck.DEFAULT)
 
 
+# --kbd: the keyboard-focus check, at the program's checkpoint (its windows
+# still mapped): sway's focused view against the surface the client's
+# keyboard holds. Needs programs that keep their keyboard to the end
+# (gen_sweep.py --keep-devices).
+KBD_CHECKS = "kbd_focus_mismatch"
+
+
+def kbd_checkpoint(inst):
+    def cp(_i):
+        inst.state_check("checkpoint", KBD_CHECKS)
+        return inst.checkpoint_cmd()
+    return cp
+
+
 ERR_RE = re.compile(r"\[ERROR\] \[([^\]]+)\] (.*)")
 NUM_RE = re.compile(r"0x[0-9a-f]+|\d+")
 
@@ -100,9 +114,9 @@ def log_errors(inst):
     return sorted(out)
 
 
-def run_one(root, client, progs, wid, settle=2.0, ctimeout=10.0):
+def run_one(root, client, progs, wid, settle=2.0, ctimeout=10.0, kbd=False):
     res = {"programs": progs, "status": None, "ubsan": [], "exit_report": None,
-           "proto": [], "tree": [], "client": [], "log_errors": []}
+           "proto": [], "tree": [], "kbd": [], "client": [], "log_errors": []}
     inst = SweepInstance(worker_id=wid, root=root, coverage=False, keep_dir=True,
                          ubsan_halt=False)
     alive = False
@@ -113,11 +127,16 @@ def run_one(root, client, progs, wid, settle=2.0, ctimeout=10.0):
         return res
     try:
         for p in progs:
-            e = run_program(inst, client, p, ctimeout, False, False)
+            if kbd:
+                inst.before_client([p])     # the program text, for the check's skips
+            e = run_program(inst, client, p, ctimeout, False, False,
+                            kbd_checkpoint(inst) if kbd else None)
             e["settle"] = inst.settle(timeout=settle)
             r = e.get("result")
             if isinstance(r, list):
                 r = r[0] if r else None
+            if kbd and isinstance(r, dict):
+                res["kbd"] += inst.client_state_check([r], KBD_CHECKS)
             if isinstance(r, dict):
                 for d in r.get("client_dead") or []:
                     res["proto"].append(str(d.get("error"))[:200])
@@ -212,6 +231,8 @@ def summarize(d):
             add("proto", NUM_RE.sub("N", p), r)
         for t in r.get("tree") or []:
             add("tree", t, r)
+        for t in r.get("kbd") or []:
+            add("kbd", t, r)
         for c in r.get("client") or []:
             res = c.get("result") or {}
             if res.get("timeout") or c.get("client_timeout"):
@@ -244,6 +265,9 @@ def main():
     ap.add_argument("--summarize", action="store_true")
     ap.add_argument("--chain", action="store_true",
                     help="run all given programs in order on one instance")
+    ap.add_argument("--kbd", action="store_true",
+                    help="also run the keyboard-focus check at each program's checkpoint "
+                         "(programs from gen_sweep.py --keep-devices)")
     ap.add_argument("paths", nargs="*")
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
@@ -271,7 +295,7 @@ def main():
         with lock:
             wid = free.pop()
         try:
-            r = run_one(a.root, a.client, u, wid)
+            r = run_one(a.root, a.client, u, wid, kbd=a.kbd)
         finally:
             with lock:
                 free.append(wid)

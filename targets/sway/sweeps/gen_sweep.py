@@ -826,7 +826,7 @@ def emit_seq(s, name):
                 p.rt("c0")
 
 
-def build(name, state, seqs, desc):
+def build(name, state, seqs, desc, keep_devices=False):
     s = S(name, desc)
     fn, tabbed = STATES[state]
     if not tabbed:
@@ -836,7 +836,8 @@ def build(name, state, seqs, desc):
     s.p.c(f"state {state} ready")
     for q in seqs:
         emit_seq(s, q)
-    s.ctl("synth reset")
+    if not keep_devices:
+        s.ctl("synth reset")
     for c in sorted(s.p.connected):
         s.p.rt(c)
     # every configure is acked at most once: lib.P acks with $ev, the pumps
@@ -855,6 +856,9 @@ def main():
     ap.add_argument("--no-det", action="store_true")
     ap.add_argument("--x11", action="store_true",
                     help="add the X11 states and sequences (run with WLFZ_SWAY_XWAYLAND=1)")
+    ap.add_argument("--keep-devices", action="store_true",
+                    help="no `synth reset` at the end: the devices stay until the "
+                         "checkpoint (run.py --kbd reads the keyboard focus there)")
     a = ap.parse_args()
     if a.x11:
         add_x11()
@@ -875,7 +879,7 @@ def main():
                     continue
                 nm = f"{st}__{q}"
                 with open(os.path.join(d, nm + ".wlfz"), "w") as f:
-                    f.write(build(nm, st, [q], f"state {st}, sequence {q}"))
+                    f.write(build(nm, st, [q], f"state {st}, sequence {q}", a.keep_devices))
                 n += 1
     if a.random:
         d = os.path.join(a.out, "rand")
@@ -889,7 +893,8 @@ def main():
             picks = [q for q in picks if q in seqs] or [rng.choice(seqs)]
             nm = "r%05d__%s" % (i, st)
             with open(os.path.join(d, nm + ".wlfz"), "w") as f:
-                f.write(build(nm, st, picks, f"state {st}, sequences {' '.join(picks)}"))
+                f.write(build(nm, st, picks, f"state {st}, sequences {' '.join(picks)}",
+                              a.keep_devices))
             n += 1
     print(f"{n} programs, {len(states)} states, {len(seqs)} sequences")
 

@@ -328,6 +328,7 @@ class SwayInstance(Instance):
         self.ipcsub_stats = None
         self._maybe_locked = False
         self._lock_fails = 0
+        self._lock_left = False
         self.lock_resets = {}
         self._maybe_outputs = False
         self.outputs_unplugged = 0
@@ -339,6 +340,7 @@ class SwayInstance(Instance):
         self._cp_client_cmd = ""
         self._cp_prog_text = ""
         self._cp_focus_probed = False
+        self._cp_lock_left = False
         # the X server did not come back after a program killed it: the
         # engine reboots the instance (not a finding)
         self.needs_restart = False
@@ -404,6 +406,7 @@ class SwayInstance(Instance):
                 raise StartError(err)
         self._maybe_locked = False
         self._lock_fails = 0
+        self._lock_left = False
         self.lock_resets = {}
         self._maybe_outputs = False
         self.outputs_unplugged = 0
@@ -414,6 +417,7 @@ class SwayInstance(Instance):
         self._cp_client_cmd = ""
         self._cp_prog_text = ""
         self._cp_focus_probed = False
+        self._cp_lock_left = False
         self.needs_restart = False
         if ipcsub_enabled():
             self._ipcsub_start()
@@ -584,6 +588,8 @@ class SwayInstance(Instance):
         r = lockreset.reset_retry(os.path.join(self.run_dir, self._env["WAYLAND_DISPLAY"]))
         r = r.split(":")[0]
         self.lock_resets[r] = self.lock_resets.get(r, 0) + 1
+        # the session may still be locked (kbd_focus_mismatch skips)
+        self._lock_left = r not in ("unlocked", "no_manager")
         # on "busy" or an error the session may still be locked: try again
         # before the next program, up to 3 programs in a row
         self._lock_fails = 0 if r in ("unlocked", "no_manager") else self._lock_fails + 1
@@ -668,6 +674,9 @@ class SwayInstance(Instance):
                 self._cp_client_cmd += "p"
             elif self._cp_focus_probed:
                 self._cp_client_cmd += "p"
+            if "kbd_focus_mismatch" in enabled:
+                self._cp_client_cmd += "k"
+                self._cp_lock_left = self._lock_left
             if ("frame_stuck" in enabled or "frame_hidden_done" in enabled) and \
                     statecheck.can_frame_check(snap, self._cur_program_text):
                 self._cp_client_cmd += "f"
@@ -682,7 +691,7 @@ class SwayInstance(Instance):
 
     def client_state_check(self, results, checks=None):
         """Post-client checks combining checkpoint snapshot with client results
-        (keyboard focus delivery and frame-callback liveness)."""
+        (keyboard focus delivery and state, frame-callback liveness)."""
         if not self._cp_snap or not results:
             return []
         enabled = statecheck.names(checks)
@@ -690,6 +699,8 @@ class SwayInstance(Instance):
             self._cp_snap, results, self._cp_prog_text, enabled))
         v += list(statecheck.check_frame_liveness(
             self._cp_snap, results, self._cp_prog_text, enabled))
+        v += list(statecheck.check_kbd_focus(
+            self._cp_snap, results, self._cp_prog_text, enabled, self._cp_lock_left))
         return sorted(set(v))
 
     def _ipcsub_invalid(self):
