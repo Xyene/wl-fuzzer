@@ -34,10 +34,12 @@ speak.
 Every instance gets the config `xwayland disable` (`xwayland force` with
 Xwayland on, see below), `swaybg_command -`,
 `output HEADLESS-1 resolution 1280x800`, and the env `WLR_BACKENDS=headless
-WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1`.
+WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1` (another renderer with
+`--renderer`, see GPU renderers below).
 
 `SwayInstance` kwargs beyond the base class:
-`build=asan|planted|plain[-input]` or `root=PREFIX`, and `uninstrumented_pixman=True` (see pixman below);
+`build=asan|planted|plain[-input]` or `root=PREFIX`, `renderer=pixman|gles2|vulkan`,
+and `uninstrumented_pixman=True` (see pixman below);
 `inst.ipc(type, payload)` sends a raw IPC request.
 
 Every instance also runs a passive IPC subscriber, as a status bar does
@@ -416,6 +418,30 @@ cross, but no one runs sway with it. A shorter timeout reaches the same
 `handle_timeout` paths as a client slower than 200 ms, so findings would
 be real, but each would need re-checking at the default with longer
 waits. It isn't used: at a low weight the waits cost little.
+
+## GPU renderers
+
+`--renderer gles2` or `--renderer vulkan` (on every tool that takes a
+target spec) runs wlroots' GLES2 or Vulkan renderer instead of pixman, on
+the render node `$WLFZ_SWAY_RENDER_DEVICE` (default `/dev/dri/renderD128`,
+as `WLR_RENDER_DRM_DEVICE`), through the system's Mesa. repro.json and
+run.sh record the renderer, so a finding replays on it. The install is
+the same, so the coverage map is too: a GPU campaign can share a corpus
+with a pixman one. `execs_by_build` (stats.json) and `hits_by_build.json`
+name a GPU worker's build `BUILD+RENDERER`.
+
+- Mesa's shader cache is shared by all instances (each instance's HOME
+  is fresh): `MESA_SHADER_CACHE_DIR` is `$WLFZ_MESA_SHADER_CACHE_DIR`,
+  default `wlfz-mesa-shader-cache` in the system temp dir.
+- libdrm's per-driver libraries (`libdrm_amdgpu`, `_radeon`, `_intel`,
+  `_nouveau`) come from the system: sway and wlroots never load them,
+  only Mesa does, and the install's instrumented copies trip UBSan inside
+  libdrm and add driver edges to the coverage map.
+- Mesa is not built with ASan and keeps allocations at exit:
+  `lsan-gpu.supp` (`LSAN_OPTIONS`) suppresses those leaks.
+- wlroots' Vulkan renderer needs `VK_EXT_image_drm_format_modifier`.
+  RADV in Mesa 25.0 does not offer it on a Polaris GPU (RX 580), where
+  sway fails to start with `--renderer vulkan`.
 
 ## Xwayland
 

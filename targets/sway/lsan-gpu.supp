@@ -1,0 +1,5 @@
+# LeakSanitizer suppressions for sway instances on a GPU renderer (gles2,
+# vulkan): Mesa's drivers are not built with ASan and keep allocations
+# alive at exit. Only libraries whose leaks were seen at exit are listed
+# (radeonsi through GLES2).
+leak:libgallium
