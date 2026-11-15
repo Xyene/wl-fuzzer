@@ -382,7 +382,8 @@ class SwayInstance(Instance):
         if self.synth_input:
             cfg.append(INPUT_CONFIG)
             bg = os.environ.get("WLFZ_SWAY_BINDGESTURE")
-            if bg == "1" or (bg != "0" and not self.ubsan_halt):
+            if (bg == "1" or (bg != "0" and not self.ubsan_halt)) and not (
+                    self.variant and variants.has_nogestures(self.variant)):
                 cfg.append(GESTURE_CONFIG)
         cfg.append(variants.render(self.variant, lcms2=has_lcms2(self.root)))
         self._config_text = "".join(cfg)

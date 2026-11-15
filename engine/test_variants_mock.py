@@ -196,6 +196,33 @@ finally:
     sway_mod.Instance = real_inst
 check("variant_reaches_sway_instance", seen_kw.get("variant") == "mouse:1", seen_kw)
 
+# --nogesture-workers: the `nogestures` profile
+check("without_gestures_adds", V.without_gestures(None) == "nogestures:0")
+check("without_gestures_drops_gestures",
+      V.without_gestures("mouse:1+gestures:7") == "nogestures:0+mouse:1",
+      V.without_gestures("mouse:1+gestures:7"))
+try:
+    V.parse("gestures:1+nogestures:0")
+    _excl = False
+except ValueError:
+    _excl = True
+check("gestures_exclusive", _excl)
+check("pick_never_nogestures", not any("nogestures" in V.pick(random.Random(i), ubsan_halt=False)
+                                       for i in range(300)))
+from targets.sway import instance as SI  # noqa: E402
+check("render_marker", "# no gesture bindings" in V.render("nogestures:0"))
+ng = fuzz.Worker(1, "mock", os.path.join(tmp, "ng"), fuzz._SoloShared(), [], False, 200,
+                 12, True, 1e18, rng_seed=5, config_variants=True, nogesture=True)
+check("nogesture_worker_variant", ng.variant == "nogestures:0", ng.variant)
+ng.pick_variant()
+check("nogesture_worker_pick", "nogestures:0" in ng.variant and "gestures:" not in
+      ng.variant.replace("nogestures:", ""), ng.variant)
+out4 = os.path.join(tmp, "out4")
+r = run(out4, "--nogesture-workers", "1", duration="6")
+check("nogesture_run_ok", r.returncode == 0, r.stderr[-800:])
+check("nogesture_stats", json.load(open(os.path.join(out4, "stats.json"))).get(
+    "nogesture_workers") == 1)
+
 shutil.rmtree(tmp, ignore_errors=True)
 print("\nFAILS:", FAIL)
 sys.exit(1 if FAIL else 0)

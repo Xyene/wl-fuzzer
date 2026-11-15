@@ -158,7 +158,7 @@ check("pick_no_gestures_when_ubsan_fatal",
       os.environ.get("WLFZ_SWAY_BINDGESTURE") == "1" or
       not any("gestures" in p for p in picks))
 seen = {n for p in picks for n, _ in V.parse(p)}
-check("pick_all_profiles", seen == set(V.PROFILES) - {"gestures"}, seen)
+check("pick_all_profiles", seen == set(V.PROFILES) - {"gestures", "nogestures"}, seen)
 r = random.Random(7)
 check("pick_gestures_when_nonfatal",
       any("gestures" in V.pick(r, ubsan_halt=False) for _ in range(200)))

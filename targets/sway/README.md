@@ -302,6 +302,7 @@ appended to the config above:
 |---|---|
 | `bindings` | `bindsym` keys and mouse buttons (`--release`, `--locked`, `--whole-window`, `--border`, `--exclude-titlebar`, `--to-code`, `--no-repeat`, `--inhibited`, `--input-device`, `Group2+`), `bindcode`, `bindswitch` lid and tablet |
 | `gestures` | `bindgesture` swipe/pinch/hold with fingers, directions, `--exact`, `--input-device` |
+| `nogestures` | no lines: instance.py then leaves out its default `GESTURE_CONFIG` (`bindgesture swipe:3:*`, `pinch`, `hold:3`), which swallow the matching gestures so clients never see them; excludes `gestures`, never drawn at random, added by the engine's `--nogesture-workers` |
 | `mouse` | `floating_modifier` (normal/inverse/none), `focus_follows_mouse`, `mouse_warping`, `focus_wrapping`, `focus_on_window_activation`, `tiling_drag`, `tiling_drag_threshold` |
 | `layout` | `workspace_layout`, `default_orientation`, `smart_gaps`, `gaps`, `smart_borders`, `hide_edge_borders [--i3]`, `default_[floating_]border`, `titlebar_padding`, `titlebar_border_thickness`, `title_align`, `popup_during_fullscreen`, `show_marks`, `font`, floating size limits, urgency hint, `client.*` colors |
 | `rules` | `for_window`, `assign`, `no_focus` on the seeds' app_ids and titles (`wlfz.w0`..`w2`), with `app_id`, `title`, `floating`, `tiling`, `con_mark`, `shell`, `urgent`, `workspace` criteria; `workspace N output ...`, `workspace N gaps`, `workspace_auto_back_and_forth` |
