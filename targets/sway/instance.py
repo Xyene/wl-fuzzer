@@ -738,7 +738,8 @@ class SwayInstance(Instance):
 
     def client_state_check(self, results, checks=None):
         """Post-client checks combining checkpoint snapshot with client results
-        (keyboard focus delivery and state, frame-callback liveness)."""
+        (keyboard focus delivery and state, keymap delivery, frame-callback
+        liveness)."""
         if not self._cp_snap or not results:
             return []
         enabled = statecheck.names(checks)
@@ -748,6 +749,8 @@ class SwayInstance(Instance):
             self._cp_snap, results, self._cp_prog_text, enabled))
         v += list(statecheck.check_kbd_focus(
             self._cp_snap, results, self._cp_prog_text, enabled, self._cp_lock_left))
+        v += list(statecheck.check_kbd_keymap(
+            self._cp_snap, results, self._cp_prog_text, enabled))
         return sorted(set(v))
 
     def _ipcsub_invalid(self):
