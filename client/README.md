@@ -187,6 +187,24 @@ Additions (all backwards compatible):
     `leave` came during the command's sync. `grab`: an `xdg_popup.grab`
     was sent. `full`: more surfaces were made than the client tracks
     (64), so `held` and `toplevels` may miss some.
+  - `keymap` (programs that make a `zwp_virtual_keyboard_v1`): `{vks,
+    raw, final, judged, stale}`. After each `roundtrip` that returns and
+    after the final sync (before the checkpoint), with exactly one
+    virtual keyboard made in the program (`vks`: how many were) and no
+    `raw`/`rawreq` (`raw`), the client compares each live `wl_keyboard` of
+    the virtual keyboard's seat (by the global's name) with the virtual
+    keyboard's last `keymap` request: the keyboard's last
+    `wl_keyboard.keymap` must have that format. A pair counts (`judged`)
+    once syncs show the server handled the request and the keyboard's
+    connection read what it sent then: a sync on the keyboard's
+    connection that started after the request (same connection), or
+    after a sync on the virtual keyboard's connection that did. Only
+    live, untainted connections, keyboards with a keymap, a sync since
+    they were made and a live `wl_seat` count. `stale`: the mismatches,
+    one per (got, want) pair of formats, as `{op, client, got, want}`.
+    `final`: the client checked after the final sync, so a checkpoint
+    followed. Whether the virtual keyboard is the seat's keyboard is the
+    target's to tell (sway: `kbd_keymap_stale`).
   - `compositor_responsive`: null unless `timeout`; see deviation 4.
 - **Index convention.** `op_index` and the indices in `skipped` and
   `degraded` are 0-based over op lines. Blank and comment lines are not
