@@ -961,6 +961,30 @@ p.r("c1_vk.destroy")
 p.rt("c1")
 p.rt("c0")
 
+p = V("virtual_keyboard_keymap_switch",
+      "virtual keyboard keymap XKB, then NO_KEYMAP, then XKB again, while wl_keyboards "
+      "on two clients stay live (each must follow the format)",
+      expect=["wl_keyboard.keymap", "wl_keyboard.key"])
+p.vinput("c1", ptr=False)
+p.seat_devs("c0", ptr=False)
+p.seat_devs("c1", ptr=False)
+p.toplevel("c0", "w0", 300, 200)
+p.rt("c0")
+p.key("c1", 30)
+p.rt("c0")
+# no key while NO_KEYMAP is set: only the format change is under test
+p.r("c1_vk.keymap u:0 h:devnull u:0")
+p.rt("c1")
+p.rt("c0")
+p.r(f"c1_vk.keymap u:1 h:keymap u:{__import__('lib').KEYMAP_SIZE}")
+p.rt("c1")
+p.rt("c0")
+p.key("c1", 31)
+p.rt("c0")
+p.r("c1_vk.destroy")
+p.rt("c1")
+p.rt("c0")
+
 p = V("virtual_pointer_input", "virtual pointer: rel/abs motion, buttons, axis/axis_source/discrete/stop across 2 windows, with_output",
       expect=["wl_pointer.enter", "wl_pointer.axis", "wl_pointer.leave"])
 p.vinput("c2")

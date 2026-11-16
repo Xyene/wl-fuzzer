@@ -18,6 +18,11 @@ flow, done the way real clients do it:
            sets the tool's cursor with wp_cursor_shape_v1 and with
            zwp_tablet_tool_v2.set_cursor, then the tool moves, taps, leaves
   fixes    wl_fixes.destroy_registry on a second registry of a client
+  vkmap    a virtual keyboard switches between an XKB keymap and
+           NO_KEYMAP (and back) while a wl_keyboard of its seat, on its
+           own client or another, stays live and syncs after each
+           switch: the keymap delivery check (sway: kbd_keymap_stale)
+           compares the formats
   scopy    wlr-screencopy with overlay_cursor while a client cursor is on
            the output: copy, copy_with_damage waiting for damage that the
            cursor's motion causes, and output regions around it
@@ -92,6 +97,7 @@ KINDS = [
     ("tabcur", 3, 1, True, False, ["zwp_tablet_manager_v2", "wp_cursor_shape_manager_v1",
                                    "wl_seat", "wl_compositor", "xdg_wm_base", "wl_shm"]),
     ("fixes", 1, 1, False, False, ["wl_fixes"]),
+    ("vkmap", 2, 1, False, False, ["zwp_virtual_keyboard_manager_v1", "wl_seat"]),
     ("scopy", 3, 2, True, False, ["zwlr_screencopy_manager_v1", "wl_output", "wl_seat",
                                   "wl_compositor", "xdg_wm_base", "wl_shm"]),
     ("wlsel", 4, 2, True, False, ["wl_data_device_manager", "wl_seat", "wl_compositor",
@@ -578,6 +584,40 @@ class ProtoGen:
         if rng.random() < 0.5:
             s.req("%s.destroy" % fx)
         s.rt(c)
+
+    def _vkmap(self, s, free, xfree):
+        rng = s.rng
+        vc = free[0]
+        oc = free[1] if len(free) > 1 and rng.random() < 0.7 else vc
+        s.add("connect", vc)
+        vkm = s.glob(vc, "vkm", "zwp_virtual_keyboard_manager_v1", 1)
+        vk = s.n("vk")
+        s.req("%s.create_virtual_keyboard" % vkm, "o:" + s.glob(vc, "seat", "wl_seat", 9),
+              "new:" + vk)
+        s.req("%s.keymap" % vk, "u:1", "h:keymap", "u:$keymap_size")
+        s.rt(vc)
+        if oc != vc:
+            s.add("connect", oc)
+        s.req("%s.get_keyboard" % s.glob(oc, "seat", "wl_seat", 9), "new:" + s.n("kbd"))
+        s.rt(oc)
+        # NO_KEYMAP, then XKB, then sometimes more switches; keys only
+        # while an XKB keymap is set
+        for f in [0, 1] + [rng.choice((0, 1)) for _ in range(rng.randint(0, 2))]:
+            if f:
+                s.req("%s.keymap" % vk, "u:1", "h:keymap", "u:$keymap_size")
+            else:
+                s.req("%s.keymap" % vk, "u:0", "h:devnull", "u:0")
+            s.rt(vc)
+            if oc != vc:
+                s.rt(oc)
+            if f and rng.random() < 0.4:
+                code = rng.choice((30, 31, 57))
+                s.req("%s.key" % vk, "u:1", "u:%d" % code, "u:1")
+                s.req("%s.key" % vk, "u:2", "u:%d" % code, "u:0")
+                s.rt(vc)
+        if rng.random() < 0.5:
+            s.req("%s.destroy" % vk)
+            s.rt(vc)
 
     def _scopy(self, s, free, xfree):
         rng = s.rng
