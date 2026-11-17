@@ -48,6 +48,30 @@ printf 'connect c0\nipc "nop wlfz"\n' > $OUT/ipc.wlfz
 WAYLAND_DISPLAY=wayland-nonexistent $BIN --result $OUT/ipc.jsonl $OUT/ipc.wlfz 2>/dev/null; rc=$?
 step $([ $rc = 3 ] && grep -q '"connect_failed": true' $OUT/ipc.jsonl && ! grep -q '"parse_error": "' $OUT/ipc.jsonl && echo 0 || echo 1) "ipc alias parses (got $rc)"
 
+# 3c. patterned shm fds (solid, quad, checker) create valid buffers and reject bad specs
+cat > $OUT/pat.wlfz <<'EOF'
+connect c0
+bind c0 comp wl_compositor 4
+bind c0 shm wl_shm 1
+bind c0 wm xdg_wm_base 2
+req shm.create_pool new:p1 h:shm:solid:16x16:ff0000 i:1024
+req p1.create_buffer new:b1 i:0 i:16 i:16 i:64 u:0
+req shm.create_pool new:p2 h:shm:quad:24x12 i:1152
+req p2.create_buffer new:b2 i:0 i:24 i:12 i:96 u:0
+req shm.create_pool new:p3 h:shm:quad:8x8:ff112233:ff445566:ff778899:ffaabbcc i:256
+req p3.create_buffer new:b3 i:0 i:8 i:8 i:32 u:0
+req shm.create_pool new:p4 h:shm:checker:16x16:4:ffffff:000000 i:1024
+req p4.create_buffer new:b4 i:0 i:16 i:16 i:64 u:0
+req shm.create_pool new:p5 h:shm:checker:8x8 i:256
+req p5.create_buffer new:b5 i:0 i:8 i:8 i:32 u:0
+roundtrip c0
+EOF
+$BIN --result $OUT/pat.jsonl $OUT/pat.wlfz 2>$OUT/pat.err; rc=$?
+step $([ $rc = 0 ] && grep -q '"skipped": \[\]' $OUT/pat.jsonl && grep -q '"protocol_errors": \[\]' $OUT/pat.jsonl && ! grep -q "ERROR: AddressSanitizer\|runtime error:\|LeakSanitizer" $OUT/pat.err && echo 0 || echo 1) "patterned shm fds (exit $rc)"
+printf 'connect c0\nreq shm.create_pool new:p h:shm:solid:0x10:ff0000 i:0\n' > $OUT/patbad.wlfz
+$BIN --result $OUT/patbad.jsonl $OUT/patbad.wlfz 2>/dev/null; rc=$?
+step $([ $rc = 2 ] && grep -q '"parse_error": "line 2' $OUT/patbad.jsonl && echo 0 || echo 1) "bad shm pattern -> exit 2 (got $rc)"
+
 # 4. compositor gone -> exit 3
 WAYLAND_DISPLAY=wayland-nonexistent $BIN --result $OUT/nc.jsonl examples/xdg_toplevel_shm.wlfz 2>/dev/null; rc=$?
 step $([ $rc = 3 ] && grep -q '"connect_failed": true' $OUT/nc.jsonl && echo 0 || echo 1) "connect failure -> exit 3 (got $rc)"

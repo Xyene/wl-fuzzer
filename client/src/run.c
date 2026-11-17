@@ -1546,6 +1546,43 @@ static void xfer_close_all(struct ctx *x)
 	x->nxfer = 0;
 }
 
+static void fill_shm_pattern(uint32_t *px, const struct arg *t)
+{
+	uint32_t w = t->fd_w, h = t->fd_h;
+	switch (t->fd_pat) {
+	case SHM_PAT_SOLID: {
+		uint32_t c = t->fd_colors[0];
+		size_t n = (size_t)w * h;
+		for (size_t i = 0; i < n; i++)
+			px[i] = c;
+		break;
+	}
+	case SHM_PAT_QUAD: {
+		uint32_t hw = w / 2, hh = h / 2;
+		for (uint32_t y = 0; y < h; y++) {
+			uint32_t c0 = y < hh ? t->fd_colors[0] : t->fd_colors[2];
+			uint32_t c1 = y < hh ? t->fd_colors[1] : t->fd_colors[3];
+			uint32_t *row = px + (size_t)y * w;
+			for (uint32_t x = 0; x < w; x++)
+				row[x] = x < hw ? c0 : c1;
+		}
+		break;
+	}
+	case SHM_PAT_CHECKER: {
+		uint32_t cell = t->fd_cell ? t->fd_cell : 1;
+		for (uint32_t y = 0; y < h; y++) {
+			uint32_t cy = y / cell;
+			uint32_t *row = px + (size_t)y * w;
+			for (uint32_t x = 0; x < w; x++)
+				row[x] = (((x / cell) + cy) & 1u) ? t->fd_colors[1] : t->fd_colors[0];
+		}
+		break;
+	}
+	case SHM_PAT_NONE:
+		break;
+	}
+}
+
 /* receive: the fd goes to a receive request (xfercheck follows its pipe) */
 static int make_fd(struct ctx *x, const struct arg *t, bool receive, const char **why)
 {
@@ -1566,10 +1603,13 @@ static int make_fd(struct ctx *x, const struct arg *t, bool receive, const char 
 			close(fd);
 			return -1;
 		}
-		if (t->fd_byte && t->fd_size) {
+		if ((t->fd_pat != SHM_PAT_NONE || t->fd_byte) && t->fd_size) {
 			void *m = mmap(NULL, t->fd_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
 			if (m != MAP_FAILED) {
-				memset(m, t->fd_byte, t->fd_size);
+				if (t->fd_pat != SHM_PAT_NONE)
+					fill_shm_pattern((uint32_t *)m, t);
+				else
+					memset(m, t->fd_byte, t->fd_size);
 				munmap(m, t->fd_size);
 			}
 		}
