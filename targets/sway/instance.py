@@ -214,8 +214,8 @@ RULES = classify.Rules(
 )
 
 
-def build_root(build):
-    return os.path.join(BUILD_DIR, "inst-" + build, "opt", "sway")
+def build_root(build, builds_dir=None):
+    return os.path.join(builds_dir or BUILD_DIR, "inst-" + build, "opt", "sway")
 
 
 def build_info(root):

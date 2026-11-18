@@ -176,6 +176,13 @@ class TargetSpec:
         d["txn_timeout"] = txn_timeout
         return TargetSpec(**d)
 
+    def with_build(self, build, root=None):
+        """A copy of this spec with another build name and/or install root."""
+        d = {k: getattr(self, k) for k in self.FIELDS}
+        d["build"] = build
+        d["root"] = root
+        return TargetSpec(**d)
+
     def instance(self, worker_id=0, coverage=True, **kw):
         if self.compositor:
             return CommandInstance(shlex.split(self.compositor), worker_id=worker_id,

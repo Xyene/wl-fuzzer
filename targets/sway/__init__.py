@@ -34,6 +34,7 @@ SYNTH_GEN_RATIO = 0.5
 COV_GEN_RATIO = float(os.environ.get("WLFZ_SWAY_CTLGEN_COV", "0.3"))
 # sway command lists: up to 3 commands joined by ',' or ';' (ctl_policy.c)
 CTL_CHAIN_MAX = 3
+_synth_key = None
 _synth = None
 
 
@@ -41,17 +42,19 @@ def synth_enabled():
     """True when the build being fuzzed has synth-input.patch (an -input
     build, or a root whose build.json says so); WLFZ_SWAY_SYNTH=0/1
     overrides. The engine passes the build to workers in WLFZ_SPEC."""
-    global _synth
-    if _synth is None:
-        v = os.environ.get("WLFZ_SWAY_SYNTH")
+    global _synth, _synth_key
+    key = (os.environ.get("WLFZ_SWAY_SYNTH"), os.environ.get("WLFZ_SPEC"))
+    if _synth is None or _synth_key != key:
+        v, raw = key
         if v in ("0", "1"):
             _synth = v == "1"
         else:
             try:
-                spec = json.loads(os.environ.get("WLFZ_SPEC") or "{}")
+                spec = json.loads(raw or "{}")
             except ValueError:
                 spec = {}
             _synth = has_synth_input(build=spec.get("build"), root=spec.get("root"))
+        _synth_key = key
     return _synth
 
 
@@ -65,21 +68,26 @@ def x11_enabled():
     return has_xwayland(build=spec.get("build"), root=spec.get("root"))
 
 
-def x11_build(build):
+def x11_build(build, builds_dir=None, require_same=True):
     """The build with Xwayland on, for the engine's --x11-workers: BUILD-xwl,
-    or None unless it is installed (inst-BUILD-xwl) with the same sway
-    binary and shared libraries as BUILD, since all workers share one
-    coverage map."""
+    or None unless it is installed (inst-BUILD-xwl). With require_same=True
+    (one shared coverage map), its sway binary and shared libraries must
+    match BUILD's."""
     if build.endswith("-xwl"):
         return None
     x = build + "-xwl"
+    xr = build_root(x, builds_dir=builds_dir)
+    if not os.path.exists(os.path.join(xr, "bin", "sway")):
+        return None
+    if not require_same:
+        return x
     try:
-        return x if _same_install(build_root(build), build_root(x)) else None
+        return x if _same_install(build_root(build, builds_dir=builds_dir), xr) else None
     except OSError:
         return None
 
 
-def ndebug_build(build):
+def ndebug_build(build, builds_dir=None):
     """The build compiled with NDEBUG, for the engine's --ndebug-workers:
     BUILD-ndebug (BUILD-ndebug-xwl for an -xwl build), or None unless it
     is installed. Its coverage map does not match BUILD's, so the engine
@@ -87,7 +95,7 @@ def ndebug_build(build):
     if build.endswith("-ndebug") or build.endswith("-ndebug-xwl"):
         return None
     nd = build[:-4] + "-ndebug-xwl" if build.endswith("-xwl") else build + "-ndebug"
-    return nd if os.path.exists(os.path.join(build_root(nd), "bin", "sway")) else None
+    return nd if os.path.exists(os.path.join(build_root(nd, builds_dir=builds_dir), "bin", "sway")) else None
 
 
 def _same_install(a, b):
