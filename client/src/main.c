@@ -24,7 +24,7 @@ const char *__lsan_default_suppressions(void)
 static void usage(void)
 {
 	fprintf(stderr, "usage: wlfz-client [--result FILE] [--trace] [--ctl-policy FILE] "
-		"[--checkpoint] PROGRAM.wlfz [PROGRAM2.wlfz ...]\n");
+		"[--checkpoint] [--interactive | PROGRAM.wlfz [PROGRAM2.wlfz ...]]\n");
 	exit(EXIT_PARSE);
 }
 
@@ -62,6 +62,8 @@ int main(int argc, char **argv)
 			o.trace = true;
 		} else if (!strcmp(a, "--checkpoint")) {
 			o.checkpoint = true;
+		} else if (!strcmp(a, "--interactive")) {
+			o.interactive = true;
 		} else if (!strcmp(a, "--result")) {
 			if (++first >= argc)
 				usage();
@@ -79,7 +81,7 @@ int main(int argc, char **argv)
 			break;
 		}
 	}
-	if (first >= argc)
+	if (o.interactive ? (first < argc) : (first >= argc))
 		usage();
 	if (result_path) {
 		o.result = fopen(result_path, "w");
@@ -95,17 +97,21 @@ int main(int argc, char **argv)
 
 	int rc = EXIT_OK;
 	bool parse_failed = false;
-	for (int i = first; i < argc; i++) {
-		struct program p;
-		if (parse_program(argv[i], &p) < 0) {
-			fprintf(stderr, "wlfz-client: %s: parse error: %s\n", argv[i], p.error);
-			parse_failed = true;
-		}
-		int r = run_program(&p, &o);
-		free_program(&p);
-		if (r == EXIT_TIMEOUT || r == EXIT_CONNECT || r == EXIT_INTERNAL) {
-			rc = r;
-			break;
+	if (o.interactive) {
+		rc = run_interactive(&o);
+	} else {
+		for (int i = first; i < argc; i++) {
+			struct program p;
+			if (parse_program(argv[i], &p) < 0) {
+				fprintf(stderr, "wlfz-client: %s: parse error: %s\n", argv[i], p.error);
+				parse_failed = true;
+			}
+			int r = run_program(&p, &o);
+			free_program(&p);
+			if (r == EXIT_TIMEOUT || r == EXIT_CONNECT || r == EXIT_INTERNAL) {
+				rc = r;
+				break;
+			}
 		}
 	}
 	if (rc == EXIT_OK && parse_failed)

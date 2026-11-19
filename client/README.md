@@ -61,6 +61,29 @@
    `k` syncs every connection and records the keyboard focus (`kbd`
    below), `p` reads the focus-probe key, `f` waits for pending frame
    callbacks.
+8. **`--interactive` drives the client from stdin.** Instead of program
+   file arguments, the client reads op lines from stdin one at a time or
+   in chunks until EOF, with the per-op watchdog disabled while idle on
+   stdin (like `--checkpoint`). While waiting for more input on stdin,
+   it also polls live untainted Wayland connections so asynchronous
+   events arrive immediately; already-buffered lines in a chunk still
+   execute back-to-back before polling. Every stdout line is flushed
+   immediately with a `wlfz-` tag:
+   - `wlfz-mark NAME` — printed by `mark NAME [cN]` after roundtripping
+     `cN` (or every live client when `cN` is omitted), so the caller can
+     wait for a step to settle; `mark` also works in batch programs;
+   - `wlfz-ev cN NAME IFACE#ID.EVENT(ARGS)` — each dispatched event
+     (`NAME` is the object's program name, or `-`);
+   - `wlfz-obj cN NAME IFACE#ID` — each bound, created, or named object;
+   - `wlfz-skip OP REASON` — skipped ops;
+   - `wlfz-error cN IFACE#ID CODE MESSAGE` / `wlfz-dead cN ERROR` —
+     protocol errors and connection failures;
+   - `wlfz-parse-error LINE MESSAGE` — syntax errors on stdin (the
+     session stays open and exits 2 on shutdown unless a worse error
+     happened);
+   - `wlfz-result JSON` — the final result object on stdin EOF, after
+     the implicit final sync and teardown (also written to `--result` if
+     given).
 
 Additions (all backwards compatible):
 

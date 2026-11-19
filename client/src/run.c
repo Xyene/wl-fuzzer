@@ -426,6 +426,10 @@ static void add_skip(struct ctx *x, const char *reason)
 	jb_cstr(&x->skipped, tmp);
 	jb_raw(&x->skipped, "]");
 	trace("    -> skip:%s\n", reason);
+	if (x->o->interactive) {
+		fprintf(stdout, "wlfz-skip %d %s\n", x->cur_op, reason);
+		fflush(stdout);
+	}
 }
 
 /* ---- names / objects ---- */
@@ -496,6 +500,11 @@ static void name_obj(struct ctx *x, struct obj *o, const char *name, bool overwr
 	ht_put(x, name, o);
 	free(o->name);
 	o->name = xstrdup(name);
+	if (x->o->interactive) {
+		fprintf(stdout, "wlfz-obj c%d %s %s#%u\n", o->client, name,
+			o->meta ? o->meta->name : "?", o->id);
+		fflush(stdout);
+	}
 }
 
 static struct obj *new_obj(struct ctx *x, int ci, const struct wlfz_iface_meta *m, uint32_t id,
@@ -618,32 +627,46 @@ static void registry_event(struct client *c, uint32_t opcode, union wl_argument 
 	}
 }
 
-static void trace_event(struct obj *o, const struct wl_message *msg, union wl_argument *args)
+static void fmt_event_args(FILE *out, const struct wl_message *msg, union wl_argument *args)
 {
-	if (!g_trace)
-		return;
-	fprintf(stderr, "  [ev c%d] %s#%u.%s(", o ? o->client : -1,
-		o && o->meta ? o->meta->name : "?", o ? o->id : 0, msg->name);
 	int si = 0;
 	for (const char *s = msg->signature; *s; s++) {
 		if ((*s >= '0' && *s <= '9') || *s == '?')
 			continue;
 		if (si)
-			fprintf(stderr, ", ");
+			fputs(", ", out);
 		union wl_argument *a = &args[si];
 		switch (*s) {
-		case 'i': fprintf(stderr, "%d", a->i); break;
-		case 'u': fprintf(stderr, "%u", a->u); break;
-		case 'f': fprintf(stderr, "%f", wl_fixed_to_double(a->f)); break;
-		case 's': fprintf(stderr, "\"%.60s\"", a->s ? a->s : "(null)"); break;
-		case 'o': fprintf(stderr, "#%u", a->o ? wl_proxy_get_id((struct wl_proxy *)a->o) : 0); break;
-		case 'n': fprintf(stderr, "new#%u", a->o ? wl_proxy_get_id((struct wl_proxy *)a->o) : 0); break;
-		case 'a': fprintf(stderr, "array[%zu]", a->a ? a->a->size : 0); break;
-		case 'h': fprintf(stderr, "fd%d", a->h); break;
+		case 'i': fprintf(out, "%d", a->i); break;
+		case 'u': fprintf(out, "%u", a->u); break;
+		case 'f': fprintf(out, "%f", wl_fixed_to_double(a->f)); break;
+		case 's': fprintf(out, "\"%.60s\"", a->s ? a->s : "(null)"); break;
+		case 'o': fprintf(out, "#%u", a->o ? wl_proxy_get_id((struct wl_proxy *)a->o) : 0); break;
+		case 'n': fprintf(out, "new#%u", a->o ? wl_proxy_get_id((struct wl_proxy *)a->o) : 0); break;
+		case 'a': fprintf(out, "array[%zu]", a->a ? a->a->size : 0); break;
+		case 'h': fprintf(out, "fd%d", a->h); break;
 		}
 		si++;
 	}
-	fprintf(stderr, ")\n");
+}
+
+static void trace_event(struct ctx *x, struct obj *o, const struct wl_message *msg,
+			union wl_argument *args)
+{
+	if (g_trace) {
+		fprintf(stderr, "  [ev c%d] %s#%u.%s(", o ? o->client : -1,
+			o && o->meta ? o->meta->name : "?", o ? o->id : 0, msg->name);
+		fmt_event_args(stderr, msg, args);
+		fputs(")\n", stderr);
+	}
+	if (x->o->interactive) {
+		fprintf(stdout, "wlfz-ev c%d %s %s#%u.%s(", o ? o->client : -1,
+			o && o->name ? o->name : "-",
+			o && o->meta ? o->meta->name : "?", o ? o->id : 0, msg->name);
+		fmt_event_args(stdout, msg, args);
+		fputs(")\n", stdout);
+		fflush(stdout);
+	}
 }
 
 /* input a client must not get while another client's session lock is
@@ -715,7 +738,7 @@ static int dispatcher(const void *data, void *target, uint32_t opcode,
 	struct wl_proxy *p = target;
 	struct obj *o = wl_proxy_get_user_data(p);
 	x->events++;
-	trace_event(o, msg, args);
+	trace_event(x, o, msg, args);
 	lock_event(x, o, msg, args);
 	int ci = o ? o->client : -1;
 	if (x->focus_probing && o && o->meta && ci >= 0 && ci < MAX_CLIENTS &&
@@ -1088,6 +1111,11 @@ static void client_check(struct ctx *x, int ci)
 		jb_raw(b, "}");
 		trace("    !! c%d protocol error %s#%u code %u: %s%s\n", ci,
 		      iname ? iname : "?", id, code, c->errmsg, salvaged ? " (salvaged)" : "");
+		if (x->o->interactive) {
+			fprintf(stdout, "wlfz-error c%d %s#%u %u %s\n", ci,
+				iname ? iname : "?", id, code, c->errmsg);
+			fflush(stdout);
+		}
 	} else {
 		c->dead_reason = "client_dead";
 		struct jbuf *b = &x->cdead;
@@ -1096,6 +1124,10 @@ static void client_check(struct ctx *x, int ci)
 		jb_cstr(b, strerror(err));
 		jb_raw(b, "}");
 		trace("    !! c%d libwayland failure: %s\n", ci, strerror(err));
+		if (x->o->interactive) {
+			fprintf(stdout, "wlfz-dead c%d %s\n", ci, strerror(err));
+			fflush(stdout);
+		}
 	}
 }
 
@@ -3059,6 +3091,42 @@ static int op_drain(struct ctx *x)
 	return 0;
 }
 
+/* mark NAME [cN]: roundtrip cN (or every live client) and print a marker on
+ * stdout so an interactive caller can synchronize on it */
+static int op_mark(struct ctx *x, const struct op *op)
+{
+	int rc = 0;
+	if (op->client >= 0) {
+		int ci = op->client;
+		const char *st = client_state(x, ci);
+		if (st) {
+			add_skip(x, st);
+			rc = 1;
+		} else {
+			int r = do_sync(x, ci, ROUNDTRIP_TIMEOUT_MS);
+			client_check(x, ci);
+			if (r == -2)
+				rc = 2;
+		}
+	} else {
+		for (int ci = 0; ci < MAX_CLIENTS; ci++) {
+			if (!x->c[ci].connected || x->c[ci].dead)
+				continue;
+			int r = do_sync(x, ci, ROUNDTRIP_TIMEOUT_MS);
+			client_check(x, ci);
+			if (r == -2) {
+				rc = 2;
+				break;
+			}
+		}
+	}
+	if (rc == 0)
+		kmap_check(x);
+	fprintf(stdout, "wlfz-mark %s\n", op->name);
+	fflush(stdout);
+	return rc;
+}
+
 /* xfercheck, at the end of the program, before X11 hangs up: let every
  * reader drain while the owners answer, then
  *   short: a reader got EOF before all of an owner's text, while that
@@ -3225,7 +3293,7 @@ static void xfer_json(struct ctx *x, struct jbuf *b)
 
 static const char *op_names[] = {
 	"connect", "disconnect", "bind", "req", "rawreq", "raw", "roundtrip", "dispatch", "ctl", "wait",
-	"x11", "name", "sendsize", "drain", "xfercheck",
+	"x11", "name", "sendsize", "drain", "xfercheck", "mark",
 };
 
 /* ---- program driver ---- */
@@ -3532,6 +3600,11 @@ static void write_result(struct ctx *x, const struct program *p, FILE *out)
 		fputs(b.s, out);
 		fflush(out);
 	}
+	if (x->o->interactive) {
+		fputs("wlfz-result ", stdout);
+		fputs(b.s, stdout);
+		fflush(stdout);
+	}
 	if (g_trace)
 		fprintf(stderr, "result: %s", b.s);
 	jb_free(&b);
@@ -3569,7 +3642,7 @@ static void checkpoint_wait(char *cmd_out, size_t cmd_cap)
 	alarm(left ? left : 1);
 }
 
-int run_program(const struct program *p, const struct run_opts *ro)
+static struct ctx *ctx_create(const struct program *p, const struct run_opts *ro)
 {
 	struct ctx *x = xcalloc(1, sizeof *x);
 	x->p = p;
@@ -3618,46 +3691,56 @@ int run_program(const struct program *p, const struct run_opts *ro)
 			memcpy(watchdog_line, b.s, b.len);
 		jb_free(&b);
 	}
-	alarm(PROGRAM_TIMEOUT_MS / 1000 + 2);
+	return x;
+}
 
-	trace("=== program %s (%d ops)\n", p->path, p->nops);
-	state_checkpoint(x, -1);
-	for (int i = 0; i < p->nops && !p->error; i++) {
-		const struct op *op = &p->ops[i];
-		x->cur_op = i;
-		if (past_deadline(x))
-			break;
-		x->degraded_cur = false;
-		trace("[%d] line %d: %s%s\n", i, op->line, op_names[op->kind],
-		      op->kind == OP_BIND && op->bang ? "!" : "");
-		int r = 0;
-		switch (op->kind) {
-		case OP_CONNECT: r = op_connect(x, op); break;
-		case OP_DISCONNECT: r = op_disconnect(x, op); break;
-		case OP_BIND: r = op_bind(x, op); break;
-		case OP_REQ: r = op_req(x, op); break;
-		case OP_RAWREQ: r = op_rawreq(x, op); break;
-		case OP_RAW: r = op_raw(x, op); break;
-		case OP_ROUNDTRIP: r = op_roundtrip(x, op); break;
-		case OP_DISPATCH: r = op_dispatch(x, op); break;
-		case OP_CTL: r = op_ctl(x, op); x->last_ctl_ms = now_ms(); break;
-		case OP_WAIT: r = op_wait(x, op); break;
-		case OP_X11: r = op_x11(x, op); break;
-		case OP_NAME: r = op_name(x, op); break;
-		case OP_SENDSIZE: r = op_sendsize(x, op); break;
-		case OP_DRAIN: r = op_drain(x); break;
-		case OP_XFERCHECK: r = 0; break;
+/* returns true if execution should stop (fatal / timeout / connect_failed) */
+static bool exec_op(struct ctx *x, const struct op *op, int idx)
+{
+	x->cur_op = idx;
+	if (past_deadline(x))
+		return true;
+	x->degraded_cur = false;
+	trace("[%d] line %d: %s%s\n", idx, op->line, op_names[op->kind],
+	      op->kind == OP_BIND && op->bang ? "!" : "");
+	int r = 0;
+	switch (op->kind) {
+	case OP_CONNECT: r = op_connect(x, op); break;
+	case OP_DISCONNECT: r = op_disconnect(x, op); break;
+	case OP_BIND: r = op_bind(x, op); break;
+	case OP_REQ: r = op_req(x, op); break;
+	case OP_RAWREQ: r = op_rawreq(x, op); break;
+	case OP_RAW: r = op_raw(x, op); break;
+	case OP_ROUNDTRIP: r = op_roundtrip(x, op); break;
+	case OP_DISPATCH: r = op_dispatch(x, op); break;
+	case OP_CTL: r = op_ctl(x, op); x->last_ctl_ms = now_ms(); break;
+	case OP_WAIT: r = op_wait(x, op); break;
+	case OP_X11: r = op_x11(x, op); break;
+	case OP_NAME: r = op_name(x, op); break;
+	case OP_SENDSIZE: r = op_sendsize(x, op); break;
+	case OP_DRAIN: r = op_drain(x); break;
+	case OP_XFERCHECK:
+		if (!x->xcheck) {
+			x->xcheck = true;
+			x11_xfer_enable();
+			x->xwin_base = x->xwin_end = -1;
 		}
-		if (r != 1 && !x->connect_failed)
-			x->ops_executed++;
-		if (r == 0 && (op->kind == OP_CTL || op->kind == OP_ROUNDTRIP) &&
-		    ++x->nsync % x->cp_stride == 0)
-			state_checkpoint(x, i);
-		if (x->degraded_cur && r != 1)
-			jb_fmt(&x->degraded, "%s%d", x->ndegraded++ ? ", " : "", i);
-		if (r == 2 || x->connect_failed || x->timed_out)
-			break;
+		r = 0;
+		break;
+	case OP_MARK: r = op_mark(x, op); break;
 	}
+	if (r != 1 && !x->connect_failed)
+		x->ops_executed++;
+	if (r == 0 && (op->kind == OP_CTL || op->kind == OP_ROUNDTRIP) &&
+	    ++x->nsync % x->cp_stride == 0)
+		state_checkpoint(x, idx);
+	if (x->degraded_cur && r != 1)
+		jb_fmt(&x->degraded, "%s%d", x->ndegraded++ ? ", " : "", idx);
+	return r == 2 || x->connect_failed || x->timed_out;
+}
+
+static int ctx_finish(struct ctx *x, const struct program *p, const struct run_opts *ro)
+{
 	/* implicit final sync: collect late protocol errors, make sure the
 	 * server processed everything before we hang up */
 	if (!x->timed_out && !x->connect_failed) {
@@ -3684,7 +3767,7 @@ int run_program(const struct program *p, const struct run_opts *ro)
 	 * server synced, let the caller look at the compositor's state before
 	 * we hang up: write a line to stdout and wait for any input on stdin
 	 * (or EOF, or CHECKPOINT_MS) */
-	if (ro->checkpoint && !x->timed_out && !x->connect_failed) {
+	if (ro->checkpoint && !ro->interactive && !x->timed_out && !x->connect_failed) {
 		char cp_cmd[32] = "";
 		checkpoint_wait(cp_cmd, sizeof cp_cmd);
 		if (strchr(cp_cmd, 'k')) {
@@ -3831,5 +3914,170 @@ int run_program(const struct program *p, const struct run_opts *ro)
 		free(x->fsurfs[k].k_title);
 	}
 	free(x);
+	return rc;
+}
+
+int run_program(const struct program *p, const struct run_opts *ro)
+{
+	struct ctx *x = ctx_create(p, ro);
+	alarm(PROGRAM_TIMEOUT_MS / 1000 + 2);
+	trace("=== program %s (%d ops)\n", p->path, p->nops);
+	state_checkpoint(x, -1);
+	for (int i = 0; i < p->nops && !p->error; i++) {
+		if (exec_op(x, &p->ops[i], i))
+			break;
+	}
+	return ctx_finish(x, p, ro);
+}
+
+struct inbuf {
+	char *buf;
+	size_t len, cap;
+	bool eof;
+};
+
+/* Return 1 with a NUL-terminated line in *line_out (caller frees), or 0 on EOF.
+ * Drains any already-buffered lines before polling; while idle on stdin, also
+ * polls live Wayland connections so asynchronous events stream to stdout. */
+static int interactive_read_line(struct ctx *x, struct inbuf *ib, char **line_out)
+{
+	for (;;) {
+		char *nl = ib->len ? memchr(ib->buf, '\n', ib->len) : NULL;
+		if (nl || (ib->eof && ib->len > 0)) {
+			size_t n = nl ? (size_t)(nl - ib->buf) : ib->len;
+			size_t take = n;
+			if (take > 0 && ib->buf[take - 1] == '\r')
+				take--;
+			char *s = xcalloc(take + 1, 1);
+			memcpy(s, ib->buf, take);
+			size_t drop = nl ? n + 1 : ib->len;
+			memmove(ib->buf, ib->buf + drop, ib->len - drop);
+			ib->len -= drop;
+			*line_out = s;
+			return 1;
+		}
+		if (ib->eof)
+			return 0;
+
+		/* Like checkpoint_wait: disable the per-op watchdog while waiting on stdin. */
+		alarm(0);
+		struct pollfd pfds[1 + MAX_CLIENTS];
+		int slot_ci[1 + MAX_CLIENTS];
+		int npfds = 0;
+		pfds[npfds].fd = STDIN_FILENO;
+		pfds[npfds].events = POLLIN;
+		slot_ci[npfds++] = -1;
+
+		for (int ci = 0; ci < MAX_CLIENTS; ci++) {
+			struct client *c = &x->c[ci];
+			if (!c->connected || c->dead || c->tainted)
+				continue;
+			log_client = c;
+			int guard = 0;
+			bool ok = true;
+			while (wl_display_prepare_read(c->d) != 0) {
+				if (wl_display_dispatch_pending(c->d) < 0) {
+					client_check(x, ci);
+					ok = false;
+					break;
+				}
+				if (++guard > 1000) {
+					ok = false;
+					break;
+				}
+			}
+			if (ok) {
+				pfds[npfds].fd = c->fd;
+				pfds[npfds].events = POLLIN;
+				slot_ci[npfds++] = ci;
+			}
+		}
+
+		int pr;
+		do
+			pr = poll(pfds, npfds, -1);
+		while (pr < 0 && errno == EINTR);
+
+		for (int k = 1; k < npfds; k++) {
+			int ci = slot_ci[k];
+			struct client *c = &x->c[ci];
+			log_client = c;
+			if (pr > 0 && (pfds[k].revents & (POLLIN | POLLHUP | POLLERR))) {
+				peek_error(x, ci);
+				wl_display_read_events(c->d);
+				wl_display_dispatch_pending(c->d);
+				client_check(x, ci);
+				xfer_pump(x);
+			} else {
+				wl_display_cancel_read(c->d);
+			}
+		}
+		if (pr < 0) {
+			ib->eof = true;
+			continue;
+		}
+		if (pfds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
+			if (ib->cap - ib->len < 4096) {
+				size_t ncap = ib->cap ? ib->cap * 2 : 8192;
+				char *nb = realloc(ib->buf, ncap);
+				if (!nb) {
+					fprintf(stderr, "wlfz-client: out of memory\n");
+					exit(EXIT_INTERNAL);
+				}
+				ib->buf = nb;
+				ib->cap = ncap;
+			}
+			ssize_t n = read(STDIN_FILENO, ib->buf + ib->len, ib->cap - ib->len);
+			if (n > 0)
+				ib->len += (size_t)n;
+			else if (n == 0 || errno != EINTR)
+				ib->eof = true;
+		}
+	}
+}
+
+int run_interactive(const struct run_opts *ro)
+{
+	struct program p = {.path = "<stdin>"};
+	struct ctx *x = ctx_create(&p, ro);
+	struct inbuf ib = {0};
+	int lineno = 0;
+	trace("=== interactive session\n");
+	state_checkpoint(x, -1);
+
+	char *line = NULL;
+	while (interactive_read_line(x, &ib, &line)) {
+		lineno++;
+		struct op op;
+		bool empty = false;
+		char err[256] = "";
+		if (parse_op_line(line, lineno, &op, &empty, err, sizeof err)) {
+			fprintf(stderr, "wlfz-client: <stdin>: parse error: %s\n", err);
+			fprintf(stdout, "wlfz-parse-error %d %s\n", lineno, err);
+			fflush(stdout);
+			if (!p.error)
+				p.error = xstrdup(err);
+			free(line);
+			continue;
+		}
+		free(line);
+		if (empty)
+			continue;
+		x->deadline = now_ms() + PROGRAM_TIMEOUT_MS;
+		alarm(PROGRAM_TIMEOUT_MS / 1000 + 2);
+		bool stop = exec_op(x, &op, p.nops);
+		p.nops++;
+		free_op(&op);
+		alarm(0);
+		if (stop)
+			break;
+	}
+	free(ib.buf);
+	x->deadline = now_ms() + PROGRAM_TIMEOUT_MS;
+	alarm(PROGRAM_TIMEOUT_MS / 1000 + 2);
+	int rc = ctx_finish(x, &p, ro);
+	if (rc == EXIT_OK && p.error)
+		rc = EXIT_PARSE;
+	free(p.error);
 	return rc;
 }
