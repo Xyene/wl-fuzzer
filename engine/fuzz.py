@@ -48,6 +48,7 @@ from bufgen import UploadFailGen
 from txngen import TxnGen
 from protogen import ProtoGen
 import backend as backend_mod
+import buildmix
 from reqstats import ReqStats, merge as rq_merge, atomic_json
 import targets
 from harness.targetspec import TargetSpec
@@ -499,17 +500,28 @@ def bucket_lock(d):
 class Shared:
     """Objects shared across worker processes."""
 
-    def __init__(self, workers):
-        self.virgin = mp.Array("B", b"\xff" * MAP_SIZE, lock=False)
-        self.vlock = mp.Lock()
-        # per bucket bit: confirmation re-runs that missed it (under vlock)
-        self.misses = mp.Array("B", MAP_SIZE * 8, lock=False)
+    def __init__(self, workers, n_maps=1, map_names=None):
+        self.n_maps = max(1, int(n_maps))
+        self.map_names = list(map_names) if map_names else [None] * self.n_maps
+        self.virgins = [mp.Array("B", b"\xff" * MAP_SIZE, lock=False)
+                        for _ in range(self.n_maps)]
+        self.vlocks = [mp.Lock() for _ in range(self.n_maps)]
+        # per edge bit-0 miss count (1 MiB/map; count-bucket bits 1..7 retire
+        # on first miss when FLAKY_COUNT_MISSES <= 1, under vlocks[map_id])
+        self._misses_stride = 1 if FLAKY_COUNT_MISSES <= 1 else 8
+        self.misses_maps = [mp.Array("B", MAP_SIZE * self._misses_stride, lock=False)
+                            for _ in range(self.n_maps)]
+        # backwards-compatible single-map aliases (map 0)
+        self.virgin = self.virgins[0]
+        self.vlock = self.vlocks[0]
+        self.misses = self.misses_maps[0]
         mgr = mp.Manager()
         self.seen_sigs = mgr.dict()        # stack_sig_hash -> attempts|"confirmed"
         self.hits = mgr.dict()             # stack_sig_hash -> occurrences
         self.build_hits = mgr.dict()       # (stack_sig_hash, build, kind) -> occurrences
         self.ubsan_sites = mgr.dict()      # site key -> "known" | "new"
         self.ubsan_hits = mgr.dict()       # site key -> reports seen (<= 1 per boot)
+        self.ubsan_build_hits = mgr.dict() # (site key, build) -> reports seen
         self.timeout_sigs = mgr.dict()     # slow-op sig -> count of no-stack client timeouts
         self.counters = mgr.dict(execs=0, crashes=0, hangs=0, corpus=0,
                                  edges=0, skips=0, parse_errs=0, start=time.time())
@@ -522,20 +534,22 @@ class Shared:
         self.stop = mp.Event()
         self.corpus_lock = mp.Lock()
 
-    def virgin_novel(self, bucketed):
-        vint = int.from_bytes(bytes(self.virgin), "little")  # fast buffer copy
+    def virgin_novel(self, bucketed, map_id=0):
+        v = self.virgins[map_id]
+        vint = int.from_bytes(bytes(v), "little")  # fast buffer copy
         return int.from_bytes(bucketed, "little") & vint
 
-    def commit(self, bucketed):
-        """Retire all bits present in bucketed; return edges gained."""
-        with self.vlock:
-            vint = int.from_bytes(bytes(self.virgin), "little")
+    def commit(self, bucketed, map_id=0):
+        """Retire all bits present in bucketed in map `map_id`; return edges gained."""
+        v = self.virgins[map_id]
+        with self.vlocks[map_id]:
+            vint = int.from_bytes(bytes(v), "little")
             bint = int.from_bytes(bucketed, "little")
             gained = (bint & vint)
             if gained == 0:
                 return 0
             vint &= ~bint
-            ctypes.memmove(self.virgin, vint.to_bytes(MAP_SIZE, "little"), MAP_SIZE)
+            ctypes.memmove(v, vint.to_bytes(MAP_SIZE, "little"), MAP_SIZE)
         return gained.bit_count()
 
     def state_novel(self, hs):
@@ -556,9 +570,16 @@ class Shared:
                     new.add(h)
         return new
 
-    def edges_seen(self):
-        """Edge positions with at least one bucket bit retired."""
-        return MAP_SIZE - bytes(self.virgin).count(0xff)
+    def edges_seen(self, map_id=0):
+        """Edge positions with at least one bucket bit retired in map `map_id`."""
+        return MAP_SIZE - bytes(self.virgins[map_id]).count(0xff)
+
+    def edges_by_map(self):
+        return {self.map_names[i] or "default": self.edges_seen(i)
+                for i in range(self.n_maps)}
+
+    def total_edges_seen(self):
+        return sum(self.edges_seen(i) for i in range(self.n_maps))
 
     def bump(self, **kw):
         with self.clock:
@@ -602,56 +623,84 @@ def build_fingerprint(spec, mock=False):
     return h.hexdigest()[:24]
 
 
-def save_virgin(out, shared, fp):
-    """Persist shared.virgin (and shared.states) keyed to build fingerprint `fp`."""
+def save_virgin(out, shared, fp, map_id=0, map_name=None, save_states=True, install_fp=None):
+    """Persist shared.virgins[map_id] (and optionally shared.states) keyed to
+    build fingerprint `fp`."""
     if not fp:
         return
     try:
-        vpath = os.path.join(out, VIRGIN_FILE)
+        vpath, mpath = buildmix.virgin_paths(out, map_name)
         vtmp = vpath + ".tmp"
+        vbuf = shared.virgins[map_id] if hasattr(shared, "virgins") else shared.virgin
         with open(vtmp, "wb") as f:
-            f.write(bytes(shared.virgin))
+            f.write(bytes(vbuf))
         os.replace(vtmp, vpath)
-        sdata = bytes(shared.states)
-        if any(sdata):
-            spath = os.path.join(out, STATES_FILE)
-            stmp = spath + ".tmp"
-            with open(stmp, "wb") as f:
-                f.write(sdata)
-            os.replace(stmp, spath)
-        atomic_json(os.path.join(out, VIRGIN_META), {
+        if save_states:
+            sdata = bytes(shared.states)
+            if any(sdata):
+                spath = os.path.join(out, STATES_FILE)
+                stmp = spath + ".tmp"
+                with open(stmp, "wb") as f:
+                    f.write(sdata)
+                os.replace(stmp, spath)
+        meta = {
             "fingerprint": fp, "map_size": MAP_SIZE,
-            "edges": shared.edges_seen(), "ts": time.time(),
-        }, indent=2)
+            "edges": shared.edges_seen(map_id) if hasattr(shared, "virgins") else shared.edges_seen(),
+            "ts": time.time(),
+        }
+        if map_name:
+            meta["name"] = map_name
+        if install_fp:
+            meta["install_fingerprint"] = install_fp
+        atomic_json(mpath, meta, indent=2)
     except OSError:
         pass
 
 
-def load_virgin(out, shared, fp):
-    """Load persisted virgin (and states) bitmap if it matches `fp` and MAP_SIZE."""
-    if not fp:
-        return False
-    mpath = os.path.join(out, VIRGIN_META)
-    vpath = os.path.join(out, VIRGIN_FILE)
-    try:
-        meta = json.load(open(mpath))
-        if meta.get("fingerprint") != fp or meta.get("map_size") != MAP_SIZE:
-            return False
-        data = open(vpath, "rb").read()
-        if len(data) != MAP_SIZE:
-            return False
-    except (OSError, ValueError):
-        return False
-    with shared.vlock:
-        ctypes.memmove(shared.virgin, data, MAP_SIZE)
+def load_states_bin(out, shared):
+    """Load persisted states.bin into shared.states if present."""
     spath = os.path.join(out, STATES_FILE)
     try:
         sdata = open(spath, "rb").read()
         if len(sdata) == STATE_BITS // 8:
             with shared.slock:
                 ctypes.memmove(shared.states, sdata, len(sdata))
+            return True
     except OSError:
         pass
+    return False
+
+
+def load_virgin(out, shared, fp, map_id=0, map_name=None, load_states=True):
+    """Load persisted virgin (and optionally states) bitmap if it matches `fp`
+    and MAP_SIZE. For named maps, falls back to legacy virgin.bin when its
+    fingerprint matches `fp`."""
+    if not fp:
+        return False
+    candidates = [buildmix.virgin_paths(out, map_name)]
+    if map_name:
+        candidates.append(buildmix.virgin_paths(out, None))
+    data = None
+    for vpath, mpath in candidates:
+        try:
+            meta = json.load(open(mpath))
+            if meta.get("fingerprint") != fp or meta.get("map_size") != MAP_SIZE:
+                continue
+            raw = open(vpath, "rb").read()
+            if len(raw) != MAP_SIZE:
+                continue
+            data = raw
+            break
+        except (OSError, ValueError):
+            continue
+    if data is None:
+        return False
+    vbuf = shared.virgins[map_id] if hasattr(shared, "virgins") else shared.virgin
+    vlock = shared.vlocks[map_id] if hasattr(shared, "vlocks") else shared.vlock
+    with vlock:
+        ctypes.memmove(vbuf, data, MAP_SIZE)
+    if load_states:
+        load_states_bin(out, shared)
     return True
 
 
@@ -661,9 +710,14 @@ class Worker:
                  config_variants=False, state_checks=None, exit_reports=False,
                  x11_spec=None, ndebug_spec=None, primers=None, skip_prime=False,
                  state_feedback=True, lsan=False, txn_timeout=None, max_wait_ms=None,
-                 nogesture=False):
+                 nogesture=False, build_name=None, worker_spec=None, map_id=0,
+                 write_seed_copies=True):
         self.wid = wid
         self.nogesture = bool(nogesture)   # --nogesture-workers: no gesture bindings
+        self.build_name = build_name       # --build-mix slot name (e.g. "giga", "master")
+        self.worker_spec = worker_spec     # --build-mix per-worker TargetSpec
+        self.map_id = 0 if map_id is None else int(map_id)
+        self.write_seed_copies = bool(write_seed_copies)
         # (wid, has X11) of the workers that prime the corpus from the
         # seeds, which they split; None: worker 0 primes them all
         self.primers = primers
@@ -726,7 +780,12 @@ class Worker:
         self.vrng = random.Random("variants:%d:%d" % (getattr(self, "rng_seed", 0), self.wid))
         self.ubsan_dir = os.path.join(self.out, "ubsan")
         self._ub_local_hits = {}       # site key -> hits not yet flushed
+        self._ub_local_build_hits = {} # (site key, build_label) -> hits not yet flushed
         self._ub_have = set()          # site keys already known/recorded
+        self.build_name = getattr(self, "build_name", None)
+        self.worker_spec = getattr(self, "worker_spec", None)
+        self.map_id = getattr(self, "map_id", 0)
+        self.write_seed_copies = getattr(self, "write_seed_copies", True)
         self.rq = ReqStats()
         self._rq_path = os.path.join(self.work, "reqstats.json")
         self._last_periodic = time.time()
@@ -763,6 +822,17 @@ class Worker:
         self._state_path = os.path.join(self.work, "cur.state")
         self._state_logged = 0
 
+    def _vbuf(self):
+        return self.sh.virgins[self.map_id] if hasattr(self.sh, "virgins") else self.sh.virgin
+
+    def _vlock(self):
+        return self.sh.vlocks[self.map_id] if hasattr(self.sh, "vlocks") else self.sh.vlock
+
+    def _misses_buf(self):
+        if hasattr(self.sh, "misses_maps"):
+            return self.sh.misses_maps[self.map_id]
+        return getattr(self.sh, "misses", None)
+
     def novel(self, bucketed):
         """Return new bucket bits as an int (0 if nothing new)."""
         if self._per_boot:
@@ -770,17 +840,21 @@ class Worker:
                 return 0
             nb = self._local_virgin.novelty(bucketed)
             return int.from_bytes(nb, "little") if nb else 0
+        if hasattr(self.sh, "virgins"):
+            return self.sh.virgin_novel(bucketed, map_id=self.map_id)
         return self.sh.virgin_novel(bucketed)
 
     def virgin_int(self):
         """The bits not seen yet, as an int (one read of the map)."""
         if self._per_boot:
             return self._local_virgin._vint if self._local_virgin else 0
-        return int.from_bytes(bytes(self.sh.virgin), "little")
+        return int.from_bytes(bytes(self._vbuf()), "little")
 
     def commit_cov(self, bucketed):
         if self._per_boot:
             return self._local_virgin.commit(bucketed) if self._local_virgin else 0
+        if hasattr(self.sh, "virgins"):
+            return self.sh.commit(bucketed, map_id=self.map_id)
         return self.sh.commit(bucketed)
 
     def flaky_retire(self, bits):
@@ -789,27 +863,40 @@ class Worker:
         missed FLAKY_MISSES times, as an int, for the caller to retire."""
         if not bits:
             return 0
-        m = None if self._per_boot else getattr(self.sh, "misses", None)
+        stride = getattr(self.sh, "_misses_stride", 8)
+        m = None if self._per_boot else self._misses_buf()
         if m is None:
-            if self._local_misses is None:
-                self._local_misses = bytearray(MAP_SIZE * 8)
+            stride = 1 if FLAKY_COUNT_MISSES <= 1 else 8
+            if self._local_misses is None or len(self._local_misses) != MAP_SIZE * stride:
+                self._local_misses = bytearray(MAP_SIZE * stride)
             m = self._local_misses
+        elif len(m) == MAP_SIZE:
+            stride = 1
         b = bits.to_bytes(MAP_SIZE, "little")
         out = bytearray(MAP_SIZE)
-        with self.sh.vlock:
+        with self._vlock():
             for mo in re.finditer(rb"[^\x00]", b):
                 i = mo.start()
                 v = b[i]
-                while v:
-                    low = v & -v
-                    v ^= low
-                    bit = low.bit_length() - 1
-                    k = i * 8 + bit
-                    n = m[k] + 1
-                    m[k] = min(n, 255)
-                    limit = FLAKY_MISSES if bit == 0 else FLAKY_COUNT_MISSES
-                    if n >= limit:
-                        out[i] |= low
+                if stride == 1:
+                    if v & 0xfe:
+                        out[i] |= v & 0xfe
+                    if v & 1:
+                        n = m[i] + 1
+                        m[i] = min(n, 255)
+                        if n >= FLAKY_MISSES:
+                            out[i] |= 1
+                else:
+                    while v:
+                        low = v & -v
+                        v ^= low
+                        bit = low.bit_length() - 1
+                        k = i * 8 + bit
+                        n = m[k] + 1
+                        m[k] = min(n, 255)
+                        limit = FLAKY_MISSES if bit == 0 else FLAKY_COUNT_MISSES
+                        if n >= limit:
+                            out[i] |= low
         return int.from_bytes(out, "little")
 
     def novel_states(self, hs):
@@ -869,11 +956,16 @@ class Worker:
             self.sh.bump(**self._local)
             self._local = {}
         self._last_flush = time.time()
-        if self._ub_local_hits:
+        if self._ub_local_hits or self._ub_local_build_hits:
             with self.sh.vlock:
                 for k, v in self._ub_local_hits.items():
                     self.sh.ubsan_hits[k] = self.sh.ubsan_hits.get(k, 0) + v
+                ubh = getattr(self.sh, "ubsan_build_hits", None)
+                if ubh is not None:
+                    for bk, v in self._ub_local_build_hits.items():
+                        ubh[bk] = ubh.get(bk, 0) + v
             self._ub_local_hits = {}
+            self._ub_local_build_hits = {}
         if force_periodic or time.time() - self._last_periodic > PERIODIC_S:
             self._last_periodic = time.time()
             if self.rq.dirty:
@@ -891,7 +983,9 @@ class Worker:
 
     def record_ubsan(self, prog, site):
         k = site["key"]
+        bl = self.build_label()
         self._ub_local_hits[k] = self._ub_local_hits.get(k, 0) + 1
+        self._ub_local_build_hits[(k, bl)] = self._ub_local_build_hits.get((k, bl), 0) + 1
         self._local["ubsan_reports"] = self._local.get("ubsan_reports", 0) + 1
         if k in self._ub_have:
             return
@@ -914,15 +1008,19 @@ class Worker:
         self._write_programs(d, orig_progs, sub="orig")
         with open(os.path.join(d, "program.wlfz"), "w") as f:
             f.write(prog.serialize())
-        atomic_json(os.path.join(d, "site.json"), {
+        meta = {
             "key": k, "loc": site.get("loc"), "type": site.get("type"),
             "summary": site.get("summary"), "stack_sig": site.get("stack_sig"),
             "first_seen_ts": time.time(), "hits": 1, "build": self.build,
             "target_spec": json.loads(self.spec().to_json()), "variant": self.variant,
             "worker": self.wid, "history_len": len(self.history),
-            "orig_programs": ["orig/%03d.wlfz" % i for i in range(len(orig_progs))]}, indent=2)
+            "orig_programs": ["orig/%03d.wlfz" % i for i in range(len(orig_progs))]}
+        if self.build_name:
+            meta["build_name"] = self.build_name
+            meta["build_label"] = bl
+        atomic_json(os.path.join(d, "site.json"), meta, indent=2)
         with open(os.path.join(d, "report.txt"), "w") as f:
-            f.write(site.get("report", ""))
+            f.write(("build: %s\n" % bl if self.build_name else "") + site.get("report", ""))
         self._write_variant(d, self.variant)
 
     # --- corpus access (file paths; only new files are added, oldest first)
@@ -1020,10 +1118,15 @@ class Worker:
 
     def build_label(self):
         """This worker's build for execs_by_build and hits_by_build: the
-        build name, plus +RENDERER when instances do not run the default
-        renderer (GPU and pixman findings stay apart)."""
+        build name (prefixed with the --build-mix slot name when set),
+        plus +RENDERER when instances do not run the default renderer
+        (GPU and pixman findings stay apart)."""
         r = current_spec().renderer
-        return str(self.build) + ("+" + r if r else "")
+        base = ("%s:%s" % (self.build_name, self.build)) if self.build_name else str(self.build)
+        return base + ("+" + r if r else "")
+
+    def _build_metric_key(self):
+        return self.build_name or self.build_label()
 
     def _no_gesture(self, variant):
         """`variant` without gesture bindings, when the target can."""
@@ -1042,6 +1145,9 @@ class Worker:
             pass
 
     def boot(self, calibrate=True, detect_leaks=False):
+        t0 = time.monotonic()
+        reason = getattr(self, "_boot_reason", "periodic")
+        self._boot_reason = "periodic"
         if self.bk is not None:
             # a fuzzing instance stopped on a restart: did it crash or leak
             # while exiting? (re-run instances are checked by reproduces)
@@ -1088,6 +1194,17 @@ class Worker:
         # must match exactly what run.sh does (a plain cold boot).
         if calibrate and self.coverage:
             self._calibrate()
+        if calibrate:
+            ms = max(0, int((time.monotonic() - t0) * 1000))
+            bk_key = self._build_metric_key()
+            inc = {"reboots_b:" + bk_key: 1, "reboot_ms_b:" + bk_key: ms}
+            if reason in ("crash", "known_crash"):
+                inc["crash_reboots_b:" + bk_key] = 1
+                inc["crash_reboot_ms_b:" + bk_key] = ms
+            if reason == "known_crash":
+                inc["known_crash_reboots_b:" + bk_key] = 1
+                inc["known_crash_reboot_ms_b:" + bk_key] = ms
+            self.bump(**inc)
         if self._per_boot:
             import cov as _cov
             self._local_virgin = _cov.Virgin()
@@ -1181,7 +1298,8 @@ class Worker:
         rc, results = self.bk.run_client([path], res_path, timeout=8,
                                          on_checkpoint=self._checkpoint
                                          if self.state_checks else None, env=env)
-        self.bump(**{"execs_build:" + self.build_label(): 1})
+        self.bump(**{"execs_build:" + self.build_label(): 1,
+                     "execs_b:" + self._build_metric_key(): 1})
         if rc < 0:
             self.bump(client_crashes=1)
         elif rc == 3:
@@ -1256,12 +1374,19 @@ class Worker:
                        max_wait_ms=max_wait_ms())
 
     def _apply_spec(self):
-        """Switch this process to its --x11-workers, --ndebug-workers,
-        --fast-txn-workers or wait-budget settings (the parent built the
-        Worker under the main spec)."""
-        if (self.x11_spec is None and self.ndebug_spec is None
-                and self.txn_timeout is None and self.max_wait_ms is None):
+        """Switch this process to its --build-mix, --x11-workers,
+        --ndebug-workers, --fast-txn-workers or wait-budget settings (the
+        parent built the Worker under the main spec)."""
+        if (self.worker_spec is None and self.x11_spec is None
+                and self.ndebug_spec is None and self.txn_timeout is None
+                and self.max_wait_ms is None):
             return
+        if self.worker_spec is not None:
+            set_spec(self.worker_spec)
+            self.build = self.worker_spec.build
+            self.variant = self.worker_spec.variant
+            if self.nogesture:
+                self.variant = self._no_gesture(self.variant)
         if self.x11_spec is not None:
             # this process only: its instances, findings (repro.json,
             # run.sh) and mutator use the X11 build
@@ -1290,6 +1415,7 @@ class Worker:
         signal.signal(signal.SIGTERM, lambda *a: self.sh.stop.set())
         self._apply_spec()
         try:
+            self._boot_reason = "init"
             self.boot()
             self._seed_progs = self._load_seeds()
             if not self._seed_progs:
@@ -1368,6 +1494,10 @@ class Worker:
                 self.boot()
         if self.my_seeds():
             self.bump(prime_ms=int((time.time() - t0) * 1000))
+        if not self.write_seed_copies and isinstance(self._seed_progs, LazyPrograms):
+            for p in self._seed_progs.paths:
+                self._corpus.append(p)
+            self._seed_progs = None
 
     def consider_seed(self, prog, i):
         self.cases_since_start += 1
@@ -1375,7 +1505,8 @@ class Worker:
         self.history.append(prog)
         self.bump(execs=1)
         if status or state in ("hang", "dead") or rc == 5:
-            self.handle_finding(prog, rc, state, status)
+            kind = self.handle_finding(prog, rc, state, status)
+            self._boot_reason = "known_crash" if kind == "known" else "crash"
             self.boot()
             return   # a crashing/hanging seed is a finding, not corpus
         if bucketed is not None:
@@ -1388,7 +1519,8 @@ class Worker:
             self.commit_states(self.last_states)
         # seeds are always kept, regardless of coverage novelty, with the
         # variant (if any) of the instance that found them
-        self.save_corpus(prog, "seed%d" % i, found=False)
+        if self.write_seed_copies:
+            self.save_corpus(prog, "seed%d" % i, found=False)
 
     def _loop(self):
         while not self.sh.stop.is_set() and time.time() < self.run_until:
@@ -1432,7 +1564,8 @@ class Worker:
                 status = status or {"kind": "signal", "stack_sig": "",
                                     "summary": "compositor died (no status)", "report": "",
                                     "log_tail": ""}
-            self.handle_finding(prog, rc, state, status)
+            kind = self.handle_finding(prog, rc, state, status)
+            self._boot_reason = "known_crash" if kind == "known" else "crash"
             self.boot()
             return
         if rc == 2 or rc < 0 or rc in (3, 4):
@@ -1493,7 +1626,8 @@ class Worker:
                 status = {"kind": "signal", "stack_sig": "",
                           "summary": "compositor died on reexec (no status)",
                           "report": "", "log_tail": ""}
-            self.handle_finding(prog, rc, state, status)
+            kind = self.handle_finding(prog, rc, state, status)
+            self._boot_reason = "known_crash" if kind == "known" else "crash"
             self.boot()
             return
         repro_new = 0
@@ -1538,13 +1672,15 @@ class Worker:
             bh[k] = bh.get(k, 0) + 1
 
     def handle_finding(self, prog, rc, state, status):
+        self._last_finding_known = False
         is_hang = (state == "hang") or (rc == 5) or (status and status.get("kind") == "hang")
         if is_hang and not (status and status.get("kind") not in ("hang", None)):
             self.record_hang(prog, status)
-            return
+            return "known" if self._last_finding_known else "new"
         if not status:
-            return
+            return None
         self.record_crash(prog, status)
+        return "known" if self._last_finding_known else "new"
 
     def record_hang(self, prog, status=None):
         """A hang is bucketed by where the compositor is stuck: its status
@@ -1569,6 +1705,7 @@ class Worker:
             self.count_build_hit(key, "hang")
             st = self.sh.seen_sigs.get(key)
             if st == "confirmed":
+                self._last_finding_known = True
                 return
             attempts = (st or 0)
             if attempts >= 3:
@@ -1581,6 +1718,7 @@ class Worker:
         history = list(self.history)
         status = status or {}
         spec = self.spec()      # the variant the hang happened on
+        bl = self.build_label()
 
         def write_meta(progs, confirmed, confirm_status=None):
             with bucket_lock(d):
@@ -1597,6 +1735,9 @@ class Worker:
                          "summary": status.get("summary") or
                          "client timed out; compositor still answering",
                          "hang": status.get("hang")}
+                if self.build_name:
+                    repro["build_name"] = self.build_name
+                    repro["build_label"] = bl
                 if confirm_status is not None:
                     repro["confirm_stack_sig"] = confirm_status.get("stack_sig")
                 if spec.txn_timeout is not None:
@@ -1613,11 +1754,12 @@ class Worker:
                 elif os.path.exists(hs):
                     os.remove(hs)       # an earlier write's
                 hang = status.get("hang") or {}
+                bline = ("build: %s\n" % bl) if self.build_name else ""
                 with open(os.path.join(d, "report.txt"), "w") as f:
-                    f.write("stack_sig: %s\nkind: hang\nconfirmed: %s\nhang type: %s  "
+                    f.write("stack_sig: %s\n%skind: hang\nconfirmed: %s\nhang type: %s  "
                             "cpu: %s  samples: %s  source: %s\n\n--- hot path ---\n%s\n"
                             "\n--- stacks ---\n%s\n\n%s\n--- log tail ---\n%s\n" % (
-                                sig or "(none: bucketed by program %s)" % psha, confirmed,
+                                sig or "(none: bucketed by program %s)" % psha, bline, confirmed,
                                 hang.get("type"), hang.get("cpu"), hang.get("samples"),
                                 hang.get("source"), "\n".join(hang.get("frames") or []),
                                 stacks, status.get("report", ""), status.get("log_tail", "")))
@@ -1701,6 +1843,7 @@ class Worker:
         os.makedirs(self.crash_dir, exist_ok=True)
         d = os.path.join(self.crash_dir, sig_hash)
         spec = self.spec()
+        bl = self.build_label()
         summary = "at boot: %s" % st.get("summary", "crash")
         with bucket_lock(d):
             repro = {
@@ -1712,16 +1855,20 @@ class Worker:
                 "ubsan_nonfatal": bool(self.ubsan_nonfatal),
                 "exit_code": st.get("exit_code"), "signal": st.get("signal"),
             }
+            if self.build_name:
+                repro["build_name"] = self.build_name
+                repro["build_label"] = bl
             if spec.txn_timeout is not None:
                 repro["txn_timeout"] = spec.txn_timeout
             if spec.renderer is not None:
                 repro["renderer"] = spec.renderer
             with open(os.path.join(d, "repro.json"), "w") as f:
                 json.dump(repro, f, indent=2)
+            bline = ("build: %s\n" % bl) if self.build_name else ""
             with open(os.path.join(d, "report.txt"), "w") as f:
-                f.write("stack_sig: %s\nkind: boot\nconfirmed: True minimized: False\n\n%s\n"
+                f.write("stack_sig: %s\n%skind: boot\nconfirmed: True minimized: False\n\n%s\n"
                         "\n--- log tail ---\n%s\n" % (
-                            sig, st.get("report", ""), st.get("log_tail", "") or exc.log_tail))
+                            sig, bline, st.get("report", ""), st.get("log_tail", "") or exc.log_tail))
             if exc.config:
                 with open(os.path.join(d, "config"), "w") as f:
                     f.write(exc.config)
@@ -1774,6 +1921,7 @@ class Worker:
             self.count_build_hit(sig_hash, kind)
             st = self.sh.seen_sigs.get(sig_hash)
             if st == "confirmed":
+                self._last_finding_known = True
                 return
             attempts = (st or 0)
             do_confirm = attempts < 3
@@ -1796,6 +1944,7 @@ class Worker:
         orig = history or [prog]
         orig_names = ["orig/%03d.wlfz" % i for i in range(len(orig))]
         spec = self.spec()      # the variant the crash happened on
+        bl = self.build_label()
 
         def write_meta(progs, confirmed, minimized=False):
             with bucket_lock(d):
@@ -1814,6 +1963,9 @@ class Worker:
                     "state_checkpoints": bool(self.replay_env),
                     "exit_code": status.get("exit_code"), "signal": status.get("signal"),
                 }
+                if self.build_name:
+                    repro["build_name"] = self.build_name
+                    repro["build_label"] = bl
                 if kind == "state":
                     repro["state_checks"] = self.state_checks or "all"
                 if spec.txn_timeout is not None:
@@ -1827,10 +1979,11 @@ class Worker:
                         repro[uk] = status[uk]
                 with open(os.path.join(d, "repro.json"), "w") as f:
                     json.dump(repro, f, indent=2)
+                bline = ("build: %s\n" % bl) if self.build_name else ""
                 with open(os.path.join(d, "report.txt"), "w") as f:
-                    f.write("stack_sig: %s\nkind: %s\nconfirmed: %s minimized: %s\n\n%s\n"
+                    f.write("stack_sig: %s\n%skind: %s\nconfirmed: %s minimized: %s\n\n%s\n"
                             "\n--- log tail ---\n%s\n" % (
-                                sig, status.get("kind"), confirmed, minimized,
+                                sig, bline, status.get("kind"), confirmed, minimized,
                                 status.get("report", ""), status.get("log_tail", "")))
                 self._write_run_sh(d, len(progs), spec, kind=kind)
                 self._write_variant(d, spec.variant)
@@ -2069,67 +2222,162 @@ def cmd_run(args):
         sys.stderr.write("[engine] --config-variant-workers needs --config-variants "
                          "and 0..%d\n" % workers)
         sys.exit(2)
-    xspec = None
-    if args.x11_workers:
-        xspec = x11_spec(current_spec())
-        if xspec is None or x11_enabled() or not (0 < args.x11_workers <= workers):
-            sys.stderr.write("[engine] --x11-workers needs 0..%d, a build without an X server, "
-                             "and its X11 build installed with the same coverage layout "
-                             "(target x11_build)\n" % workers)
-            sys.exit(2)
-    # --ndebug-workers: the N workers before the --config-variant-workers
-    # ones (after the X11 ones; never worker 0, which primes the corpus)
-    nspec, nd_lo, nd_hi = None, workers, workers
-    if args.ndebug_workers:
-        nspec = ndebug_spec(current_spec())
-        nd_hi = workers - (args.config_variant_workers or 0)
-        nd_lo = nd_hi - args.ndebug_workers
-        if nspec is None or args.ndebug_workers < 0 or nd_lo < max(1, args.x11_workers or 0):
-            sys.stderr.write("[engine] --ndebug-workers needs the target's NDEBUG build "
-                             "installed (target ndebug_build) and room next to worker 0, "
-                             "--x11-workers and --config-variant-workers (%d workers)\n"
-                             % workers)
-            sys.exit(2)
-        sys.stderr.write("[engine] workers %d..%d: %s (no coverage, corpus read-only)\n"
-                         % (nd_lo, nd_hi - 1, nspec.build))
-    if args.config_variants:
-        if current_spec().variant:
-            sys.stderr.write("[engine] --config-variants and --variant exclude each other\n")
-            sys.exit(2)
-        if not current_spec().has_variants():
-            sys.stderr.write("[engine] target %r has no instance variants "
-                             "(instance_variant)\n" % current_spec().target)
-            sys.exit(2)
-    fast_txn_wids = set()
-    if args.fast_txn_workers:
-        if not (0 < args.fast_txn_workers <= workers):
-            sys.stderr.write("[engine] --fast-txn-workers needs 1..%d\n" % workers)
-            sys.exit(2)
-        if args.fast_txn_ms <= 0:
-            sys.stderr.write("[engine] --fast-txn-ms must be > 0\n")
-            sys.exit(2)
-        if current_spec().txn_timeout is not None:
-            sys.stderr.write("[engine] --fast-txn-workers and --txn-timeout exclude each other\n")
-            sys.exit(2)
-        if not getattr(current_spec().module(), "HAS_TXN_TIMEOUT", False):
-            sys.stderr.write("[engine] target %r does not support --fast-txn-workers\n"
-                             % current_spec().target)
-            sys.exit(2)
-        n_fast = args.fast_txn_workers
-        fast_txn_wids = {wid for wid in range(workers)
-                         if (wid * n_fast) // workers != ((wid + 1) * n_fast) // workers}
-    if args.max_wait_ms is not None and args.max_wait_ms < 0:
-        sys.stderr.write("[engine] --max-wait-ms must be >= 0\n")
+    if args.build_shares and not args.build_mix:
+        sys.stderr.write("[engine] --build-shares requires --build-mix\n")
         sys.exit(2)
-    shared = Shared(workers)
-    fp = build_fingerprint(current_spec(), mock=args.mock) if not args.no_cov else None
-    virgin_loaded = (not getattr(args, "reprime", False) and fp is not None
-                     and load_virgin(out, shared, fp))
-    args._virgin_fp = fp
-    args._virgin_loaded = virgin_loaded
-    if virgin_loaded:
-        sys.stderr.write("[engine] loaded persisted virgin map (%d edges, fp=%s); skipping seed priming\n"
-                         % (shared.edges_seen(), fp))
+    mix_slots = None
+    mix_plans = None
+    map_specs = None
+    if args.build_mix:
+        try:
+            mix_slots = buildmix.parse_build_mix(
+                args.build_mix, current_spec(), shares_spec=args.build_shares, mock=args.mock)
+        except ValueError as e:
+            sys.stderr.write("[engine] --build-mix: %s\n" % e)
+            sys.exit(2)
+        if args.config_variants:
+            if current_spec().variant:
+                sys.stderr.write("[engine] --config-variants and --variant exclude each other\n")
+                sys.exit(2)
+            if not current_spec().has_variants():
+                sys.stderr.write("[engine] target %r has no instance variants "
+                                 "(instance_variant)\n" % current_spec().target)
+                sys.exit(2)
+        if args.fast_txn_workers:
+            if not (0 < args.fast_txn_workers <= workers):
+                sys.stderr.write("[engine] --fast-txn-workers needs 1..%d\n" % workers)
+                sys.exit(2)
+            if args.fast_txn_ms <= 0:
+                sys.stderr.write("[engine] --fast-txn-ms must be > 0\n")
+                sys.exit(2)
+            if current_spec().txn_timeout is not None:
+                sys.stderr.write("[engine] --fast-txn-workers and --txn-timeout exclude each other\n")
+                sys.exit(2)
+            if not getattr(current_spec().module(), "HAS_TXN_TIMEOUT", False):
+                sys.stderr.write("[engine] target %r does not support --fast-txn-workers\n"
+                                 % current_spec().target)
+                sys.exit(2)
+        if args.nogesture_workers and (args.nogesture_workers < 0
+                                       or not hasattr(current_spec().module(), "no_gesture_variant")):
+            sys.stderr.write("[engine] --nogesture-workers needs a target with config variants "
+                             "(no_gesture_variant) and N >= 0\n")
+            sys.exit(2)
+        if args.max_wait_ms is not None and args.max_wait_ms < 0:
+            sys.stderr.write("[engine] --max-wait-ms must be >= 0\n")
+            sys.exit(2)
+        try:
+            mix_plans, map_specs = buildmix.plan_workers(
+                mix_slots, workers,
+                x11_workers=args.x11_workers,
+                ndebug_workers=args.ndebug_workers,
+                config_variants=args.config_variants,
+                config_variant_workers=args.config_variant_workers,
+                nogesture_workers=args.nogesture_workers,
+                fast_txn_workers=args.fast_txn_workers,
+                fast_txn_ms=args.fast_txn_ms,
+                max_wait_ms=args.max_wait_ms,
+                state_feedback=args.state_feedback,
+                state_feedback_workers=args.state_feedback_workers,
+                lsan_worker=args.lsan_worker,
+                no_cov=args.no_cov,
+                mock=args.mock,
+                fingerprint_fn=build_fingerprint,
+            )
+        except ValueError as e:
+            sys.stderr.write("[engine] --build-mix: %s\n" % e)
+            sys.exit(2)
+        shared = Shared(workers, n_maps=max(1, len(map_specs)),
+                        map_names=[m["name"] for m in map_specs] or [None])
+        load_states_bin(out, shared)
+        for ms in map_specs:
+            loaded = (not getattr(args, "reprime", False) and ms["fp"] is not None
+                      and load_virgin(out, shared, ms["fp"], map_id=ms["id"],
+                                      map_name=ms["name"], load_states=False))
+            ms["virgin_loaded"] = loaded
+            if loaded:
+                sys.stderr.write("[engine] build-mix map %s: loaded persisted virgin map "
+                                 "(%d edges, fp=%s); skipping seed priming\n"
+                                 % (ms["name"], shared.edges_seen(ms["id"]), ms["fp"]))
+        for slot in mix_slots:
+            sw = [p for p in mix_plans if p["build_name"] == slot.name]
+            sys.stderr.write("[engine] build-mix %s (%s): %d workers (x11=%d, ndebug=%d, "
+                             "variants=%d, share=%.2f)\n" % (
+                                 slot.name, slot.build, len(sw),
+                                 sum(1 for p in sw if p["is_x11"]),
+                                 sum(1 for p in sw if p["is_ndebug"]),
+                                 sum(1 for p in sw if p["is_variant"]),
+                                 slot.weight))
+        args._build_mix_slots = mix_slots
+        args._build_mix_plans = mix_plans
+        args._map_specs = map_specs
+        args._virgin_fp = map_specs[0]["fp"] if map_specs else None
+        args._virgin_loaded = bool(map_specs) and all(m["virgin_loaded"] for m in map_specs)
+    else:
+        xspec = None
+        if args.x11_workers:
+            xspec = x11_spec(current_spec())
+            if xspec is None or x11_enabled() or not (0 < args.x11_workers <= workers):
+                sys.stderr.write("[engine] --x11-workers needs 0..%d, a build without an X server, "
+                                 "and its X11 build installed with the same coverage layout "
+                                 "(target x11_build)\n" % workers)
+                sys.exit(2)
+        # --ndebug-workers: the N workers before the --config-variant-workers
+        # ones (after the X11 ones; never worker 0, which primes the corpus)
+        nspec, nd_lo, nd_hi = None, workers, workers
+        if args.ndebug_workers:
+            nspec = ndebug_spec(current_spec())
+            nd_hi = workers - (args.config_variant_workers or 0)
+            nd_lo = nd_hi - args.ndebug_workers
+            if nspec is None or args.ndebug_workers < 0 or nd_lo < max(1, args.x11_workers or 0):
+                sys.stderr.write("[engine] --ndebug-workers needs the target's NDEBUG build "
+                                 "installed (target ndebug_build) and room next to worker 0, "
+                                 "--x11-workers and --config-variant-workers (%d workers)\n"
+                                 % workers)
+                sys.exit(2)
+            sys.stderr.write("[engine] workers %d..%d: %s (no coverage, corpus read-only)\n"
+                             % (nd_lo, nd_hi - 1, nspec.build))
+        if args.config_variants:
+            if current_spec().variant:
+                sys.stderr.write("[engine] --config-variants and --variant exclude each other\n")
+                sys.exit(2)
+            if not current_spec().has_variants():
+                sys.stderr.write("[engine] target %r has no instance variants "
+                                 "(instance_variant)\n" % current_spec().target)
+                sys.exit(2)
+        fast_txn_wids = set()
+        if args.fast_txn_workers:
+            if not (0 < args.fast_txn_workers <= workers):
+                sys.stderr.write("[engine] --fast-txn-workers needs 1..%d\n" % workers)
+                sys.exit(2)
+            if args.fast_txn_ms <= 0:
+                sys.stderr.write("[engine] --fast-txn-ms must be > 0\n")
+                sys.exit(2)
+            if current_spec().txn_timeout is not None:
+                sys.stderr.write("[engine] --fast-txn-workers and --txn-timeout exclude each other\n")
+                sys.exit(2)
+            if not getattr(current_spec().module(), "HAS_TXN_TIMEOUT", False):
+                sys.stderr.write("[engine] target %r does not support --fast-txn-workers\n"
+                                 % current_spec().target)
+                sys.exit(2)
+            n_fast = args.fast_txn_workers
+            fast_txn_wids = {wid for wid in range(workers)
+                             if (wid * n_fast) // workers != ((wid + 1) * n_fast) // workers}
+        if args.max_wait_ms is not None and args.max_wait_ms < 0:
+            sys.stderr.write("[engine] --max-wait-ms must be >= 0\n")
+            sys.exit(2)
+        shared = Shared(workers)
+        fp = build_fingerprint(current_spec(), mock=args.mock) if not args.no_cov else None
+        virgin_loaded = (not getattr(args, "reprime", False) and fp is not None
+                         and load_virgin(out, shared, fp))
+        map_specs = [{"id": 0, "name": None, "slot": None, "spec": current_spec(),
+                      "fp": fp, "install_fp": buildmix.install_fp_for(current_spec(), mock=args.mock),
+                      "virgin_loaded": virgin_loaded}] if not args.no_cov else []
+        args._map_specs = map_specs
+        args._virgin_fp = fp
+        args._virgin_loaded = virgin_loaded
+        if virgin_loaded:
+            sys.stderr.write("[engine] loaded persisted virgin map (%d edges, fp=%s); skipping seed priming\n"
+                             % (shared.edges_seen(), fp))
     # --known: count these buckets/sites but never re-confirm/minimize them.
     # Also preload confirmed buckets already in <out>/{crashes,hangs,state}
     # when resuming into an existing out dir (just as ubsan/ is preloaded),
@@ -2157,6 +2405,7 @@ def cmd_run(args):
     # resuming into an existing out dir: per-build hits add up across runs
     # (a release-only trip is rare; one run's counts would hide it)
     load_hits_by_build(shared, out)
+    load_ubsan_build_hits(shared, out)
     args._known_n = len(kc)
     sys.stderr.write("[engine] rng_seed=%d known: %d crash buckets, %d ubsan sites%s "
                      "ubsan_nonfatal=%s config_variants=%s state_feedback=%s\n" % (
@@ -2166,58 +2415,108 @@ def cmd_run(args):
                          args.config_variants or current_spec().variant or False,
                          args.state_feedback))
     run_until = time.time() + args.duration
-    # the workers that may save to the corpus (NDEBUG workers only read it)
-    # prime it, each from a share of the seeds, on the default config
-    # (--config-variant-workers only when all of them are)
-    nv = workers - args.config_variant_workers if args.config_variants and \
-        args.config_variant_workers is not None else workers
-    primers = [(wid, wid < (args.x11_workers or 0)) for wid in range(workers)
-               if not nd_lo <= wid < nd_hi and (wid < nv or nv == 0)]
-
-    # --nogesture-workers N: the first N odd workers (never worker 0) run
-    # without gesture bindings
-    ng_wids = set(range(1, workers, 2)[:args.nogesture_workers or 0])
-    if args.nogesture_workers and (args.nogesture_workers < 0
-                                   or not hasattr(current_spec().module(), "no_gesture_variant")):
-        sys.stderr.write("[engine] --nogesture-workers needs a target with config variants "
-                         "(no_gesture_variant) and N >= 0\n")
-        sys.exit(2)
-    sf_workers = None
-    if args.state_feedback != "off" and args.state_feedback_workers is not None:
-        cov_wids = [wid for wid in range(workers) if not (nd_lo <= wid < nd_hi)]
-        sf_workers = set(cov_wids[:args.state_feedback_workers])
-    lsan_wid = None
-    if args.lsan_worker:
-        non_nd = [wid for wid in range(workers) if not (nd_lo <= wid < nd_hi)]
-        lsan_wid = non_nd[-1] if non_nd else 0
     procs = []
-    for wid in range(workers):
-        w_txn = args.fast_txn_ms if wid in fast_txn_wids else None
-        eff_txn = w_txn if w_txn is not None else current_spec().txn_timeout
-        if args.max_wait_ms is not None:
-            w_max_wait = args.max_wait_ms
-        elif eff_txn is not None:
-            w_max_wait = min(Mutator.MAX_WAIT_MS, max(120, eff_txn * 3))
-        else:
-            w_max_wait = None
-        w = Worker(wid, args.build, out, shared, args.seeds, not args.no_cov,
-                   args.restart_n, args.last_k, args.mock, run_until,
-                   rng_seed=args.rng_seed, ubsan_nonfatal=args.ubsan_nonfatal,
-                   config_variants=args.config_variants and (
-                       args.config_variant_workers is None
-                       or wid >= workers - args.config_variant_workers),
-                   x11_spec=xspec if wid < (args.x11_workers or 0) else None,
-                   ndebug_spec=nspec if nd_lo <= wid < nd_hi else None,
-                   state_checks=None if args.state_checks == "none" else args.state_checks,
-                   exit_reports=args.exit_reports, primers=primers,
-                   skip_prime=virgin_loaded,
-                   state_feedback=(sf_workers is None or wid in sf_workers),
-                   lsan=(wid == lsan_wid),
-                   txn_timeout=w_txn, max_wait_ms=w_max_wait,
-                   nogesture=wid in ng_wids)
-        p = mp.Process(target=w.run, name="w%d" % wid)
-        p.start()
-        procs.append(p)
+    if mix_plans is not None:
+        any_loaded = any(m.get("virgin_loaded") for m in map_specs)
+        seed_writer_mid = None
+        if not any_loaded:
+            for ms in map_specs:
+                if not ms.get("virgin_loaded"):
+                    seed_writer_mid = ms["id"]
+                    break
+        for pl in mix_plans:
+            wid = pl["wid"]
+            w_txn = pl["txn_timeout"]
+            eff_txn = w_txn if w_txn is not None else pl["spec"].txn_timeout
+            if args.max_wait_ms is not None:
+                w_max_wait = args.max_wait_ms
+            elif eff_txn is not None:
+                w_max_wait = min(Mutator.MAX_WAIT_MS, max(120, eff_txn * 3))
+            else:
+                w_max_wait = None
+            ms = map_specs[pl["map_id"]] if pl["map_id"] is not None else None
+            w_primers = ms["primers"] if ms is not None else []
+            w_skip_prime = True if ms is None else bool(ms.get("virgin_loaded"))
+            w_write_seeds = (ms is not None and ms["id"] == seed_writer_mid)
+            w = Worker(wid, pl["build"], out, shared, args.seeds, pl["coverage"],
+                       args.restart_n, args.last_k, args.mock, run_until,
+                       rng_seed=args.rng_seed, ubsan_nonfatal=args.ubsan_nonfatal,
+                       config_variants=pl["is_variant"],
+                       x11_spec=pl["spec"] if pl["is_x11"] else None,
+                       ndebug_spec=pl["spec"] if pl["is_ndebug"] else None,
+                       state_checks=None if args.state_checks == "none" else args.state_checks,
+                       exit_reports=args.exit_reports, primers=w_primers,
+                       skip_prime=w_skip_prime,
+                       state_feedback=pl["state_feedback"],
+                       lsan=pl["lsan"],
+                       txn_timeout=w_txn, max_wait_ms=w_max_wait,
+                       nogesture=pl["nogesture"],
+                       build_name=pl["build_name"],
+                       worker_spec=pl["spec"],
+                       map_id=pl["map_id"] or 0,
+                       write_seed_copies=w_write_seeds)
+            p = mp.Process(target=w.run, name="w%d-%s" % (wid, pl["build_name"]))
+            p.start()
+            procs.append(p)
+    else:
+        # the workers that may save to the corpus (NDEBUG workers only read it)
+        # prime it, each from a share of the seeds, on the default config
+        # (--config-variant-workers only when all of them are)
+        nv = workers - args.config_variant_workers if args.config_variants and \
+            args.config_variant_workers is not None else workers
+        primers = [(wid, wid < (args.x11_workers or 0)) for wid in range(workers)
+                   if not nd_lo <= wid < nd_hi and (wid < nv or nv == 0)]
+
+        # --nogesture-workers N: the first N odd workers (never worker 0) run
+        # without gesture bindings
+        ng_wids = set(range(1, workers, 2)[:args.nogesture_workers or 0])
+        if args.nogesture_workers and (args.nogesture_workers < 0
+                                       or not hasattr(current_spec().module(), "no_gesture_variant")):
+            sys.stderr.write("[engine] --nogesture-workers needs a target with config variants "
+                             "(no_gesture_variant) and N >= 0\n")
+            sys.exit(2)
+        sf_workers = None
+        if args.state_feedback != "off" and args.state_feedback_workers is not None:
+            cov_wids = [wid for wid in range(workers) if not (nd_lo <= wid < nd_hi)]
+            sf_workers = set(cov_wids[:args.state_feedback_workers])
+        lsan_wid = None
+        if args.lsan_worker:
+            non_nd = [wid for wid in range(workers) if not (nd_lo <= wid < nd_hi)]
+            lsan_wid = non_nd[-1] if non_nd else 0
+        for wid in range(workers):
+            w_txn = args.fast_txn_ms if wid in fast_txn_wids else None
+            eff_txn = w_txn if w_txn is not None else current_spec().txn_timeout
+            if args.max_wait_ms is not None:
+                w_max_wait = args.max_wait_ms
+            elif eff_txn is not None:
+                w_max_wait = min(Mutator.MAX_WAIT_MS, max(120, eff_txn * 3))
+            else:
+                w_max_wait = None
+            w = Worker(wid, args.build, out, shared, args.seeds, not args.no_cov,
+                       args.restart_n, args.last_k, args.mock, run_until,
+                       rng_seed=args.rng_seed, ubsan_nonfatal=args.ubsan_nonfatal,
+                       config_variants=args.config_variants and (
+                           args.config_variant_workers is None
+                           or wid >= workers - args.config_variant_workers),
+                       x11_spec=xspec if wid < (args.x11_workers or 0) else None,
+                       ndebug_spec=nspec if nd_lo <= wid < nd_hi else None,
+                       state_checks=None if args.state_checks == "none" else args.state_checks,
+                       exit_reports=args.exit_reports, primers=primers,
+                       skip_prime=virgin_loaded,
+                       state_feedback=(sf_workers is None or wid in sf_workers),
+                       lsan=(wid == lsan_wid),
+                       txn_timeout=w_txn, max_wait_ms=w_max_wait,
+                       nogesture=wid in ng_wids)
+            p = mp.Process(target=w.run, name="w%d" % wid)
+            p.start()
+            procs.append(p)
+
+    def _save_all_virgins():
+        if args.no_cov:
+            return
+        for idx_m, ms in enumerate(map_specs):
+            save_virgin(out, shared, ms["fp"], map_id=ms["id"], map_name=ms["name"],
+                        save_states=(idx_m == 0), install_fp=ms.get("install_fp"))
 
     stats_path = os.path.join(out, "stats.json")
     last_mem_warn = 0
@@ -2230,8 +2529,7 @@ def cmd_run(args):
             if now - last_periodic >= PERIODIC_S:
                 last_periodic = now
                 write_periodic(out, shared, workers)
-                if not args.no_cov:
-                    save_virgin(out, shared, fp)
+                _save_all_virgins()
             if ma is not None and ma < MEM_WARN_BYTES and now - last_mem_warn > 30:
                 sys.stderr.write("[engine] WARNING: MemAvailable %.2f GiB < 1 GiB\n" % (ma / 2 ** 30))
                 last_mem_warn = now
@@ -2248,8 +2546,7 @@ def cmd_run(args):
             p.join(timeout=5)
         write_stats(stats_path, shared, workers, args, final=True)
         write_periodic(out, shared, workers)
-        if not args.no_cov:
-            save_virgin(out, shared, fp)
+        _save_all_virgins()
         # stamp final occurrence counts into each crash dir's (and each
         # stack-keyed hang dir's) repro.json
         hbb = hits_by_build(shared)
@@ -2272,7 +2569,9 @@ def cmd_run(args):
     died = c.get("workers_died", 0)
     print(json.dumps({"execs": c.get("execs"), "crashes": c.get("crashes"),
                       "hangs": c.get("hangs"), "corpus": c.get("corpus"),
-                      "edges": shared.edges_seen(), "workers_died": died,
+                      "edges": shared.total_edges_seen(),
+                      **({"edges_by_build": shared.edges_by_map()} if mix_slots else {}),
+                      "workers_died": died,
                       "ubsan_sites": c.get("ubsan_sites", 0),
                       "known_hits": sum(v for k, v in dict(shared.hits).items()
                                         if shared.seen_sigs.get(k) == "confirmed"
@@ -2293,7 +2592,7 @@ def write_stats(path, shared, workers, args, final=False):
         "ts": time.time(), "elapsed_s": round(elapsed, 1),
         "execs": execs, "execs_per_s": round(execs / elapsed, 2),
         "execs_per_s_per_worker": round(execs / elapsed / max(1, workers), 2),
-        "edges": shared.edges_seen(),             # from the virgin map
+        "edges": shared.total_edges_seen(),       # from virgin map(s)
         "edge_bucket_bits": c.get("edges", 0),    # total bucket-bits retired
         "virgin_loaded": bool(getattr(args, "_virgin_loaded", False)),
         "prime_s": round(c.get("prime_ms", 0) / 1000.0, 1),
@@ -2355,6 +2654,52 @@ def write_stats(path, shared, workers, args, final=False):
         "backend": BACKEND_KIND,
         "model": MODEL_SOURCE, "final": final,
     }
+    mix_slots = getattr(args, "_build_mix_slots", None)
+    mix_plans = getattr(args, "_build_mix_plans", None)
+    map_specs = getattr(args, "_map_specs", None) or []
+    if mix_slots and mix_plans is not None:
+        data["build_mix"] = {
+            s.name: {"build": s.build, "root": s.root, "weight": s.weight}
+            for s in mix_slots
+        }
+        data["edges_by_build"] = shared.edges_by_map()
+        data["virgin_loaded_by_build"] = {
+            m["name"]: bool(m.get("virgin_loaded")) for m in map_specs if m.get("name")
+        }
+        by_b = {}
+        for s in mix_slots:
+            sw = [p for p in mix_plans if p["build_name"] == s.name]
+            nw = len(sw)
+            ex_b = c.get("execs_b:" + s.name, 0)
+            rb = c.get("reboots_b:" + s.name, 0)
+            rb_s = round(c.get("reboot_ms_b:" + s.name, 0) / 1000.0, 2)
+            crb = c.get("crash_reboots_b:" + s.name, 0)
+            crb_s = round(c.get("crash_reboot_ms_b:" + s.name, 0) / 1000.0, 2)
+            kcrb = c.get("known_crash_reboots_b:" + s.name, 0)
+            kcrb_s = round(c.get("known_crash_reboot_ms_b:" + s.name, 0) / 1000.0, 2)
+            slot_maps = {m["name"]: shared.edges_seen(m["id"])
+                         for m in map_specs if m.get("slot") == s.name}
+            ws = elapsed * max(1, nw)
+            by_b[s.name] = {
+                "build": s.build,
+                "workers": nw,
+                "x11_workers": sum(1 for p in sw if p["is_x11"]),
+                "ndebug_workers": sum(1 for p in sw if p["is_ndebug"]),
+                "variant_workers": sum(1 for p in sw if p["is_variant"]),
+                "execs": ex_b,
+                "execs_per_s": round(ex_b / elapsed, 2),
+                "execs_per_s_per_worker": round(ex_b / elapsed / max(1, nw), 2),
+                "edges": slot_maps.get(s.name, sum(slot_maps.values())),
+                "maps": slot_maps,
+                "reboots": rb,
+                "reboot_s": rb_s,
+                "crash_reboots": crb,
+                "crash_reboot_s": crb_s,
+                "known_crash_reboots": kcrb,
+                "known_crash_reboot_s": kcrb_s,
+                "known_crash_time_pct": round(100.0 * kcrb_s / ws, 2) if ws > 0 else 0.0,
+            }
+        data["by_build"] = by_b
     atomic_json(path, data, indent=2)
 
 
@@ -2387,6 +2732,38 @@ def load_hits_by_build(shared, out):
     shared.build_hits.update(seed)
 
 
+def ubsan_hits_by_build(shared):
+    """site_key -> {build_label: count}"""
+    out = {}
+    ubh = getattr(shared, "ubsan_build_hits", None)
+    if ubh is None:
+        return out
+    for (key, build), n in sorted(dict(ubh).items()):
+        out.setdefault(key, {})[build] = n
+    return out
+
+
+def load_ubsan_build_hits(shared, out):
+    """Seed shared.ubsan_build_hits from <out>/ubsan_hits.json of an earlier run."""
+    ubh = getattr(shared, "ubsan_build_hits", None)
+    if ubh is None:
+        return
+    p = os.path.join(out, "ubsan_hits.json")
+    seed = {}
+    try:
+        with open(p) as f:
+            old = json.load(f)
+        for key, entry in old.items():
+            hbb = entry.get("hits_by_build") if isinstance(entry, dict) else None
+            if isinstance(hbb, dict):
+                for build, n in hbb.items():
+                    if isinstance(n, int) and n > 0:
+                        seed[(key, build)] = n
+    except (FileNotFoundError, OSError, ValueError, AttributeError):
+        return
+    ubh.update(seed)
+
+
 def write_periodic(out, shared, workers):
     """hits.json, hits_by_build.json, ubsan_hits.json, site.json hit counts,
     merged reqstats.json. Parent-only writer (workers create site dirs
@@ -2403,22 +2780,29 @@ def write_periodic(out, shared, workers):
         pass
     try:
         uh = dict(shared.ubsan_hits)
-        atomic_json(os.path.join(out, "ubsan_hits.json"),
-                    {k: {"hits": v, "status": shared.ubsan_sites.get(k, "new")}
-                     for k, v in sorted(uh.items())})
+        ubh = ubsan_hits_by_build(shared)
+        u_out = {}
+        for k, v in sorted(uh.items()):
+            ent = {"hits": v, "status": shared.ubsan_sites.get(k, "new")}
+            if k in ubh:
+                ent["hits_by_build"] = ubh[k]
+            u_out[k] = ent
+        atomic_json(os.path.join(out, "ubsan_hits.json"), u_out)
         udir = os.path.join(out, "ubsan")
         cache = getattr(write_periodic, "_written", {})
         for k, v in uh.items():
             sj = os.path.join(udir, k, "site.json")
-            if cache.get(k) == v or not os.path.exists(sj):
+            if cache.get(k) == (v, ubh.get(k)) or not os.path.exists(sj):
                 continue
             try:
                 j = json.load(open(sj))
             except (OSError, ValueError):
                 continue
             j["hits"] = v
+            if k in ubh:
+                j["hits_by_build"] = ubh[k]
             atomic_json(sj, j, indent=2)
-            cache[k] = v
+            cache[k] = (v, dict(ubh[k]) if k in ubh else None)
         write_periodic._written = cache
     except Exception:
         pass
@@ -2650,10 +3034,12 @@ def _cmin_features(bucketed):
     return a
 
 
-def _cmin_worker(wid, build, mock, ubsan_halt, restart_n, items, q):
+def _cmin_worker(wid, build, mock, ubsan_halt, restart_n, items, q, spec_json=None):
     """Child: run each (idx, path, variant) on a coverage compositor of that
     instance variant, put (idx, why, feats)."""
     import tempfile
+    if spec_json:
+        set_spec(TargetSpec.from_json(spec_json))
     work = tempfile.mkdtemp(prefix="wlfz-cmin-w%d-" % wid)
     resp = os.path.join(work, "res.jsonl")
     bk = None
@@ -2741,32 +3127,24 @@ def _cmin_shares(inputs, workers):
     return out
 
 
-def cmd_cmin(args):
+def _cmin_eval_build(inputs, build, spec, workers, mock, ubsan_halt, restart_n,
+                     edges_only=False, label=None):
+    """Run all `inputs` on one build and return (feats, virgin_bytes, skipped, done).
+    `virgin_bytes` is the MAP_SIZE virgin map with every observed edge-bucket bit cleared."""
     import array
-    t0 = time.time()
-    workers = max(1, min(args.workers, HARD_MAX_WORKERS))
-    global BACKEND_KIND
-    BACKEND_KIND = backend_kind(args.build, args.mock)
-    inputs = _cmin_inputs(args.inp)
-    if os.path.isdir(args.out) and any(f.endswith(".wlfz") for f in os.listdir(args.out)):
-        if not args.force:
-            sys.stderr.write("[cmin] --out %s already has .wlfz files (use --force)\n" % args.out)
-            sys.exit(2)
-        for f in os.listdir(args.out):
-            if f.endswith(".wlfz"):
-                os.remove(os.path.join(args.out, f))
-    os.makedirs(args.out, exist_ok=True)
-    ubsan_halt = bool(args.ubsan_halt)
-    sys.stderr.write("[cmin] %d unique inputs, %d workers, build=%s ubsan_nonfatal=%s\n"
-                     % (len(inputs), workers, args.build, not ubsan_halt))
+    tag = ("[%s] " % label) if label else ""
+    sys.stderr.write("[cmin] %s%d unique inputs, %d workers, build=%s ubsan_nonfatal=%s\n"
+                     % (tag, len(inputs), workers, build, not ubsan_halt))
     q = mp.Queue()
     procs = []
+    spec_json = spec.to_json() if spec is not None else None
     for wid, items in enumerate(_cmin_shares(inputs, workers)):
         p = mp.Process(target=_cmin_worker, name="cmin%d" % wid,
-                       args=(wid, args.build, args.mock, ubsan_halt, args.restart_n, items, q))
+                       args=(wid, build, mock, ubsan_halt, restart_n, items, q, spec_json))
         p.start()
         procs.append(p)
     feats = {}                      # idx -> array('I')
+    virgin = bytearray(b"\xff" * MAP_SIZE)
     skipped = {}
     done = 0
     pending = workers
@@ -2789,14 +3167,112 @@ def cmd_cmin(args):
         elif fb is not None:
             a = array.array("I")
             a.frombytes(fb)
-            if args.edges_only:      # ignore hitcount buckets: feature = edge
+            for f in a:
+                virgin[f >> 3] &= ~(1 << (f & 7))
+            if edges_only:           # ignore hitcount buckets: feature = edge
                 a = array.array("I", sorted({f >> 3 for f in a}))
             feats[idx] = a
         if time.time() - last_log > 30:
             last_log = time.time()
-            sys.stderr.write("[cmin] %d/%d done\n" % (done, len(inputs)))
+            sys.stderr.write("[cmin] %s%d/%d done\n" % (tag, done, len(inputs)))
     for p in procs:
         p.join(timeout=10)
+    return feats, bytes(virgin), skipped, done
+
+
+def _write_cmin_virgin(out_dir, map_name, fp, install_fp, new_virgin_bytes):
+    """Merge `new_virgin_bytes` into any existing matching virgin map in
+    `out_dir` (bitwise AND so seen bits are preserved) and write atomically."""
+    if not fp:
+        return None
+    os.makedirs(out_dir, exist_ok=True)
+    vpath, mpath = buildmix.virgin_paths(out_dir, map_name)
+    merged = new_virgin_bytes
+    for cand_v, cand_m in ([buildmix.virgin_paths(out_dir, map_name)]
+                           + ([buildmix.virgin_paths(out_dir, None)] if map_name else [])):
+        try:
+            meta = json.load(open(cand_m))
+            if meta.get("fingerprint") == fp and meta.get("map_size") == MAP_SIZE:
+                old = open(cand_v, "rb").read()
+                if len(old) == MAP_SIZE:
+                    mi = int.from_bytes(old, "little") & int.from_bytes(new_virgin_bytes, "little")
+                    merged = mi.to_bytes(MAP_SIZE, "little")
+                    break
+        except (OSError, ValueError):
+            continue
+    vtmp = vpath + ".tmp"
+    with open(vtmp, "wb") as f:
+        f.write(merged)
+    os.replace(vtmp, vpath)
+    edges = MAP_SIZE - merged.count(0xff)
+    meta = {"fingerprint": fp, "map_size": MAP_SIZE, "edges": edges, "ts": time.time()}
+    if map_name:
+        meta["name"] = map_name
+    if install_fp:
+        meta["install_fingerprint"] = install_fp
+    atomic_json(mpath, meta, indent=2)
+    return edges
+
+
+def cmd_cmin(args):
+    t0 = time.time()
+    workers = max(1, min(args.workers, HARD_MAX_WORKERS))
+    global BACKEND_KIND
+    BACKEND_KIND = backend_kind(args.build, args.mock)
+    inputs = _cmin_inputs(args.inp)
+    if os.path.isdir(args.out) and any(f.endswith(".wlfz") for f in os.listdir(args.out)):
+        if not args.force:
+            sys.stderr.write("[cmin] --out %s already has .wlfz files (use --force)\n" % args.out)
+            sys.exit(2)
+        for f in os.listdir(args.out):
+            if f.endswith(".wlfz"):
+                os.remove(os.path.join(args.out, f))
+    os.makedirs(args.out, exist_ok=True)
+    ubsan_halt = bool(args.ubsan_halt)
+    write_virgin_dir = getattr(args, "write_virgin", None)
+
+    mix_slots = None
+    if getattr(args, "build_mix", None):
+        try:
+            mix_slots = buildmix.parse_build_mix(
+                args.build_mix, current_spec(), mock=args.mock)
+        except ValueError as e:
+            sys.stderr.write("[cmin] --build-mix: %s\n" % e)
+            sys.exit(2)
+
+    if mix_slots:
+        feats = {}                  # idx -> list of namespaced feature ints
+        per_build = {}
+        skipped = {}
+        done = 0
+        for si, slot in enumerate(mix_slots):
+            bf, vb, bskip, bdone = _cmin_eval_build(
+                inputs, slot.build, slot.spec, workers, args.mock,
+                ubsan_halt, args.restart_n, edges_only=args.edges_only, label=slot.name)
+            done += bdone
+            for k, v in bskip.items():
+                skipped["%s:%s" % (slot.name, k)] = v
+            shift = si << 26
+            for idx, arr in bf.items():
+                feats.setdefault(idx, []).extend(shift | f for f in arr)
+            bedges = MAP_SIZE - vb.count(0xff)
+            entry = {"build": slot.build, "usable": len(bf), "edges": bedges, "skipped": bskip}
+            if write_virgin_dir:
+                fp = build_fingerprint(slot.spec, mock=args.mock)
+                ifp = buildmix.install_fp_for(slot.spec, mock=args.mock)
+                vedges = _write_cmin_virgin(write_virgin_dir, slot.name, fp, ifp, vb)
+                entry["virgin_edges"] = vedges
+            per_build[slot.name] = entry
+    else:
+        feats, vb, skipped, done = _cmin_eval_build(
+            inputs, args.build, current_spec(), workers, args.mock,
+            ubsan_halt, args.restart_n, edges_only=args.edges_only)
+        per_build = None
+        if write_virgin_dir:
+            fp = build_fingerprint(current_spec(), mock=args.mock)
+            ifp = buildmix.install_fp_for(current_spec(), mock=args.mock)
+            _write_cmin_virgin(write_virgin_dir, None, fp, ifp, vb)
+
     # AFL-cmin style: for every feature (edge, hitcount bucket) remember the
     # smallest input that has it; then walk features rarest-first and keep
     # that input unless an already-kept input covers the feature.
@@ -2824,13 +3300,19 @@ def cmd_cmin(args):
             fn = hashlib.sha1(src.encode()).hexdigest()[:8] + "_" + fn
         names.add(fn)
         shutil.copyfile(src, os.path.join(args.out, fn))
+    if mix_slots:
+        edge_count = sum(v["edges"] for v in per_build.values())
+    else:
+        edge_count = len(best) if args.edges_only else len({f >> 3 for f in best})
     summary = {"in": len(inputs), "ran": done, "usable": len(feats), "kept": len(kept),
-               "edges": len(best) if args.edges_only else len({f >> 3 for f in best}),
+               "edges": edge_count,
                "features": len(best), "edges_only": bool(args.edges_only),
                "kept_features": len(covered), "skipped": skipped,
                "workers": workers, "target": current_spec().label(), "build": args.build,
                "ubsan_nonfatal": not ubsan_halt,
                "elapsed_s": round(time.time() - t0, 1), "out": args.out}
+    if per_build is not None:
+        summary["by_build"] = per_build
     try:
         atomic_json(os.path.join(args.out, "cmin.json"), summary, indent=2)
     except OSError:
@@ -2986,6 +3468,15 @@ def main():
                    default=None, metavar="N",
                    help="with --state-feedback != off: run state feedback on only the "
                         "first N coverage workers (default: all)")
+    r.add_argument("--build-mix", dest="build_mix", action="append", default=None,
+                   metavar="NAME=PATH[:BUILD][@WEIGHT],...",
+                   help="split workers across named builds in one campaign (shared corpus "
+                        "and state feedback, one edge map per binary). Repeatable or "
+                        "comma-separated; e.g. giga=/path/giga:asan-input,master=/path/master:asan-input")
+    r.add_argument("--build-shares", dest="build_shares", default=None,
+                   metavar="NAME=W,...|W1,W2",
+                   help="relative worker share per build in --build-mix (default: equal split, "
+                        "e.g. 50/50 for two builds; example: giga=2,master=1)")
     r.set_defaults(func=cmd_run)
 
     t = sub.add_parser("triage")
@@ -3013,6 +3504,12 @@ def main():
     c.add_argument("--edges-only", dest="edges_only", action="store_true",
                    help="preserve edge coverage only (ignore hitcount buckets): "
                         "much smaller sets")
+    c.add_argument("--build-mix", dest="build_mix", action="append", default=None,
+                   metavar="NAME=PATH[:BUILD],...",
+                   help="evaluate inputs across all builds in the mix and keep a set "
+                        "preserving edge coverage on every build")
+    c.add_argument("--write-virgin", dest="write_virgin", default=None, metavar="DIR",
+                   help="also write/merge observed coverage into virgin*.bin+json under DIR")
     c.add_argument("--json", default=None, help="also write the summary here")
     c.add_argument("--force", action="store_true", help="clear .wlfz files in --out first")
     c.add_argument("--mock", action="store_true")

@@ -197,6 +197,8 @@ class MockInstance:
                 f.write("%d\t%s.%d\n" % (i, w, nops % 5))
 
     def _interpret(self, text, name):
+        import re as _re
+        import zlib as _zlib
         ops = 0
         executed = 0
         flagged = None
@@ -206,6 +208,12 @@ class MockInstance:
         enum_acc = []
         scale = {}
         role = set()
+        # Optional build gate for --build-mix tests: when a program contains
+        # WLFZ_MOCK_BUILD_<NAME>, mock crashes/hangs/UBSan/state violations
+        # trigger only on matching build names.
+        only_builds = _re.findall(r"WLFZ_MOCK_BUILD_([A-Za-z0-9._-]+)", text)
+        build_allows = (not only_builds) or (self.build in only_builds)
+        salt = "" if not self.build or self.build == "mock" else (str(self.build) + ":")
         for ln in text.splitlines():
             s = ln.strip()
             if not s or s.startswith("#"):
@@ -214,13 +222,16 @@ class MockInstance:
             executed += 1
             # synthesize coverage: hash each op token into the map
             for tok in s.split():
-                h = (hash(tok) & 0x7fffffff) % MAP_SIZE
+                if salt:
+                    h = _zlib.crc32((salt + tok).encode()) % MAP_SIZE
+                else:
+                    h = (hash(tok) & 0x7fffffff) % MAP_SIZE
                 if self._map[h] < 255:
                     self._map[h] += 1
             parts = s.split()
             k = parts[0]
             # P1: set_title WLFZ_PLANTED_P1
-            if k == "req" and len(parts) >= 3 and parts[1].endswith(".set_title"):
+            if build_allows and k == "req" and len(parts) >= 3 and parts[1].endswith(".set_title"):
                 if "WLFZ_PLANTED_P1" in s:
                     flagged = "p1"
             # track toplevel role creation
@@ -233,13 +244,12 @@ class MockInstance:
                 for t in parts[2:]:
                     if t in ("i:7", "u:7"):
                         scale[obj] = 7
-            if k == "req" and ".commit" in parts[1]:
+            if build_allows and k == "req" and ".commit" in parts[1]:
                 obj = parts[1].split(".")[0]
                 if scale.get(obj) == 7 and role:
                     flagged = "p2"
             # mock non-fatal UBSan site: any WLFZ_MOCK_UBSAN<n> string
-            if "WLFZ_MOCK_UBSAN" in s:
-                import re as _re
+            if build_allows and "WLFZ_MOCK_UBSAN" in s:
                 mm = _re.search(r"WLFZ_MOCK_UBSAN(\d*)", s)
                 loc = "mock/mock.c:%s:1" % (mm.group(1) or "0")
                 seen = getattr(self, "_ub_seen", set())
@@ -254,32 +264,27 @@ class MockInstance:
                         "report": loc + ": runtime error: mock overflow"})
             # WLFZ_MOCK_LOCK<n>: the client saw input to it during another
             # client's session lock (lock_leaks)
-            if "WLFZ_MOCK_LOCK" in s:
-                import re as _re
+            if build_allows and "WLFZ_MOCK_LOCK" in s:
                 for n in _re.findall(r"WLFZ_MOCK_LOCK(\d*)", s):
                     lock_leaks.append("wl_keyboard.key%s" % n)
             # WLFZ_MOCK_XFER_<fault>: the client's xfercheck found it
-            if "WLFZ_MOCK_XFER_" in s:
-                import re as _re
+            if build_allows and "WLFZ_MOCK_XFER_" in s:
                 xfer += [f for f in _re.findall(r"WLFZ_MOCK_XFER_([a-z_]+)", s) if f not in xfer]
             # WLFZ_MOCK_ENUM_<iface>__<req>__<arg>: invalid enum accepted without disconnect
-            if "WLFZ_MOCK_ENUM_" in s:
-                import re as _re
+            if build_allows and "WLFZ_MOCK_ENUM_" in s:
                 for i_n, r_n, a_n in _re.findall(r"WLFZ_MOCK_ENUM_([a-z0-9_]+)__([a-z0-9_]+)__([a-z0-9_]+)", s):
                     enum_acc.append({"iface": i_n, "request": r_n, "arg": a_n,
                                      "value": 99, "version": 1, "op_index": ops})
-            if "WLFZ_MOCK_STATE" in s or "WLFZ_MOCK_CPSTATE" in s or "WLFZ_MOCK_EXIT" in s:
-                import re as _re
+            if build_allows and ("WLFZ_MOCK_STATE" in s or "WLFZ_MOCK_CPSTATE" in s or "WLFZ_MOCK_EXIT" in s):
                 for kind, n in _re.findall(r"WLFZ_MOCK_(STATE|CPSTATE|EXIT)(\d*)(?!\w)", s):
                     if kind == "EXIT":
                         self._exit = n
                     else:
                         self._state["post" if kind == "STATE" else "checkpoint"].add(
                             "tree:mock%s(%s)" % (n, kind.lower()))
-            if "WLFZ_MOCK_HANG" in s:
-                import re as _re
+            if build_allows and "WLFZ_MOCK_HANG" in s:
                 flagged = "mockhang" + _re.search(r"WLFZ_MOCK_HANG(\d*)", s).group(1)
-            if k == "wait" and len(parts) >= 2:
+            if build_allows and k == "wait" and len(parts) >= 2:
                 try:
                     if int(parts[1]) > 1000:
                         flagged = "hang"
