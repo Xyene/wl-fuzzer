@@ -49,6 +49,8 @@ from txngen import TxnGen
 from protogen import ProtoGen
 import backend as backend_mod
 import buildmix
+import merge as merge_mod
+import report as report_mod
 from reqstats import ReqStats, merge as rq_merge, atomic_json
 import targets
 from harness.targetspec import TargetSpec
@@ -3608,6 +3610,82 @@ def cmd_cmin(args):
 
 
 # =========================================================================
+# merge + report subcommands
+# =========================================================================
+
+def cmd_merge(args):
+    global BACKEND_KIND
+    target_builds = []
+    if args.build_mix:
+        try:
+            slots = buildmix.parse_build_mix(
+                args.build_mix, current_spec(), mock=args.mock,
+                verify_roots=not args.mock)
+        except ValueError as e:
+            sys.stderr.write("[merge] --build-mix: %s\n" % e)
+            sys.exit(2)
+        for s in slots:
+            target_builds.append({
+                "name": s.name,
+                "build": s.build,
+                "spec": s.spec,
+                "fp": build_fingerprint(s.spec, mock=args.mock),
+                "install_fp": buildmix.install_fp_for(s.spec, mock=args.mock),
+            })
+    elif args.build or args.root or args.compositor or args.mock:
+        sp = current_spec()
+        target_builds.append({
+            "name": None,
+            "build": sp.build or ("mock" if args.mock else None),
+            "spec": sp,
+            "fp": build_fingerprint(sp, mock=args.mock),
+            "install_fp": buildmix.install_fp_for(sp, mock=args.mock),
+        })
+
+    if args.replay_edges or args.cmin:
+        BACKEND_KIND = backend_kind(args.build, args.mock)
+        if not target_builds:
+            sys.stderr.write("[merge] --replay-edges/--cmin requires --build-mix or --build/--root\n")
+            sys.exit(2)
+
+    try:
+        rep = merge_mod.merge_campaigns(
+            src_dirs=args.src,
+            dst_dir=args.out,
+            target_builds=target_builds,
+            extra_known_dirs=args.known_dir or (),
+            replay_edges=bool(args.replay_edges),
+            run_cmin=bool(args.cmin),
+            edges_only=bool(args.edges_only),
+            workers=max(1, min(args.workers, HARD_MAX_WORKERS)),
+            restart_n=args.restart_n,
+            ubsan_halt=bool(args.ubsan_halt),
+            mock=bool(args.mock),
+            link_corpus=bool(args.link_corpus),
+            force=bool(args.force),
+            eval_build_fn=_cmin_eval_build if (args.replay_edges or args.cmin) else None,
+            fingerprint_fn=build_fingerprint,
+        )
+    except ValueError as e:
+        sys.stderr.write("[merge] %s\n" % e)
+        sys.exit(2)
+    if args.json:
+        atomic_json(args.json, rep, indent=2)
+    print(json.dumps(rep, indent=2))
+
+
+def cmd_report(args):
+    md = report_mod.render_report(args.out, title=args.title, limit=args.limit)
+    if args.md:
+        tmp = args.md + ".tmp"
+        with open(tmp, "w") as f:
+            f.write(md)
+        os.replace(tmp, args.md)
+    else:
+        sys.stdout.write(md)
+
+
+# =========================================================================
 
 def main():
     ap = argparse.ArgumentParser(prog="fuzz.py")
@@ -3799,6 +3877,40 @@ def main():
     c.add_argument("--force", action="store_true", help="clear .wlfz files in --out first")
     c.add_argument("--mock", action="store_true")
     c.set_defaults(func=cmd_cmin)
+
+    mg = sub.add_parser("merge", help="merge campaign states (corpora, states, edges, findings)")
+    mg.add_argument("--src", action="append", required=True, metavar="DIR",
+                    help="source campaign dir (containing out/) or out/ dir; repeatable")
+    mg.add_argument("--out", required=True, metavar="DIR",
+                    help="destination campaign dir (creates seeds-cmin/ and out/)")
+    TargetSpec.add_args(mg)
+    mg.add_argument("--build-mix", dest="build_mix", action="append", default=None,
+                    metavar="NAME=PATH[:BUILD],...",
+                    help="target builds whose per-build virgin maps should be populated")
+    mg.add_argument("--known-dir", dest="known_dir", action="append", default=[], metavar="DIR",
+                    help="extra known bucket dir to copy into <out>/known-extra/")
+    mg.add_argument("--replay-edges", dest="replay_edges", action="store_true",
+                    help="replay unmatched sources' corpora on target build(s) to re-derive edges")
+    mg.add_argument("--cmin", action="store_true",
+                    help="also run multi-build cmin on the merged corpus while updating virgin maps")
+    mg.add_argument("--edges-only", dest="edges_only", action="store_true",
+                    help="with --cmin: minimize for edge coverage only")
+    mg.add_argument("--workers", type=int, default=4)
+    mg.add_argument("--restart-n", dest="restart_n", type=int, default=100)
+    mg.add_argument("--ubsan-halt", dest="ubsan_halt", action="store_true")
+    mg.add_argument("--link-corpus", dest="link_corpus", action="store_true",
+                    help="hard-link corpus files where possible (falls back to copy)")
+    mg.add_argument("--json", default=None, help="also write the merge report JSON here")
+    mg.add_argument("--force", action="store_true", help="overwrite non-empty --out")
+    mg.add_argument("--mock", action="store_true")
+    mg.set_defaults(func=cmd_merge)
+
+    rp = sub.add_parser("report", help="render a Markdown REPORT.md from a campaign out/ dir")
+    rp.add_argument("--out", required=True, metavar="DIR", help="campaign out/ dir")
+    rp.add_argument("--md", default=None, metavar="FILE", help="write Markdown here (default: stdout)")
+    rp.add_argument("--title", default="wl-fuzzer report")
+    rp.add_argument("--limit", type=int, default=200)
+    rp.set_defaults(func=cmd_report)
 
     args = ap.parse_args()
     set_spec(TargetSpec.from_args(args))
