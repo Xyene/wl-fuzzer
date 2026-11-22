@@ -1501,7 +1501,9 @@ class Worker:
                 continue
             self.consider_seed(sp, i)
             self.flush_counters()
-            if self.cases_since_start >= self.restart_n:
+            if self.sh.stop.is_set() or time.time() >= self.run_until:
+                break
+            if self.bk is None or self.cases_since_start >= self.restart_n:
                 self.boot()
             elif self.bk.needs_restart():
                 self.bump(target_restarts=1)
@@ -1554,7 +1556,9 @@ class Worker:
                 prog = self.mut.mutate(parent)
             self.one_case(prog)
             self.flush_counters()
-            if self.cases_since_start >= self.restart_n:
+            if self.sh.stop.is_set() or time.time() >= self.run_until:
+                break
+            if self.bk is None or self.cases_since_start >= self.restart_n:
                 self.boot()
             elif self.bk.needs_restart():
                 self.bump(target_restarts=1)
@@ -1804,10 +1808,20 @@ class Worker:
                         want_k = (ubsan_site or {}).get("key")
                         want_loc = (ubsan_site or {}).get("loc")
                         want_type = (ubsan_site or {}).get("type")
+                        want_sig = (ubsan_site or {}).get("stack_sig")
+                        def _norm_file(loc):
+                            if not loc:
+                                return ""
+                            f = loc.split(":", 1)[0]
+                            return re.sub(r"^src-[^/]+/sway-src/", "", f)
+                        want_file = _norm_file(want_loc)
                         matched = next((s for s in sites
                                         if (want_k and s.get("key") == want_k)
                                         or (want_loc and s.get("loc") == want_loc
-                                            and s.get("type") == want_type)), None)
+                                            and s.get("type") == want_type)
+                                        or (want_file and s.get("type") == want_type
+                                            and _norm_file(s.get("loc")) == want_file
+                                            and (not want_sig or s.get("stack_sig") == want_sig))), None)
                         if matched is not None:
                             entry["reproduced"] = True
                             entry["matched_sig"] = True
