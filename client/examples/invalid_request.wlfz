@@ -1,0 +1,25 @@
+# wlfz v1
+# Type-checked but semantically invalid: ack a configure serial that was
+# never sent -> xdg_surface.invalid_serial protocol error, no client crash.
+# Also shows the validator skipping malformed requests.
+connect c0
+bind c0 comp wl_compositor 6
+bind c0 wm xdg_wm_base 5
+req comp.create_surface new:surf
+req wm.get_xdg_surface new:xs o:surf
+req xs.get_toplevel new:top
+# skip:argc, skip:argtype, skip:null, skip:iface, skip:no_request, skip:unknown_name
+req top.set_title
+req top.set_title i:5
+req top.set_title s:null
+req wm.get_xdg_surface new:xs2 o:top
+req top.no_such_request
+req ghost.destroy
+# skip:since: xdg_positioner.set_reactive is since 3, positioner inherits v1
+bind c0 wm1 xdg_wm_base 1
+req wm1.create_positioner new:pos
+req pos.set_reactive
+req surf.commit
+roundtrip c0
+req xs.ack_configure u:123456
+roundtrip c0

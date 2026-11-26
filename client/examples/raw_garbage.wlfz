@@ -1,0 +1,14 @@
+# wlfz v1
+# Raw bytes on the socket. c0: a well-framed message on an unknown object
+# id (-> wl_display.error invalid_object). c1: an incomplete header followed
+# by an abrupt disconnect. c2 is untouched and keeps working.
+connect c0
+connect c1
+connect c2
+bind c2 comp wl_compositor 6
+raw c0 ffffff7f00000c00deadbeef
+roundtrip c0
+raw c1 010000
+disconnect c1
+req comp.create_surface new:s1
+roundtrip c2

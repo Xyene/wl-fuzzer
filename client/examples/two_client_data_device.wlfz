@@ -1,0 +1,54 @@
+# wlfz v1
+# Two clients sharing a selection. c1 maps a focused toplevel and listens on
+# wl_data_device; c0 owns the selection through wlr-data-control (no input
+# serial needed). c1 gets a server-created wl_data_offer (auto-named
+# wl_data_offer_0 and c1_wl_data_offer_0, also o:$new:wl_data_offer:0) and reads it
+# through a pipe; c0's own data-control offer is read the same way.
+connect c1
+bind c1 comp wl_compositor 6
+bind c1 shm wl_shm 1
+bind c1 wm xdg_wm_base 5
+bind c1 seat wl_seat 9
+bind c1 ddm wl_data_device_manager 3
+req ddm.get_data_device new:dd o:seat
+req comp.create_surface new:surf
+req wm.get_xdg_surface new:xs o:surf
+req xs.get_toplevel new:top
+req top.set_app_id s:"wlfz.data"
+req surf.commit
+roundtrip c1
+req xs.ack_configure u:$ev:xs.configure.0
+req shm.create_pool new:pool h:shm:16384:ff i:16384
+req pool.create_buffer new:buf i:0 i:64 i:64 i:256 u:0
+req surf.attach o:buf i:0 i:0
+req surf.commit
+roundtrip c1
+connect c0
+bind c0 seat0 wl_seat 9
+bind c0 dcm zwlr_data_control_manager_v1 2
+req dcm.create_data_source new:src
+req src.offer s:"text/plain;charset=utf-8"
+req src.offer s:"text/plain"
+req dcm.get_data_device new:dcd o:seat0
+req dcd.set_selection o:src
+roundtrip c0
+roundtrip c1
+req c1_wl_data_offer_0.accept u:$serial s:"text/plain"
+req c1_wl_data_offer_0.accept u:$serial s:null
+req c1_wl_data_offer_0.receive s:"text/plain" h:pipe_w
+roundtrip c1
+roundtrip c0
+req c0_zwlr_data_control_offer_v1_0.receive s:"text/plain;charset=utf-8" h:pipe_w
+roundtrip c0
+# c1 tries to take the selection with the last serial it saw (a compositor
+# may reject non-input serials, which is fine)
+req ddm.create_data_source new:src1
+req src1.offer s:"text/uri-list"
+req src1.set_actions u:1
+req dd.set_selection o:src1 u:$serial
+roundtrip c1
+dispatch c0
+req c1_wl_data_offer_0.destroy
+req src.destroy
+roundtrip c0
+roundtrip c1

@@ -1,0 +1,36 @@
+# wlfz v1
+# rawreq skips every check: wrong arg types, embedded NULs, unknown opcodes,
+# bogus object ids, version-gated requests. Each lands on its own client
+# since each one is (correctly) a protocol error.
+connect c0
+connect c1
+connect c2
+connect c3
+bind c0 wm0 xdg_wm_base 5
+bind c0 comp0 wl_compositor 6
+req comp0.create_surface new:s0
+req wm0.get_xdg_surface new:xs0 o:s0
+req xs0.get_toplevel new:top0
+# xdg_toplevel.set_title (opcode 2) with an array where a string goes
+rawreq top0 2 a:deadbeef
+roundtrip c0
+# string with an embedded NUL
+bind c1 comp1 wl_compositor 6
+req comp1.create_surface new:s1
+bind c1 wm1 xdg_wm_base 5
+req wm1.get_xdg_surface new:xs1 o:s1
+req xs1.get_toplevel new:top1
+rawreq top1 2 s:"\x00embedded nul"
+roundtrip c1
+# opcode beyond the interface (wl_compositor has 2 requests)
+bind c2 comp2 wl_compositor 6
+rawreq comp2 77 u:1 u:2
+roundtrip c2
+# a request newer than the bound version (wl_surface.offset is since 5,
+# compositor bound at v1) on a raw id target, plus a typed-skip for contrast
+bind c3 comp3 wl_compositor 1
+req comp3.create_surface new:s3
+req s3.offset i:1 i:2
+rawreq s3 10 i:1 i:2
+rawreq c3#1 0 new:cb3
+roundtrip c3

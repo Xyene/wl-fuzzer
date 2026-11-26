@@ -1,0 +1,236 @@
+# wlfz-client: the program interpreter
+
+## Semantics worth knowing
+
+1. **rawreq new_ids are dense, not from 0x00f00000.** libwayland-server
+   rejects any client id above the next free one (`wl_map_reserve_new`),
+   so a 0x00f00000 id is always a protocol error. When the new object's
+   interface is known (the typed `new_id` slot of that opcode, or an
+   explicit `new:NAME:IFACE:VER`), the id comes from `wl_proxy_create()`.
+   That takes the next dense id without sending anything, and it gives the
+   object a real proxy, so its events are dispatched and recorded and
+   `req` can use it. Only new_ids whose interface is unknown use
+   0x00f00000+ (such objects are `skip:no_proxy` in `req`).
+2. **Implicit syncs.** libwayland-server drops requests it has not read yet
+   when a client hangs up. To keep results deterministic, `disconnect`
+   and the end of every program do a bounded `wl_display.sync` on each
+   live client. The bound is 2 s, or 250 ms for clients that are `tainted`
+   by `raw`. Protocol errors caught by the final sync get
+   `op_index == ops_total`.
+3. **`h:closed` sends the fd slot with no fd attached.** The kernel rejects
+   a closed fd number in SCM_RIGHTS with EBADF, so the server sees a
+   message that is missing its fd. In `req` it is `skip:closed_fd`.
+4. **Exit 5 means "compositor hang", not just "slow program".**
+   - If a `roundtrip` gets no reply within 2 s, or within 300 ms on a
+     client `tainted` by `raw`, the client opens a fresh connection and
+     sends a sync with a 500 ms budget.
+     - If the compositor answers, only this client's stream is stuck (for
+       example after a truncated `raw`). The client is ended
+       (`client_dead`, error "stuck") and the op is `skip:rt_timeout`.
+     - Otherwise a tainted client waits out the rest of the 2 s.
+   - When the 5 s program budget runs out, the client probes the same way
+     with a 1 s budget.
+     - If the compositor answers, the result has `"timeout": true` and
+       `"compositor_responsive": true`, the exit code is 0, and later
+       programs still run.
+     - Only a probe that gets no reply gives exit 5, which also stops the
+       run. A hang therefore exits at about 6 s.
+     - A SIGALRM watchdog at 7 s is the backstop.
+   - Statuses in `skipped` always carry the `skip:` prefix, including
+     `skip:client_dead` and `skip:conn_dead`.
+4b. **The binary has a DT_RPATH to the system library directory**, so it
+   always uses the system libwayland-client and libxkbcommon, even when it
+   inherits a sanitized compositor's `LD_LIBRARY_PATH` from the harness.
+   The ASan client build inherits `ASAN_OPTIONS` (including `log_path`)
+   from that env, so run it with your own `ASAN_OPTIONS`.
+5. **`i:` and `u:` are interchangeable** for int/uint args in `req`. Both
+   are 32-bit on the wire, so libwayland cannot fail on the mix. Every
+   other type mismatch is `skip:argtype`.
+6. **Parse errors don't stop a multi-program run.** A program that fails
+   to parse gets a result line with `"parse_error": "line N: ..."`,
+   `ops_executed` 0, and `ops_total` set to the number of ops parsed
+   before the error. Later programs still run, and the exit code is 2 unless
+   a 3, 4 or 5 happens. More than 4096 ops is a parse error.
+
+Additions (all backwards compatible):
+
+- **Implicit names.** Each client's display and registry are named
+  `cN_display` (id 1) and `cN_registry`. Example:
+  `req c0_registry.bind u:$ev:c0_registry.global.0 new:o:wl_output:4`.
+- **Live registry.** global and global_remove events keep the registry
+  list current, so `bind cN X IFACE@K` sees globals added later (for
+  example after a `ctl` command that adds an output).
+- **`$ev!:NAME.EVENT.IDX`** works like `$ev`, but each recorded event
+  value can be used once. If the event hasn't arrived again since the
+  last op that used it, or has never arrived, the op is `skip:stale` and
+  is not sent. Use it for `ack_configure` so that duplicated ops do not
+  ack the same serial twice.
+- **`cN_IFACE_K` aliases** for server-created objects are always unique
+  per client, unlike `IFACE_K`, whose first creator wins.
+- **`u:$keymap_size`**: the size in bytes, including the trailing NUL, of
+  the `h:keymap` keymap, the xkbcommon evdev/pc105/us keymap.
+- **`h:listen_sock`**: a listening AF_UNIX socket on an autobound
+  abstract address, for `wp_security_context_manager_v1.create_listener`.
+- **`o:$ev:NAME.EVENT.IDX`**: resolves an object or new_id event arg to the
+  live object with that id.
+- **`rawreq cN#ID OPCODE ...`**: targets a raw object id on client N.
+- **`wait`** values above 100 are clamped to 100.
+- **Extra result keys**, which can be ignored:
+  - `parse_error`: string or null.
+  - `client_dead`: `[{client, op_index, error}]` for libwayland or socket
+    failures that are not a `wl_display.error`.
+  - `ctl_failed`: op indices of `ctl` commands the compositor reported
+    as failed.
+  - `target`: the target the client was built for (see below).
+  - `tainted`: clients that used `raw`.
+  - `compositor_responsive`: null unless `timeout`; see deviation 4.
+- **Index convention.** `op_index` and the indices in `skipped` and
+  `degraded` are 0-based over op lines. Blank and comment lines are not
+  counted.
+
+## Build / test
+
+```
+make -C client TARGET=sway        # build/wlfz-client (-O2 -g -Wall), sway target
+make -C client TARGET=sway asan   # build/wlfz-client-asan (ASan+UBSan, -O1)
+make -C client                    # TARGET=none: ctl ops are skipped
+harness/launch.py --target sway --build plain -- bash client/test.sh [--asan]
+client/tools/selffuzz.py --target sway --build plain --duration 600
+```
+
+Changing `TARGET` regenerates the protocol tables. `XML="DIR ..."` adds
+protocol sources ahead of the target's and the system's.
+
+- `gen_protocols.py` reads protocol XMLs in priority order: each `--xml`
+  (`XML`, the target's `TARGET_XML`, then the wlroots protocols vendored
+  in `protocols/`), then the system `wayland.xml` and wayland-protocols
+  (stable, staging, unstable) found with pkg-config.
+  The first copy of each interface wins. A file that only partly overlaps
+  an earlier one is skipped (e.g. `xdg-shell-unstable-v5`).
+- It runs `wayland-scanner` private-code and client-header into
+  `build/gen/`, and renames every `X_interface` symbol to
+  `wlfz_X_interface`. Our tables therefore never clash with the ones the
+  system libwayland-client exports, which may be older; marshalling only
+  uses our tables, so it works with any libwayland-client of 1.20 or later.
+- It emits `build/gen/wlfz_registry.c`: interface name →
+  `const struct wl_interface *`, plus arg names, destructor flags and
+  `since`.
+- It writes `build/protocols.json` for the engine: interfaces, enums and
+  the globals the compositor advertises, from the target's
+  `TARGET_GLOBALS` file. `gen_protocols.py --live --write-globals FILE`
+  reads them from the compositor at `$WAYLAND_DISPLAY` instead, e.g.
+  under `harness/launch.py`. It warns if a global is missing from the
+  tables or advertises a higher version.
+
+## How it works (src/)
+
+- **parse.c**: a purely syntactic parser. Name, interface and signature
+  problems are caught at run time as `skip:` reasons.
+- **run.c**: the executor.
+  - `req` validates the following, in order, then calls
+    `wl_proxy_marshal_array_flags` with the generated metadata:
+    1. the name exists;
+    2. the client is alive;
+    3. the object is alive and has a proxy;
+    4. the request exists, and its opcode is below `method_count`;
+    5. `since` ≤ the bound version;
+    6. the arg count matches;
+    7. each arg's type, nullability, object liveness, same client, and
+       object interface;
+    8. the untyped new_id's interface is known;
+    9. the live-object limit;
+    10. the total wire size is ≤ 4096;
+    11. fd creation succeeds. Fds are created last, so a skip has no side
+        effects.
+
+    Destructors use `WL_MARSHAL_FLAG_DESTROY`.
+  - **Events.** One `wl_proxy_add_dispatcher` dispatcher is installed on
+    every proxy, including server-created ones; those are adopted inside
+    the handler of the event that created them. It records:
+    - the last args of every event on every object (`$ev`);
+    - the last event arg named `serial` per client (`$serial`);
+    - server-created objects per client, as `$new:IFACE:K` and auto-names
+      `IFACE_K`. Auto-names never overwrite a name that already exists.
+
+    Fds received in events are closed. Destructor-type events destroy the
+    proxy.
+  - **No blocking libwayland calls.** All waits use prepare_read, poll
+    with a deadline, read_events and dispatch_pending. Events are only
+    read during `connect` (registry roundtrip), `roundtrip`, `dispatch`,
+    `disconnect` and the final sync, never implicitly between ops. That
+    keeps `$ev` values deterministic.
+  - **Protocol error text.** It is captured through
+    `wl_log_set_handler_client`. libwayland-client 1.23 keeps reading
+    after a `wl_display.error`, and when the server has hung up with our
+    requests unread it gets ECONNRESET and drops the queued error. So
+    before every libwayland read the client peeks at the socket and keeps
+    any `wl_display.error` that ends the stream; the trace marks these
+    `(salvaged)`. Writes are not attempted on a socket that has already
+    hung up until it has been drained.
+  - **rawreq and raw** flush libwayland first, then `sendmsg` on
+    `wl_display_get_fd()` with `MSG_NOSIGNAL|MSG_DONTWAIT`; fds go in
+    SCM_RIGHTS (≤ 28). A rawreq message can be up to 0xfffc bytes.
+  - **Limits**: 4 clients (c0..c3), 4096 ops, 2048 live objects per
+    client, 16 MiB per shm fd and 64 MiB of shm per program, 5 s per
+    program. A SIGALRM watchdog at 7 s writes a minimal result line and
+    `_exit(5)`s, in case anything blocks unexpectedly.
+- **target.h**: the interface to the target linked in with `TARGET=`
+  (`targets/<name>/target.mk` lists its sources). `ctl "CMD"` asks the
+  target's policy (`target_ctl_allowed`, loaded from `--ctl-policy FILE`,
+  `$WLFZ_CTL_POLICY`, or `targets/<name>/<target_policy_file>`) and then
+  its transport (`target_ctl`, which must use only libc so that C
+  reproducers can inline it). The transport gets a deadline of 2 s, or the
+  end of the program budget.
+
+## Exit codes / skip reasons
+
+- **Exit codes**:
+  - 0: ok (protocol errors are normal);
+  - 2: parse error in some program;
+  - 3: connect failed (the program stops and no further programs run);
+  - 4: internal error (out of memory, result file);
+  - 5: timeout (the same rule applies).
+- **skip reasons**:
+  - names and state: `unknown_name`, `no_client`, `already_connected`,
+    `conn_dead` (a protocol error ended the connection, or it was
+    disconnected), `client_dead` (libwayland or socket failure), `dead`,
+    `dead_arg`, `no_proxy`, `cross_client`;
+  - interfaces and globals: `unknown_iface`, `no_global`;
+  - request validation: `no_request`, `since`, `argc`, `argtype`, `null`,
+    `iface`, `raw_id`, `unresolved`, `stale`;
+  - limits: `obj_limit`, `too_big`, `too_many_fds`, `shm_limit`;
+  - fds: `closed_fd`, `fd_error`, `no_keymap`;
+  - roundtrip: `rt_timeout`;
+  - ctl: `ctl_denied` (policy), `ctl_timeout`, `ctl_error`, and reasons
+    a target adds (`ctl_unsupported` for the none target).
+
+## Examples (examples/*.wlfz, all checked by test.sh)
+
+A target's own examples (`targets/<name>/examples/`, with a `checks.py`)
+run too.
+
+| file | shows |
+|---|---|
+| xdg_toplevel_shm | correct toplevel, shm buffer, `$ev` configure ack, frame callback |
+| rawreq_use_after_destroy | destroy, then `req` → `skip:dead`, then `rawreq` on the stale id → `wl_display.error` |
+| raw_garbage | garbage header → invalid_object; truncated bytes + disconnect; a third client unaffected |
+| bind_version_violation | `bind` clamps, `bind!` → wl_registry error |
+| invalid_request | each typed skip reason + an `ack_configure` bad serial → protocol error |
+| two_client_data_device | c0 data-control selection, c1 `wl_data_offer_0` from `$new`, pipe receive |
+| all_kinds | every arg kind and fd kind, `$serial` `$ev` `$new` `$keymap_size`, 4 clients |
+| rawreq_wrong_types | array-for-string, embedded NUL, bad opcode, version-gated request on the wire |
+
+## Known limitations
+
+- No dmabuf or other GPU fds. `h:` gives memfd, sealed memfd, keymap,
+  /dev/null, pipe ends, listening socket, or a missing fd.
+- `$ev` is not supported for array args. As a number, it yields the array
+  length.
+- Error attribution: `op_index` is the op during which the error was
+  read, usually the next `roundtrip`, not the request that caused it.
+- In `req`, strings stop at the first NUL (libwayland uses strlen). Use
+  `rawreq` for embedded NULs.
+- The ASan build suppresses LSan reports from `wl_display_read_events`.
+  Those are libwayland's own leaks of server-created proxies for events
+  that were never dispatched because the connection died. The client's
+  own allocations and the proxies it creates are still leak-checked.

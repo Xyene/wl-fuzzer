@@ -1,0 +1,90 @@
+# wlfz v1
+# Tour of argument and fd kinds. Each failing fd kind gets its own client so
+# the rest of the program keeps running.
+connect c0
+bind c0 comp wl_compositor 6
+bind c0 shm wl_shm 1
+bind c0 wm xdg_wm_base 5
+bind c0 seat wl_seat 9
+bind c0 vkm zwp_virtual_keyboard_manager_v1 1
+bind c0 vpm zwlr_virtual_pointer_manager_v1 2
+bind c0 gm zwlr_gamma_control_manager_v1 1
+bind c0 out wl_output 4
+bind c0 scm wp_security_context_manager_v1 1
+bind c0 ftl ext_foreign_toplevel_list_v1 1
+bind c0 ftcap ext_foreign_toplevel_image_capture_source_manager_v1 1
+bind c0 tim zwp_text_input_manager_v3 1
+# h:keymap + u:$keymap_size: a virtual keyboard gives the seat a keyboard
+req vkm.create_virtual_keyboard o:seat new:vk
+req vk.keymap u:1 h:keymap u:$keymap_size
+# f: fixed, o:null on a nullable object
+req vpm.create_virtual_pointer o:null new:vp
+req vp.motion u:0 f:12.5 f:-3.25
+req vp.frame
+req comp.create_surface new:surf
+req wm.get_xdg_surface new:xs o:surf
+req xs.get_toplevel new:top
+req surf.commit
+roundtrip c0
+req xs.ack_configure u:$ev:xs.configure.0
+# i:$ev and s:$ev
+req top.set_min_size i:$ev:top.configure.0 i:$ev:top.configure.1
+req top.set_title s:$ev:seat.name.0
+req shm.create_pool new:pool h:shm:16384:7f i:16384
+req pool.create_buffer new:buf i:0 i:64 i:64 i:256 u:0
+req surf.attach o:buf i:0 i:0
+req surf.commit
+roundtrip c0
+req vk.key u:0 u:30 u:1
+req vk.key u:5 u:30 u:0
+req vk.modifiers u:0 u:0 u:0 u:0
+# u:$serial: last serial on c0 (wl_keyboard enter/keys, configures, ...)
+req seat.get_keyboard new:kbd
+req seat.get_pointer new:ptr
+roundtrip c0
+req ptr.set_cursor u:$serial o:null i:0 i:0
+# f:$ev (degraded to 0 if no motion was seen)
+req vp.motion_absolute u:1 u:$ev:ptr.enter.2 u:0 u:1280 u:800
+# h:listen_sock + h:pipe_r: security-context listener
+req scm.create_listener new:sc h:listen_sock h:pipe_r
+req sc.set_sandbox_engine s:"org.wlfz"
+req sc.set_app_id s:"wlfz"
+req sc.set_instance_id s:"1"
+req sc.commit
+# o:$new: server-created ext_foreign_toplevel_handle_v1 as an argument
+roundtrip c0
+req ftcap.create_source new:capsrc o:$new:ext_foreign_toplevel_handle_v1:0
+# a: arrays (set_available_actions is since 2 and the manager is bound at
+# version 1 above, so expect skip:since; skip:no_request if the client was
+# built with text-input XML older than the request)
+req tim.get_text_input new:ti o:seat
+req ti.set_available_actions a:01000000
+# rawreq: dense new_id (wl_display.sync through our own encoder), events
+# still come back through the generic dispatcher
+rawreq c0_display 0 new:rawcb
+wait 5
+roundtrip c0
+# h:devnull: gamma ramps read from /dev/null are too short ->
+# zwlr_gamma_control_v1.invalid_gamma, which ends c0 (op still counted)
+req gm.get_gamma_control new:gc o:out
+roundtrip c0
+req gc.set_gamma h:devnull
+roundtrip c0
+# c2: sealed read-only memfd -> wl_shm.invalid_fd (mmap MAP_SHARED RW fails)
+connect c2
+bind c2 shm2 wl_shm 1
+req shm2.create_pool new:pool2 h:shm_ro:4096 i:4096
+roundtrip c2
+# c3: rawreq with h:closed: the fd slot is sent without an fd
+connect c3
+bind c3 shm3 wl_shm 1
+rawreq shm3 0 new:pool3 h:closed i:4096
+roundtrip c3
+# c1: rawreq attach of a raw object id
+connect c1
+bind c1 comp1 wl_compositor 6
+req comp1.create_surface new:s1
+rawreq s1 1 o:#4096 i:0 i:0
+roundtrip c1
+disconnect c0
+roundtrip c0
