@@ -3,10 +3,15 @@
 TargetSpec/SwayInstance, private udev db helpers, forbidden key checks,
 boot-time GET_INPUTS invariant, and XCURSOR_PATH fixture wiring (no
 /dev/uinput or compositor required)."""
+import array
+import ctypes
+import errno
 import json
 import os
 import shutil
+import socket
 import stat
+import struct
 import sys
 import tempfile
 
@@ -69,7 +74,18 @@ try:
 except ValueError as e:
     check("create_rejects_forbidden_key", "forbidden" in str(e), str(e))
 
-# ---- udev_props on all 4 device kinds -------------------------------------
+# ---- Seat naming & udev_props on all 4 device kinds -----------------------
+sn1 = U.default_seat_name(worker_id=3, pid=1234)
+sn2 = U.default_seat_name(worker_id=3, pid=1234)
+check("default_seat_name_format",
+      sn1.startswith("seat-w3-1234-") and len(sn1) < U.SEATD_MAX_SEAT_LEN, sn1)
+check("default_seat_name_unique", sn1 != sn2, (sn1, sn2))
+
+specs_custom = U.device_specs(worker_id=3, seat="seat-w3-custom")
+check("device_specs_custom_seat",
+      all(d["udev_props"]["ID_SEAT"] == "seat-w3-custom" for d in specs_custom),
+      [d["udev_props"] for d in specs_custom])
+
 by_name = {d["name"]: d for d in specs}
 check("udev_props_mouse",
       by_name["wlfz_uinput_mouse_w3"]["udev_props"] == {
@@ -136,34 +152,222 @@ try:
     U.remove_udev_entry(p)  # idempotent
     check("udev_entry_remove_idempotent", True)
 
+    # ---- MiniSeatd protocol & real libseat.so.1 integration ---------------
+    for bad_seat in ("", "a" * U.SEATD_MAX_SEAT_LEN, "seat-\u00e9"):
+        try:
+            U.MiniSeatd(os.path.join(tmp, "bad.sock"), bad_seat)
+            check("miniseatd_rejects_bad_seat_%d" % len(bad_seat), False)
+        except ValueError:
+            check("miniseatd_rejects_bad_seat_%d" % len(bad_seat), True)
+
+    allowed_dev = os.path.join(tmp, "allowed_ev")
+    denied_dev = os.path.join(tmp, "denied_ev")
+    with open(allowed_dev, "wb") as f:
+        f.write(b"wlfz-ev")
+    with open(denied_dev, "wb") as f:
+        f.write(b"other-ev")
+
+    seatd_sock = os.path.join(tmp, "seatd.sock")
+    ms = U.MiniSeatd(seatd_sock, "seat-w3-test", allowed_paths=[allowed_dev]).start()
+    try:
+        # Raw wire-protocol checks
+        c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        c.settimeout(2.0)
+        c.connect(seatd_sock)
+        try:
+            c.sendall(struct.pack("=HH", U.SEATD_CLIENT_OPEN_SEAT, 0))
+            hdr = c.recv(4)
+            op, sz = struct.unpack("=HH", hdr)
+            body = c.recv(sz)
+            check("miniseatd_seat_opened", op == U.SEATD_SERVER_SEAT_OPENED, (hex(op), sz))
+            (slen,) = struct.unpack_from("=H", body, 0)
+            check("miniseatd_seat_name", body[2:2 + slen] == b"seat-w3-test\x00", body)
+            op2, sz2 = struct.unpack("=HH", c.recv(4))
+            check("miniseatd_enable_seat", (op2, sz2) == (U.SEATD_SERVER_ENABLE_SEAT, 0),
+                  (hex(op2), sz2))
+
+            # Ping
+            c.sendall(struct.pack("=HH", U.SEATD_CLIENT_PING, 0))
+            check("miniseatd_pong", struct.unpack("=HH", c.recv(4)) == (U.SEATD_SERVER_PONG, 0))
+
+            # Open allowed device (returns fd over SCM_RIGHTS)
+            pb = allowed_dev.encode("ascii") + b"\x00"
+            c.sendall(struct.pack("=HHH", U.SEATD_CLIENT_OPEN_DEVICE, 2 + len(pb), len(pb)) + pb)
+            msg, anc, _flags, _addr = c.recvmsg(64, socket.CMSG_SPACE(array.array("i", [0]).itemsize))
+            op3, sz3, dev_id = struct.unpack("=HHi", msg[:8])
+            fds = array.array("i")
+            for lv, ty, data in anc:
+                if lv == socket.SOL_SOCKET and ty == socket.SCM_RIGHTS:
+                    fds.frombytes(data[:len(data) - (len(data) % fds.itemsize)])
+            check("miniseatd_open_allowed", op3 == U.SEATD_SERVER_DEVICE_OPENED and len(fds) == 1,
+                  (hex(op3), sz3, dev_id, list(fds)))
+            if fds:
+                check("miniseatd_open_allowed_fd_reads", os.read(fds[0], 16) == b"wlfz-ev")
+                os.close(fds[0])
+
+            # Close device
+            c.sendall(struct.pack("=HHi", U.SEATD_CLIENT_CLOSE_DEVICE, 4, dev_id))
+            check("miniseatd_close_device",
+                  struct.unpack("=HH", c.recv(4)) == (U.SEATD_SERVER_DEVICE_CLOSED, 0))
+
+            # Open denied device -> EACCES
+            db = denied_dev.encode("ascii") + b"\x00"
+            c.sendall(struct.pack("=HHH", U.SEATD_CLIENT_OPEN_DEVICE, 2 + len(db), len(db)) + db)
+            op4, sz4, err4 = struct.unpack("=HHi", c.recv(8))
+            check("miniseatd_open_denied_eacces",
+                  (op4, sz4, err4) == (U.SEATD_SERVER_ERROR, 4, errno.EACCES)
+                  and denied_dev in ms.denied_paths, (hex(op4), sz4, err4, ms.denied_paths))
+
+            # Switch session -> ENOSYS
+            c.sendall(struct.pack("=HHi", U.SEATD_CLIENT_SWITCH_SESSION, 4, 2))
+            op5, sz5, err5 = struct.unpack("=HHi", c.recv(8))
+            check("miniseatd_switch_session_enosys",
+                  (op5, sz5, err5) == (U.SEATD_SERVER_ERROR, 4, errno.ENOSYS))
+
+            # Disable seat & close seat
+            c.sendall(struct.pack("=HH", U.SEATD_CLIENT_DISABLE_SEAT, 0))
+            check("miniseatd_disable_seat",
+                  struct.unpack("=HH", c.recv(4)) == (U.SEATD_SERVER_SEAT_DISABLED, 0))
+            c.sendall(struct.pack("=HH", U.SEATD_CLIENT_CLOSE_SEAT, 0))
+            check("miniseatd_close_seat",
+                  struct.unpack("=HH", c.recv(4)) == (U.SEATD_SERVER_SEAT_CLOSED, 0))
+        finally:
+            c.close()
+
+        # Real libseat.so.1 integration test (when libseat is installed)
+        libseat = None
+        for soname in ("libseat.so.1", "libseat.so"):
+            try:
+                libseat = ctypes.CDLL(soname, use_errno=True)
+                break
+            except OSError:
+                continue
+        if libseat is not None:
+            CB = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p)
+
+            class Listener(ctypes.Structure):
+                _fields_ = [("enable_seat", CB), ("disable_seat", CB)]
+
+            enabled_flag = [False]
+            cb_en = CB(lambda _s, _d: enabled_flag.__setitem__(0, True))
+            cb_dis = CB(lambda _s, _d: None)
+            listener = Listener(cb_en, cb_dis)
+
+            libseat.libseat_open_seat.argtypes = [ctypes.POINTER(Listener), ctypes.c_void_p]
+            libseat.libseat_open_seat.restype = ctypes.c_void_p
+            libseat.libseat_seat_name.argtypes = [ctypes.c_void_p]
+            libseat.libseat_seat_name.restype = ctypes.c_char_p
+            libseat.libseat_dispatch.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            libseat.libseat_dispatch.restype = ctypes.c_int
+            libseat.libseat_open_device.argtypes = [
+                ctypes.c_void_p, ctypes.c_char_p, ctypes.POINTER(ctypes.c_int)]
+            libseat.libseat_open_device.restype = ctypes.c_int
+            libseat.libseat_close_device.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            libseat.libseat_close_device.restype = ctypes.c_int
+            libseat.libseat_close_seat.argtypes = [ctypes.c_void_p]
+            libseat.libseat_close_seat.restype = ctypes.c_int
+
+            old_bk = os.environ.get("LIBSEAT_BACKEND")
+            old_sk = os.environ.get("SEATD_SOCK")
+            os.environ["LIBSEAT_BACKEND"] = "seatd"
+            os.environ["SEATD_SOCK"] = seatd_sock
+            try:
+                handle = libseat.libseat_open_seat(ctypes.byref(listener), None)
+                check("libseat_real_open_seat", bool(handle))
+                if handle:
+                    got_name = libseat.libseat_seat_name(handle)
+                    check("libseat_real_seat_name", got_name == b"seat-w3-test", got_name)
+                    rc_d = libseat.libseat_dispatch(handle, 0)
+                    check("libseat_real_enabled", rc_d >= 0 and enabled_flag[0],
+                          (rc_d, enabled_flag[0]))
+                    got_fd = ctypes.c_int(-1)
+                    did = libseat.libseat_open_device(
+                        handle, allowed_dev.encode("ascii"), ctypes.byref(got_fd))
+                    check("libseat_real_open_allowed", did >= 0 and got_fd.value >= 0,
+                          (did, got_fd.value))
+                    if did >= 0:
+                        check("libseat_real_close_device",
+                              libseat.libseat_close_device(handle, did) == 0)
+                        os.close(got_fd.value)
+                    bad_fd = ctypes.c_int(-1)
+                    ctypes.set_errno(0)
+                    did2 = libseat.libseat_open_device(
+                        handle, denied_dev.encode("ascii"), ctypes.byref(bad_fd))
+                    check("libseat_real_open_denied",
+                          did2 == -1 and bad_fd.value == -1 and denied_dev in ms.denied_paths,
+                          (did2, bad_fd.value, ms.denied_paths))
+                    check("libseat_real_close_seat", libseat.libseat_close_seat(handle) == 0)
+            finally:
+                if old_bk is None:
+                    os.environ.pop("LIBSEAT_BACKEND", None)
+                else:
+                    os.environ["LIBSEAT_BACKEND"] = old_bk
+                if old_sk is None:
+                    os.environ.pop("SEATD_SOCK", None)
+                else:
+                    os.environ["SEATD_SOCK"] = old_sk
+    finally:
+        ms.stop()
+    check("miniseatd_unlinks_sock", not os.path.exists(seatd_sock))
+
     # ---- Boot-time GET_INPUTS invariant -----------------------------------
     ok_inputs = [
         {"name": "wlfz_uinput_mouse_w0", "identifier": "1133:49271:wlfz_uinput_mouse_w0",
          "type": "pointer", "libinput": {"send_events": "enabled"}},
         {"name": "wlfz_uinput_kbd_w0", "identifier": "1241:361:wlfz_uinput_kbd_w0",
          "type": "keyboard", "libinput": {"send_events": "enabled"}},
-        {"name": "wlfz_uinput_mouse_w1", "identifier": "1133:49271:wlfz_uinput_mouse_w1",
-         "type": "pointer", "libinput": {"send_events": "enabled"}},
         {"name": "wlfz synth ptr 0", "identifier": "0:0:wlfz_synth_ptr_0", "type": "pointer"},
         {"name": "wlr_virtual_keyboard_v1", "identifier": "0:0:wlr_virtual_keyboard_v1",
+         "type": "keyboard"},
+        {"name": "wlr_keyboard_group", "identifier": "0:0:wlr_keyboard_group",
          "type": "keyboard"},
     ]
     check("boot_invariant_accepts_valid",
           I.check_libinput_uinput_inputs(
-              ok_inputs, expected_names=["wlfz_uinput_mouse_w0", "wlfz_uinput_kbd_w0"]) is None)
-    check("boot_invariant_accepts_empty_when_no_expected",
-          I.check_libinput_uinput_inputs([], expected_names=None) is None)
+              ok_inputs, expected_names=["wlfz_uinput_mouse_w0", "wlfz_uinput_kbd_w0"],
+              worker_id=0) is None)
+    check("boot_invariant_accepts_empty_when_empty_expected",
+          I.check_libinput_uinput_inputs([], expected_names=[], worker_id=0) is None)
+    check("boot_invariant_rejects_uinput_when_empty_expected",
+          I.check_libinput_uinput_inputs(ok_inputs, expected_names=[], worker_id=0) is not None)
     check("boot_invariant_rejects_none",
-          I.check_libinput_uinput_inputs(None) is not None)
+          I.check_libinput_uinput_inputs(None, worker_id=0) is not None)
     check("boot_invariant_rejects_missing_expected",
           I.check_libinput_uinput_inputs(
-              ok_inputs, expected_names=["wlfz_uinput_touchpad_w0"]) is not None)
+              ok_inputs, expected_names=["wlfz_uinput_mouse_w0", "wlfz_uinput_touchpad_w0"],
+              worker_id=0) is not None)
+
+    sibling_leak = ok_inputs + [
+        {"name": "wlfz_uinput_mouse_w1", "identifier": "1133:49271:wlfz_uinput_mouse_w1",
+         "type": "pointer", "libinput": {"send_events": "enabled"}},
+    ]
+    err_sib = I.check_libinput_uinput_inputs(
+        sibling_leak, expected_names=["wlfz_uinput_mouse_w0", "wlfz_uinput_kbd_w0"], worker_id=0)
+    check("boot_invariant_rejects_sibling_worker_device",
+          err_sib is not None and "wlfz_uinput_mouse_w1" in err_sib, err_sib)
+    check("boot_invariant_rejects_sibling_by_worker_id_only",
+          I.check_libinput_uinput_inputs(sibling_leak, worker_id=0) is not None)
+
+    dup_inputs = ok_inputs + [dict(ok_inputs[0])]
+    err_dup = I.check_libinput_uinput_inputs(
+        dup_inputs, expected_names=["wlfz_uinput_mouse_w0", "wlfz_uinput_kbd_w0"], worker_id=0)
+    check("boot_invariant_rejects_duplicate_uinput",
+          err_dup is not None and "duplicate" in err_dup, err_dup)
+
+    no_li_uinput = [
+        {"name": "wlfz_uinput_mouse_w0", "identifier": "1133:49271:wlfz_uinput_mouse_w0",
+         "type": "pointer"},
+    ]
+    check("boot_invariant_rejects_uinput_without_libinput",
+          I.check_libinput_uinput_inputs(
+              no_li_uinput, expected_names=["wlfz_uinput_mouse_w0"], worker_id=0) is not None)
 
     host_leak = ok_inputs + [
         {"name": "Logitech G502 HERO SE", "identifier": "1133:49291:Logitech_G502_HERO_SE",
          "type": "pointer", "libinput": {"send_events": "enabled"}},
     ]
-    err = I.check_libinput_uinput_inputs(host_leak, expected_names=["wlfz_uinput_mouse_w0"])
+    err = I.check_libinput_uinput_inputs(
+        host_leak, expected_names=["wlfz_uinput_mouse_w0", "wlfz_uinput_kbd_w0"], worker_id=0)
     check("boot_invariant_rejects_host_device",
           err is not None and "Logitech G502 HERO SE" in err, err)
 
@@ -172,7 +376,7 @@ try:
          "type": "pointer", "libinput": {"send_events": "enabled"}},
     ]
     check("boot_invariant_rejects_libinput_synth_spoof",
-          I.check_libinput_uinput_inputs(spoof_libinput) is not None)
+          I.check_libinput_uinput_inputs(spoof_libinput, worker_id=0) is not None)
 
     # ---- TargetSpec --libinput-uinput plumbing ----------------------------
     sp0 = TargetSpec(target="sway", build="asan")
@@ -214,7 +418,26 @@ try:
     env1 = {}
     inst1.setup(env1)
     check("libinput_backends", env1.get("WLR_BACKENDS") == "headless,libinput", env1)
-    check("libinput_noop_seat", env1.get("LIBSEAT_BACKEND") == "noop", env1)
+    check("libinput_noop_seat_when_no_uinput", env1.get("LIBSEAT_BACKEND") == "noop", env1)
+
+    # With an active _uinput manager, setup() starts MiniSeatd and sets LIBSEAT_BACKEND=seatd
+    fake_uinput = U.UinputDevices(worker_id=1, seat="seat-w1-fake")
+    fake_uinput.devices = [{"name": "wlfz_uinput_mouse_w1", "devnode": allowed_dev}]
+    inst1._uinput = fake_uinput
+    env1b = {}
+    inst1.setup(env1b)
+    try:
+        check("libinput_seatd_backend", env1b.get("LIBSEAT_BACKEND") == "seatd", env1b)
+        check("libinput_seatd_sock",
+              env1b.get("SEATD_SOCK") == os.path.join(tmp, "seatd.sock")
+              and os.path.exists(env1b["SEATD_SOCK"]), env1b)
+        check("libinput_seatd_seat_name",
+              inst1._seatd is not None and inst1._seatd.seat_name == "seat-w1-fake")
+    finally:
+        if inst1._seatd is not None:
+            inst1._seatd.stop()
+            inst1._seatd = None
+        inst1._uinput = None
 
     env2 = {"SEATD_SOCK": "/run/seatd.sock"}
     inst1.setup(env2)

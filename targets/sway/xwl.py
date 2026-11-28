@@ -48,7 +48,7 @@ RESTART_AGE = 6.1
 WRAPPER = """#!/bin/sh
 # Xwayland under a fuzzed sway (WLR_XWAYLAND): see targets/sway/xwl.py
 d=$WLFZ_XWL_DIR
-unset LD_LIBRARY_PATH LD_PRELOAD ASAN_OPTIONS UBSAN_OPTIONS LSAN_OPTIONS FUZZ_COV_SHM WLFZ_XWL_DIR
+unset LD_LIBRARY_PATH LD_PRELOAD ASAN_OPTIONS UBSAN_OPTIONS LSAN_OPTIONS FUZZ_COV_SHM WLFZ_XWL_DIR LIBSEAT_BACKEND SEATD_SOCK
 echo "start $$" >> "$d/xwayland.status"
 echo "%s $$" >> "$d/xwayland.log"
 "${WLFZ_XWAYLAND_BIN:-%s}" "$@" >> "$d/xwayland.log" 2>&1

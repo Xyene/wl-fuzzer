@@ -12,25 +12,41 @@ writes); device creation and libinput configuration alone exercise the target
 paths, and the keyboard keymap excludes system/destructive keys (KEY_SYSRQ,
 KEY_DELETE, KEY_POWER, KEY_SLEEP, etc.).
 
-Private udev database support:
+Private udev database & per-worker seat isolation:
   When `/run/udev` is writable and no live udevd control socket
   (`/run/udev/control`) is present (for example a container with a private
   tmpfs mounted at `/run/udev`), this module discovers each created device's
   `inputN`/`eventM` node in `/sys` via `UI_GET_SYSNAME` and writes only those
-  devices' `/run/udev/data/c<major>:<minor>` records with `ID_INPUT_*` and
-  `ID_SEAT=seat0`. Physical host devices have no records there, so libudev
-  marks them uninitialized and libinput ignores them. All written records are
-  unlinked on `stop()` before destroying the uinput devices.
+  devices' `/run/udev/data/c<major>:<minor>` records with `ID_INPUT_*` and a
+  unique per-instance `ID_SEAT` (`seat-w<wid>-<pid>-<seq>`). Physical host
+  devices have no records there, so libudev marks them uninitialized and
+  libinput ignores them. All written records are unlinked on `stop()` before
+  destroying the uinput devices.
+
+  Because libseat's `noop` and `builtin` backends hardcode `seat0`, each
+  instance runs a lightweight stdlib-only `MiniSeatd` server on a private
+  `SEATD_SOCK` (`LIBSEAT_BACKEND=seatd`). It hands sway that worker's unique
+  seat name so wlroots' libinput backend calls
+  `libinput_udev_assign_seat(ctx, seat_name)` (filtering out all other
+  workers' and host devices at enumeration and hotplug), and enforces an
+  exact allowlist of this worker's `/dev/input/eventM` paths in
+  `CLIENT_OPEN_DEVICE`.
 
   When `/run/udev` is read-only or managed by a host udevd (e.g. unprivileged
   uid 1000 with a host udev rule), `/run/udev` is left untouched and host udevd
-  supplies the database records.
+  supplies the database records; `MiniSeatd` still uses the configured seat
+  (`$WLFZ_SWAY_SEAT`, default `seat0`) and enforces the devnode allowlist.
 """
 
+import array
+import errno
 import fcntl
 import os
 import re
+import select
+import socket
 import struct
+import threading
 import time
 
 UINPUT_PATH = "/dev/uinput"
@@ -125,6 +141,48 @@ ABS_SETUP_STRUCT = struct.Struct("<H2xiiiiii")  # struct uinput_abs_setup (28 B)
 
 _EVENT_RE = re.compile(r"^event(\d+)$")
 
+# seatd 0.9.x wire protocol (include/protocol.h)
+SEATD_MAX_PATH_LEN = 256
+SEATD_MAX_SEAT_LEN = 64
+
+SEATD_CLIENT_OPEN_SEAT = 1
+SEATD_CLIENT_CLOSE_SEAT = 2
+SEATD_CLIENT_OPEN_DEVICE = 3
+SEATD_CLIENT_CLOSE_DEVICE = 4
+SEATD_CLIENT_DISABLE_SEAT = 5
+SEATD_CLIENT_SWITCH_SESSION = 6
+SEATD_CLIENT_PING = 7
+
+SEATD_SERVER_SEAT_OPENED = 0x8001
+SEATD_SERVER_SEAT_CLOSED = 0x8002
+SEATD_SERVER_DEVICE_OPENED = 0x8003
+SEATD_SERVER_DEVICE_CLOSED = 0x8004
+SEATD_SERVER_DISABLE_SEAT = 0x8005
+SEATD_SERVER_ENABLE_SEAT = 0x8006
+SEATD_SERVER_PONG = 0x8007
+SEATD_SERVER_SESSION_SWITCHED = 0x8008
+SEATD_SERVER_SEAT_DISABLED = 0x8009
+SEATD_SERVER_ERROR = 0xFFFF
+
+_SEATD_HDR = struct.Struct("=HH")
+_SEATD_U16 = struct.Struct("=H")
+_SEATD_I32 = struct.Struct("=i")
+
+_SEAT_SEQ_LOCK = threading.Lock()
+_SEAT_SEQ = 0
+
+
+def default_seat_name(worker_id=0, pid=None, seq=None):
+    """Return a unique seat name (<= 63 ASCII bytes) for one worker boot."""
+    global _SEAT_SEQ
+    if pid is None:
+        pid = os.getpid()
+    if seq is None:
+        with _SEAT_SEQ_LOCK:
+            _SEAT_SEQ += 1
+            seq = _SEAT_SEQ
+    return "seat-w%d-%d-%d" % (int(worker_id), int(pid), int(seq))
+
 
 def pack_setup(name, vendor, product, version=1, bustype=BUS_USB, ff_effects_max=0):
     raw = name.encode("ascii", "ignore")[:79]
@@ -145,7 +203,7 @@ def available(path=UINPUT_PATH):
     return True, ""
 
 
-def device_specs(worker_id=0):
+def device_specs(worker_id=0, seat="seat0"):
     """Realistic mouse, touchpad, touchscreen, and keyboard descriptors."""
     s = "w%d" % worker_id
     return [
@@ -161,7 +219,7 @@ def device_specs(worker_id=0):
             "udev_props": {
                 "ID_INPUT": "1",
                 "ID_INPUT_MOUSE": "1",
-                "ID_SEAT": "seat0",
+                "ID_SEAT": seat,
             },
         },
         {
@@ -187,7 +245,7 @@ def device_specs(worker_id=0):
                 "ID_INPUT": "1",
                 "ID_INPUT_TOUCHPAD": "1",
                 "ID_INPUT_TOUCHPAD_INTEGRATION": "internal",
-                "ID_SEAT": "seat0",
+                "ID_SEAT": seat,
             },
         },
         {
@@ -209,7 +267,7 @@ def device_specs(worker_id=0):
             "udev_props": {
                 "ID_INPUT": "1",
                 "ID_INPUT_TOUCHSCREEN": "1",
-                "ID_SEAT": "seat0",
+                "ID_SEAT": seat,
             },
         },
         {
@@ -225,7 +283,7 @@ def device_specs(worker_id=0):
                 "ID_INPUT": "1",
                 "ID_INPUT_KEY": "1",
                 "ID_INPUT_KEYBOARD": "1",
-                "ID_SEAT": "seat0",
+                "ID_SEAT": seat,
             },
         },
     ]
@@ -241,7 +299,7 @@ def get_sysname(fd):
     return name
 
 
-def find_event_node(sysname, sys_root=SYS_ROOT, dev_root=DEV_ROOT, timeout_s=2.0):
+def find_event_node(sysname, sys_root=SYS_ROOT, dev_root=DEV_ROOT, timeout_s=5.0):
     """Locate the eventN child and major:minor for `sysname` under `/sys`.
 
     Returns `(event_name, major, minor, devnode)`.
@@ -334,20 +392,280 @@ def remove_udev_entry(path):
         pass
 
 
+class MiniSeatd:
+    """Minimal per-instance seatd protocol server for libseat's `seatd` backend.
+
+    Listens on a private Unix socket (`SEATD_SOCK`), assigns this worker's
+    seat name in `SERVER_SEAT_OPENED` followed by `SERVER_ENABLE_SEAT`, and
+    only opens device paths listed in `allowed_paths` (returning `EACCES` for
+    any other path).
+    """
+
+    def __init__(self, sock_path, seat_name, allowed_paths=()):
+        if not seat_name:
+            raise ValueError("seat_name must be non-empty")
+        try:
+            seat_bytes = seat_name.encode("ascii") + b"\x00"
+        except UnicodeEncodeError as e:
+            raise ValueError("seat_name must be ASCII: %r" % (seat_name,)) from e
+        if len(seat_bytes) > SEATD_MAX_SEAT_LEN:
+            raise ValueError("seat_name %r exceeds %d bytes" % (
+                seat_name, SEATD_MAX_SEAT_LEN - 1))
+        self.sock_path = sock_path
+        self.seat_name = seat_name
+        self._seat_bytes = seat_bytes
+        self.allowed_paths = frozenset(os.path.normpath(p) for p in allowed_paths if p)
+        self._srv = None
+        self._wake_r = None
+        self._wake_w = None
+        self._stop = False
+        self._thread = None
+        self._next_dev_id = 1
+        self.opened_paths = []
+        self.denied_paths = []
+
+    def start(self):
+        if self._srv is not None:
+            raise RuntimeError("MiniSeatd already started")
+        try:
+            os.unlink(self.sock_path)
+        except FileNotFoundError:
+            pass
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            srv.bind(self.sock_path)
+            os.chmod(self.sock_path, 0o600)
+            srv.listen(4)
+            srv.setblocking(False)
+            wake_r, wake_w = os.pipe()
+            os.set_blocking(wake_r, False)
+            os.set_blocking(wake_w, False)
+        except Exception:
+            srv.close()
+            try:
+                os.unlink(self.sock_path)
+            except OSError:
+                pass
+            raise
+        self._srv = srv
+        self._wake_r = wake_r
+        self._wake_w = wake_w
+        self._stop = False
+        self._thread = threading.Thread(target=self._serve, name="wlfz-seatd", daemon=True)
+        self._thread.start()
+        return self
+
+    def stop(self):
+        self._stop = True
+        if self._wake_w is not None:
+            try:
+                os.write(self._wake_w, b"x")
+            except OSError:
+                pass
+        t, self._thread = self._thread, None
+        if t is not None and t.is_alive():
+            t.join(timeout=2.0)
+        for fd_attr in ("_wake_r", "_wake_w"):
+            fd = getattr(self, fd_attr)
+            setattr(self, fd_attr, None)
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        srv, self._srv = self._srv, None
+        if srv is not None:
+            try:
+                srv.close()
+            except OSError:
+                pass
+        try:
+            os.unlink(self.sock_path)
+        except OSError:
+            pass
+
+    @staticmethod
+    def _send_all(conn, data, pass_fd=None):
+        view = memoryview(data)
+        sent_fd = pass_fd is None
+        while len(view) > 0:
+            try:
+                if not sent_fd:
+                    cmsg = [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [pass_fd]))]
+                    n = conn.sendmsg([view], cmsg)
+                    sent_fd = True
+                else:
+                    n = conn.send(view)
+            except BlockingIOError:
+                _, w, _ = select.select([], [conn], [], 1.0)
+                if not w:
+                    return False
+                continue
+            except OSError:
+                return False
+            if n <= 0:
+                return False
+            view = view[n:]
+        return True
+
+    def _send_error(self, conn, err_no):
+        pkt = _SEATD_HDR.pack(SEATD_SERVER_ERROR, 4) + _SEATD_I32.pack(int(err_no))
+        return self._send_all(conn, pkt)
+
+    def _handle_msg(self, conn, opcode, body):
+        if opcode == SEATD_CLIENT_OPEN_SEAT:
+            if len(body) != 0:
+                return False
+            slen = len(self._seat_bytes)
+            opened = (_SEATD_HDR.pack(SEATD_SERVER_SEAT_OPENED, 2 + slen)
+                      + _SEATD_U16.pack(slen) + self._seat_bytes)
+            enabled = _SEATD_HDR.pack(SEATD_SERVER_ENABLE_SEAT, 0)
+            return self._send_all(conn, opened + enabled)
+
+        if opcode == SEATD_CLIENT_CLOSE_SEAT:
+            if len(body) != 0:
+                return False
+            return self._send_all(conn, _SEATD_HDR.pack(SEATD_SERVER_SEAT_CLOSED, 0))
+
+        if opcode == SEATD_CLIENT_OPEN_DEVICE:
+            if len(body) < 2:
+                return False
+            (plen,) = _SEATD_U16.unpack_from(body, 0)
+            if plen != len(body) - 2 or plen == 0 or plen > SEATD_MAX_PATH_LEN:
+                return False
+            raw = body[2:]
+            if raw[-1] != 0 or b"\x00" in raw[:-1]:
+                return False
+            path = raw[:-1].decode("utf-8", "surrogateescape")
+            norm = os.path.normpath(path)
+            if norm not in self.allowed_paths:
+                self.denied_paths.append(path)
+                return self._send_error(conn, errno.EACCES)
+            try:
+                fd = os.open(norm, os.O_RDWR | os.O_NOCTTY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+            except OSError as e:
+                return self._send_error(conn, e.errno or errno.EACCES)
+            try:
+                dev_id = self._next_dev_id
+                self._next_dev_id += 1
+                self.opened_paths.append(norm)
+                pkt = _SEATD_HDR.pack(SEATD_SERVER_DEVICE_OPENED, 4) + _SEATD_I32.pack(dev_id)
+                return self._send_all(conn, pkt, pass_fd=fd)
+            finally:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+        if opcode == SEATD_CLIENT_CLOSE_DEVICE:
+            if len(body) != 4:
+                return False
+            return self._send_all(conn, _SEATD_HDR.pack(SEATD_SERVER_DEVICE_CLOSED, 0))
+
+        if opcode == SEATD_CLIENT_DISABLE_SEAT:
+            if len(body) != 0:
+                return False
+            return self._send_all(conn, _SEATD_HDR.pack(SEATD_SERVER_SEAT_DISABLED, 0))
+
+        if opcode == SEATD_CLIENT_SWITCH_SESSION:
+            if len(body) != 4:
+                return False
+            return self._send_error(conn, errno.ENOSYS)
+
+        if opcode == SEATD_CLIENT_PING:
+            if len(body) != 0:
+                return False
+            return self._send_all(conn, _SEATD_HDR.pack(SEATD_SERVER_PONG, 0))
+
+        return False
+
+    def _serve(self):
+        clients = {}
+        try:
+            while not self._stop:
+                rlist = [self._wake_r, self._srv] + list(clients.keys())
+                try:
+                    readable, _, _ = select.select(rlist, [], [], 0.5)
+                except (OSError, ValueError):
+                    break
+                if self._wake_r in readable:
+                    try:
+                        os.read(self._wake_r, 64)
+                    except OSError:
+                        pass
+                    if self._stop:
+                        break
+                if self._srv in readable:
+                    while True:
+                        try:
+                            conn, _ = self._srv.accept()
+                        except BlockingIOError:
+                            break
+                        except OSError:
+                            break
+                        conn.setblocking(False)
+                        clients[conn] = bytearray()
+                for conn in list(clients.keys()):
+                    if conn not in readable:
+                        continue
+                    try:
+                        chunk = conn.recv(4096)
+                    except BlockingIOError:
+                        continue
+                    except OSError:
+                        chunk = b""
+                    if not chunk:
+                        clients.pop(conn, None)
+                        try:
+                            conn.close()
+                        except OSError:
+                            pass
+                        continue
+                    buf = clients[conn]
+                    buf += chunk
+                    ok = True
+                    while len(buf) >= 4:
+                        opcode, size = _SEATD_HDR.unpack_from(buf, 0)
+                        if len(buf) < 4 + size:
+                            break
+                        body = bytes(buf[4:4 + size])
+                        del buf[:4 + size]
+                        if not self._handle_msg(conn, opcode, body):
+                            ok = False
+                            break
+                    if not ok:
+                        clients.pop(conn, None)
+                        try:
+                            conn.close()
+                        except OSError:
+                            pass
+        finally:
+            for conn in list(clients.keys()):
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+            clients.clear()
+
+
 class UinputDevices:
     """Lifecycle manager for one worker's simulated uinput devices."""
 
     def __init__(self, worker_id=0, path=UINPUT_PATH, settle_s=0.15, specs=None,
                  udev_dir=UDEV_DIR, sys_root=SYS_ROOT, dev_root=DEV_ROOT,
-                 private_udev=None):
+                 private_udev=None, seat=None):
         self.worker_id = worker_id
         self.path = path
         self.settle_s = settle_s
-        self.specs = list(specs) if specs is not None else device_specs(worker_id)
+        self._specs_explicit = specs is not None
+        self._seat_arg = seat
+        self.seat = seat or "seat0"
+        self.specs = list(specs) if specs is not None else device_specs(worker_id, seat=self.seat)
         self.udev_dir = udev_dir
         self.sys_root = sys_root
         self.dev_root = dev_root
         self.private_udev = private_udev
+        self.private_udev_active = False
         self.fds = []
         self.udev_files = []
         self.devices = []
@@ -355,6 +673,10 @@ class UinputDevices:
     @property
     def names(self):
         return [d["name"] for d in self.devices]
+
+    @property
+    def devnodes(self):
+        return [d["devnode"] for d in self.devices if d.get("devnode")]
 
     def _create_one(self, spec, write_udev):
         bad_keys = sorted(set(spec["keybits"]) & FORBIDDEN_KBD_KEYCODES)
@@ -383,8 +705,11 @@ class UinputDevices:
                 sysname, sys_root=self.sys_root, dev_root=self.dev_root)
             udev_path = None
             if write_udev:
+                props = dict(spec["udev_props"])
+                if not self._specs_explicit or self._seat_arg is not None:
+                    props["ID_SEAT"] = self.seat
                 udev_path = write_udev_entry(
-                    major, minor, spec["udev_props"], udev_dir=self.udev_dir)
+                    major, minor, props, udev_dir=self.udev_dir)
                 self.udev_files.append(udev_path)
             self.devices.append({
                 "name": spec["name"],
@@ -394,6 +719,7 @@ class UinputDevices:
                 "minor": minor,
                 "devnode": devnode,
                 "udev_path": udev_path,
+                "seat": self.seat,
             })
         except Exception:
             if not created:
@@ -410,6 +736,15 @@ class UinputDevices:
             raise OSError(why)
         write_udev = (bool(self.private_udev) if self.private_udev is not None
                       else use_private_udev(self.udev_dir))
+        self.private_udev_active = write_udev
+        if self._seat_arg is not None:
+            self.seat = self._seat_arg
+        elif write_udev:
+            self.seat = default_seat_name(self.worker_id)
+        else:
+            self.seat = os.environ.get("WLFZ_SWAY_SEAT") or "seat0"
+        if not self._specs_explicit:
+            self.specs = device_specs(self.worker_id, seat=self.seat)
         try:
             for spec in self.specs:
                 self._create_one(spec, write_udev)
