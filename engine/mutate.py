@@ -1,0 +1,755 @@
+"""Structure-aware mutators for .wlfz programs, driven by protocols.json.
+
+Public API:
+    M = Mutator(model, ctl=Ctl(...) or None, corpus=[Program,...])
+    child = M.mutate(parent_program)          # one random mutation
+    prog  = M.generate()                       # from-scratch generator
+
+Mutators are weighted so that valid-but-unusual lifecycle/state sequences
+are most likely and pure garbage least.
+"""
+from __future__ import annotations
+
+import random
+import re
+
+import model as M
+from wlfz import (Line, Program, quote, unquote, names_used, names_defined,
+                  rename_line, NAME_RE)
+from model import (Model, analyze, State, BOUNDARY_INTS, BOUNDARY_UINTS,
+                   BOUNDARY_SIZES, INT_MAX, INT_MIN)
+
+CLIENTS = ["c0", "c1", "c2", "c3"]
+
+# A few generically useful fd tokens.
+FD_TOKENS = ["h:shm:4096", "h:shm:0", "h:shm:65536", "h:shm_ro:4096",
+             "h:keymap", "h:devnull", "h:pipe_r", "h:pipe_w"]
+
+RAW_GARBAGE = ["00000000", "ffffffff", "deadbeef", "01000000ffffffff",
+               "0000000008000000", "41414141", "", "00", "ff" * 16]
+
+
+class Ctl:
+    """The `ctl` commands the mutator may insert for a target.
+
+    allow      regexes from the target's ctl policy; commands matching none
+               are never inserted
+    samples    fixed commands to draw from
+    gen        optional fn(rng) -> command
+    gen_ratio  fraction of insertions drawn from gen instead of samples
+    weight     mutator weight of m_ctl
+    """
+
+    def __init__(self, allow=(), samples=(), gen=None, gen_ratio=0.0, weight=4):
+        self.allow = [re.compile(p) for p in allow]
+        self.samples = list(samples)
+        self.gen = gen
+        self.gen_ratio = gen_ratio if gen else 0.0
+        self.weight = weight
+
+
+class Mutator:
+    def __init__(self, model: Model, ctl: Ctl | None = None,
+                 corpus: list[Program] | None = None, rng: random.Random | None = None):
+        self.model = model
+        self.rng = rng or random.Random()
+        self.corpus = corpus or []
+        self.ctl = ctl
+        # (weight, method)
+        self._weighted = [
+            (10, self.m_insert_request),       # valid lifecycle — highest
+            (9,  self.m_mutate_arg),           # arg -> boundary/enum
+            (8,  self.m_new_object_chain),
+            (7,  self.m_surface_lifecycle),    # xdg toplevel + boundary scale + commit
+            (7,  self.m_bind_global),
+            (6,  self.m_op_duplicate),
+            (6,  self.m_op_move),
+            (5,  self.m_op_insert_roundtrip),
+            (5,  self.m_event_ref),
+            (5,  self.m_string_mutate),
+            (5,  self.m_splice),
+            (4,  self.m_op_delete),
+            (4,  self.m_destroy_then_use),
+            (ctl.weight if ctl else 0, self.m_ctl),
+            (3,  self.m_extra_client),
+            (3,  self.m_mid_disconnect),
+            (3,  self.m_req_to_rawreq),
+            (2,  self.m_bind_bad_version),
+            (2,  self.m_rawreq_garbage),
+            (1,  self.m_raw_bytes),            # pure garbage — lowest
+        ]
+
+    # -- entry points -------------------------------------------------------
+
+    def mutate(self, prog: Program, rounds: int | None = None) -> Program:
+        child = prog.copy()
+        n = rounds if rounds is not None else self.rng.choice([1, 1, 1, 2, 2, 3])
+        methods = [m for _, m in self._weighted]
+        weights = [w for w, _ in self._weighted]
+        for _ in range(n):
+            m = self.rng.choices(methods, weights=weights, k=1)[0]
+            try:
+                m(child)
+            except Exception:
+                pass
+        self._enforce_limits(child)
+        return child
+
+    # -- helpers ------------------------------------------------------------
+
+    def _state(self, prog, upto=None):
+        return analyze(prog, self.model, upto)
+
+    def _op_indices(self, prog):
+        return [i for i, l in enumerate(prog.lines) if l.is_op]
+
+    def _rand_live_obj(self, st, iface=None, client=None):
+        objs = st.live_objs(client=client, iface=iface)
+        return self.rng.choice(objs) if objs else None
+
+    def _insert_at(self, prog, idx, line):
+        prog.lines.insert(idx, line)
+
+    def _rand_insert_point(self, prog, after_name=None):
+        idxs = self._op_indices(prog)
+        if not idxs:
+            return len(prog.lines)
+        return self.rng.choice(idxs) + 1
+
+    MAX_OPS = 512          # keep programs small so cases + minimize stay cheap
+    MAX_WAIT_MS = 400      # cap total sleep so a program can't fake a hang (5s)
+
+    def _enforce_limits(self, prog):
+        prune_dangling(prog, self.model)
+        ops = [i for i, l in enumerate(prog.lines) if l.is_op]
+        if len(ops) > self.MAX_OPS:
+            for i in reversed(ops[self.MAX_OPS:]):
+                del prog.lines[i]
+        # clamp total wait time
+        total = 0
+        for l in prog.lines:
+            if l.kind == "wait" and l.fields:
+                try:
+                    v = int(l.fields[0])
+                except ValueError:
+                    v = 0
+                if total + v > self.MAX_WAIT_MS:
+                    l.set_field(0, str(max(0, self.MAX_WAIT_MS - total)))
+                    v = max(0, self.MAX_WAIT_MS - total)
+                total += v
+
+    # -- argument token synthesis ------------------------------------------
+
+    def _arg_token(self, arg, st, client, host_ver=1):
+        """Produce a type-correct argument token for a request arg spec."""
+        t = arg["type"]
+        enum = arg.get("enum")
+        if t == "int":
+            if enum:
+                vals = self.model.enum_values(enum)
+                if vals and self.rng.random() < 0.7:
+                    return "i:%d" % self.rng.choice(vals)
+            return "i:%d" % self.rng.choice(BOUNDARY_INTS)
+        if t == "uint":
+            if enum:
+                vals = self.model.enum_values(enum)
+                if vals and self.rng.random() < 0.7:
+                    return "u:%d" % self.rng.choice(vals)
+            return "u:%d" % self.rng.choice(BOUNDARY_UINTS)
+        if t == "fixed":
+            return "f:%s" % self.rng.choice(["0", "1", "1.25", "-1", "256", "-0.5", "100000"])
+        if t == "string":
+            if arg.get("allow_null") and self.rng.random() < 0.2:
+                return "s:null"
+            return "s:" + quote(self._rand_string())
+        if t == "array":
+            if self.rng.random() < 0.3:
+                return "a:"
+            return "a:" + "".join(self.rng.choice("0123456789abcdef")
+                                  for _ in range(self.rng.choice([2, 8, 16, 64])))
+        if t == "fd":
+            return self.rng.choice(FD_TOKENS)
+        if t == "object":
+            tgt = arg.get("interface")
+            o = self._rand_live_obj(st, iface=tgt, client=client)
+            if o:
+                return "o:" + o.name
+            if arg.get("allow_null"):
+                return "o:null"
+            o2 = self._rand_live_obj(st, client=client)
+            return "o:" + o2.name if o2 else "o:null"
+        if t == "new_id":
+            return None  # handled by caller
+        return "i:0"
+
+    def _int_near(self, cur, boundaries):
+        """Half the time a boundary value, half a small +/- delta from current."""
+        if self.rng.random() < 0.5:
+            return self.rng.choice(boundaries)
+        try:
+            v = int(cur)
+        except ValueError:
+            return self.rng.choice(boundaries)
+        return v + self.rng.choice([-2, -1, 1, 2, 7, -7, 16, 256, -256])
+
+    def _rand_string(self):
+        pool = ["", "A", "WLFZ", "title", "x" * 256, "éè",
+                "%s%n%s", "../../etc", "a\nb",
+                "app_id", "role", "\x00mid", "A" * 4096]
+        return self.rng.choice(pool)
+
+    def _fresh_name(self, prog, base="o"):
+        existing = set()
+        for l in prog.lines:
+            existing.update(names_defined(l))
+        i = 0
+        while True:
+            nm = "%s%d" % (base, i)
+            if nm not in existing:
+                return nm
+            i += 1
+
+    def _build_request_line(self, host, req, st, prog):
+        """Construct a `req host.NAME ...` Line for request spec req on host obj."""
+        fields = ["%s.%s" % (host.name, req["name"])]
+        for a in req["args"]:
+            if a["type"] == "new_id":
+                nm = self._fresh_name(prog)
+                iface = a.get("interface")
+                if iface:
+                    fields.append("new:%s" % nm)
+                else:
+                    # untyped new_id (bind-style): pick an interface + version
+                    gi = self.rng.choice(list(self.model.globals.items())) if self.model.globals else ("wl_output", 1)
+                    fields.append("new:%s:%s:%d" % (nm, gi[0], gi[1]))
+            else:
+                tok = self._arg_token(a, st, host.client, host.version)
+                fields.append(tok if tok is not None else "i:0")
+        return Line("req", fields)
+
+    # -- the mutators -------------------------------------------------------
+
+    def _pick_insert(self, prog):
+        """Choose an insertion index and the liveness state just before it."""
+        idxs = self._op_indices(prog)
+        at = (self.rng.choice(idxs) + 1) if idxs else len(prog.lines)
+        return at, self._state(prog, upto=at)
+
+    def _live_reqs(self, host, exclude_destructor=True):
+        it = self.model.iface(host.iface) if host.iface else None
+        if not it or not it.requests:
+            return []
+        reqs = [r for r in it.requests if r.get("since", 1) <= host.version]
+        if exclude_destructor:
+            nd = [r for r in reqs if r.get("type") != "destructor"]
+            reqs = nd or reqs
+        return reqs
+
+    def m_insert_request(self, prog):
+        at, st = self._pick_insert(prog)
+        objs = st.live_objs()
+        if not objs:
+            return self.m_bind_global(prog)
+        host = self.rng.choice(objs)
+        reqs = self._live_reqs(host)
+        if not reqs:
+            return self.m_bind_global(prog)
+        req = self.rng.choice(reqs)
+        line = self._build_request_line(host, req, st, prog)
+        self._insert_at(prog, at, line)
+
+    def m_mutate_arg(self, prog):
+        reqs = [(i, l) for i, l in enumerate(prog.lines)
+                if l.kind in ("req", "rawreq") and len(l.fields) > 1]
+        if not reqs:
+            return
+        i, line = self.rng.choice(reqs)
+        # field 0 is NAME.request / NAME; for rawreq field 1 is the bare opcode.
+        start = 2 if line.kind == "rawreq" else 1
+        # only mutate plain scalar args, never new_id / fd placeholders
+        cand = [ai for ai in range(start, len(line.fields))
+                if line.fields[ai].split(":", 1)[0] in ("i", "u", "f", "s", "a", "o")]
+        # rawreq: occasionally fuzz the bare opcode itself
+        if line.kind == "rawreq" and self.rng.random() < 0.3:
+            line.set_field(1, str(self.rng.choice([0, 1, 2, 7, 255, 65535, 2 ** 31 - 1])))
+            return
+        if not cand:
+            return
+        ai = self.rng.choice(cand)
+        tok = line.fields[ai]
+        k = tok.split(":", 1)[0]
+        if k == "i":
+            line.set_field(ai, "i:%d" % self._int_near(tok[2:], BOUNDARY_INTS))
+        elif k == "u":
+            line.set_field(ai, "u:%d" % max(0, self._int_near(tok[2:], BOUNDARY_UINTS)))
+        elif k == "f":
+            line.set_field(ai, "f:%s" % self.rng.choice(["7", "0", "-1", "100000", "1.5"]))
+        elif k == "s":
+            line.set_field(ai, "s:" + quote(self._rand_string()))
+        elif k == "a":
+            line.set_field(ai, "a:" + "".join(self.rng.choice("0123456789abcdef")
+                                              for _ in range(self.rng.choice([0, 4, 32]))))
+        elif k == "o":
+            st = self._state(prog, upto=i)
+            o = self._rand_live_obj(st)
+            line.set_field(ai, "o:" + o.name if o else "o:null")
+        else:
+            line.set_field(ai, "i:%d" % self.rng.choice(BOUNDARY_INTS))
+
+    def m_new_object_chain(self, prog):
+        at, st = self._pick_insert(prog)
+        objs = st.live_objs()
+        if not objs:
+            return self.m_bind_global(prog)
+        host = self.rng.choice(objs)
+        news = [(r, ai, tgt) for (r, ai, tgt) in self.model.new_id_requests(host.iface or "")
+                if r.get("since", 1) <= host.version]
+        if not news:
+            return self.m_insert_request(prog)
+        req, ai, tgt = self.rng.choice(news)
+        line = self._build_request_line(host, req, st, prog)
+        self._insert_at(prog, at, line)
+
+    def m_surface_lifecycle(self, prog):
+        """Insert a valid-but-unusual surface lifecycle: create an xdg_toplevel
+        and commit it after a boundary wl_surface.set_buffer_scale (7, 0, -1,
+        INT_MAX...). This exercises surface/xdg commit state-machine edges on
+        unusual scales. Needs wl_compositor + xdg_wm_base live on some client."""
+        g = self.model.globals
+        if "wl_compositor" not in g or "xdg_wm_base" not in g:
+            return self.m_insert_request(prog)
+        at, st = self._pick_insert(prog)
+        comp = self._rand_live_obj(st, iface="wl_compositor")
+        wm = self._rand_live_obj(st, iface="xdg_wm_base")
+        client = (comp or wm).client if (comp or wm) else "c0"
+        lines = []
+        if not st.clients:
+            lines.append(Line("connect", ["c0"])); client = "c0"
+        if comp is None:
+            comp_n = self._fresh_name(prog, "comp")
+            lines.append(Line("bind", [client, comp_n, "wl_compositor", str(g["wl_compositor"])]))
+        else:
+            comp_n = comp.name
+        if wm is None:
+            wm_n = self._fresh_name(prog, "wm")
+            lines.append(Line("bind", [client, wm_n, "xdg_wm_base", str(g["xdg_wm_base"])]))
+        else:
+            wm_n = wm.name
+        s = self._fresh_name(prog, "surf")
+        xs = self._fresh_name(prog, "xs")
+        tl = self._fresh_name(prog, "tl")
+        scale = self.rng.choice([7, 7, 7, 0, -1, 256, INT_MAX, 2, 3])
+        lines += [
+            Line("req", ["%s.create_surface" % comp_n, "new:%s" % s]),
+            Line("req", ["%s.get_xdg_surface" % wm_n, "new:%s" % xs, "o:%s" % s]),
+            Line("req", ["%s.get_toplevel" % xs, "new:%s" % tl]),
+            Line("req", ["%s.commit" % s]),
+            Line("roundtrip", [client]),
+            Line("req", ["%s.set_buffer_scale" % s, "i:%d" % scale]),
+            Line("req", ["%s.commit" % s]),
+            Line("roundtrip", [client]),
+        ]
+        for off, l in enumerate(lines):
+            prog.lines.insert(at + off, l)
+
+    def m_bind_global(self, prog):
+        if not self.model.globals:
+            return
+        st = self._state(prog)
+        client = self.rng.choice(sorted(st.clients)) if st.clients else "c0"
+        if not st.clients:
+            self._insert_at(prog, 0, Line("connect", [client]))
+        iface, maxver = self.rng.choice(list(self.model.globals.items()))
+        ver = self.rng.randint(1, maxver)
+        nm = self._fresh_name(prog, base=iface.split("_")[-1])
+        line = Line("bind", [client, nm, iface, str(ver)])
+        self._insert_at(prog, self._rand_insert_point(prog), line)
+
+    def m_op_duplicate(self, prog):
+        idxs = self._op_indices(prog)
+        if not idxs:
+            return
+        i = self.rng.choice(idxs)
+        prog.lines.insert(i + 1, prog.lines[i].copy())
+
+    def m_op_delete(self, prog):
+        """Delete one op; ops that then reference a name nobody defines are
+        removed by prune_dangling() (they would only be client skips)."""
+        idxs = self._op_indices(prog)
+        if len(idxs) <= 1:
+            return
+        del prog.lines[self.rng.choice(idxs)]
+
+    def m_op_move(self, prog):
+        """Move one op, but only within the window where it stays valid: after
+        the last definition of every name it uses, before the first use of
+        any name it defines (an unconstrained move mostly produced ops the
+        client skips as unknown_name)."""
+        idxs = self._op_indices(prog)
+        if len(idxs) < 2:
+            return
+        i = self.rng.choice(idxs)
+        line = prog.lines.pop(i)
+        uses = set(names_used_strict(line))
+        defs = set(names_defined(line))
+        lo, hi = 0, len(prog.lines)
+        for k, l in enumerate(prog.lines):
+            if not l.is_op:
+                continue
+            if uses and k < i and uses & set(names_defined(l)):
+                lo = k + 1
+            if defs and k >= i and defs & set(names_used(l)):
+                hi = min(hi, k)
+                break
+        if hi < lo:
+            lo = hi = i
+        prog.lines.insert(self.rng.randint(lo, hi), line)
+
+    def m_op_insert_roundtrip(self, prog):
+        st = self._state(prog)
+        client = self.rng.choice(sorted(st.clients)) if st.clients else "c0"
+        op = self.rng.choice([Line("roundtrip", [client]),
+                              Line("dispatch", [client]),
+                              Line("wait", [str(self.rng.choice([0, 1, 5, 20, 100]))])])
+        self._insert_at(prog, self._rand_insert_point(prog), op)
+
+    def m_event_ref(self, prog):
+        """Insert an ack_configure-style request using $serial, or a $ev ref."""
+        at, st = self._pick_insert(prog)
+        # find xdg_surface-like objects with an ack request taking a serial
+        cands = []
+        for o in st.live_objs():
+            it = self.model.iface(o.iface) if o.iface else None
+            if not it:
+                continue
+            for r in it.requests:
+                names = [a["name"] for a in r["args"]]
+                if any("serial" in (nm or "") for nm in names):
+                    cands.append((o, r))
+        if not cands:
+            return self.m_op_insert_roundtrip(prog)
+        o, r = self.rng.choice(cands)
+        fields = ["%s.%s" % (o.name, r["name"])]
+        for a in r["args"]:
+            if a["type"] == "new_id":
+                fields.append("new:" + self._fresh_name(prog))
+            elif "serial" in (a.get("name") or ""):
+                fields.append("u:$serial")
+            elif a["type"] in ("uint", "int") and self.rng.random() < 0.5:
+                fields.append("%s:$ev:%s" % ("u" if a["type"] == "uint" else "i",
+                                             "%s.configure.0" % o.name))
+            else:
+                fields.append(self._arg_token(a, st, o.client) or "i:0")
+        self._insert_at(prog, at, Line("req", fields))
+
+    def m_string_mutate(self, prog):
+        strs = []
+        for i, l in enumerate(prog.lines):
+            if l.kind in ("req", "rawreq"):
+                for ai, t in enumerate(l.fields):
+                    if t.startswith('s:"'):
+                        strs.append((l, ai, t))
+        if not strs:
+            return
+        l, ai, t = self.rng.choice(strs)
+        try:
+            cur = unquote(t[2:])
+        except Exception:
+            cur = ""
+        ops = ["dup", "trunc", "grow", "flip", "fmt", "nul"]
+        op = self.rng.choice(ops)
+        if op == "dup":
+            cur = cur + cur
+        elif op == "trunc":
+            cur = cur[:len(cur) // 2]
+        elif op == "grow":
+            cur = cur + "A" * self.rng.choice([1, 64, 1024])
+        elif op == "flip" and cur:
+            p = self.rng.randrange(len(cur))
+            cur = cur[:p] + self.rng.choice("AZ09 /%\x01") + cur[p + 1:]
+        elif op == "fmt":
+            cur = cur + "%s%n%x"
+        elif op == "nul":
+            cur = cur + "\x00tail"
+        l.set_field(ai, "s:" + quote(cur))
+
+    def m_splice(self, prog):
+        if not self.corpus:
+            return self.m_op_duplicate(prog)
+        donor = self.rng.choice(self.corpus)
+        d_ops = [l for l in donor.lines if l.is_op and l.kind in ("req", "rawreq", "bind", "bind!")]
+        if not d_ops:
+            return
+        k = self.rng.randint(1, min(4, len(d_ops)))
+        start = self.rng.randrange(len(d_ops))
+        chunk = d_ops[start:start + k]
+        at, st = self._pick_insert(prog)
+        dst = self._state(donor)
+        # rename donor-defined names to fresh ones (no collisions); rebind
+        # names the chunk USES but does not define to a live recipient object
+        # of the same interface (same client as the first rebound one); drop
+        # ops whose names cannot be bound (they would be unknown_name skips).
+        mapping, used_fresh = {}, set()
+        client = None
+        out = []
+        for l in chunk:
+            ok = True
+            for nm in names_used_strict(l):
+                if nm in mapping:
+                    continue
+                do = dst.objs.get(nm)
+                cands = st.live_objs(iface=do.iface if do else None, client=client) \
+                    if (do and do.iface) else []
+                if not cands:
+                    ok = False
+                    break
+                pick = self.rng.choice(cands)
+                mapping[nm] = pick.name
+                client = client or pick.client
+            if not ok:
+                for nm in names_defined(l):
+                    mapping.pop(nm, None)
+                continue
+            for nm in names_defined(l):
+                fresh = self._fresh_name(prog, base="sp")
+                while fresh in used_fresh:
+                    fresh = fresh + "x"
+                used_fresh.add(fresh)
+                mapping[nm] = fresh
+            out.append(l)
+        renamed = [rename_line(l, mapping) for l in out]
+        # binds keep the donor's client field; move them onto the host client
+        if client is None and st.clients:
+            client = self.rng.choice(sorted(st.clients))
+        for l in renamed:
+            if l.kind in ("bind", "bind!") and client and l.fields:
+                l.set_field(0, client)
+        for off, l in enumerate(renamed):
+            prog.lines.insert(at + off, l)
+
+    def m_destroy_then_use(self, prog):
+        """Insert a destructor then a later use of the same object (as rawreq)."""
+        at, st = self._pick_insert(prog)
+        for o in self.rng.sample(st.live_objs(), k=len(st.live_objs())):
+            it = self.model.iface(o.iface) if o.iface else None
+            if not it:
+                continue
+            ds = it.destructors()
+            if not ds:
+                continue
+            d = self.rng.choice(ds)
+            prog.lines.insert(at, Line("req", ["%s.%s" % (o.name, d["name"])]))
+            # a later rawreq use-after-destroy on the wire
+            use = [r for r in it.requests if r.get("type") != "destructor"]
+            if use:
+                r = self.rng.choice(use)
+                prog.lines.insert(at + 1, Line("rawreq", [o.name, str(r["opcode"])]))
+            return
+        return self.m_insert_request(prog)
+
+    def m_req_to_rawreq(self, prog):
+        reqs = [l for l in prog.lines if l.kind == "req" and "." in (l.fields[0] if l.fields else "")]
+        if not reqs:
+            return
+        line = self.rng.choice(reqs)
+        obj, _, rq = line.fields[0].partition(".")
+        # find opcode
+        st = self._state(prog)
+        o = st.objs.get(obj)
+        opcode = 0
+        if o and o.iface:
+            it = self.model.iface(o.iface)
+            if it and rq in it.req_by_name:
+                opcode = it.req_by_name[rq]["opcode"]
+        # build rawreq with possibly-wrong args
+        newf = [obj, str(opcode)]
+        for t in line.fields[1:]:
+            if t.startswith("new:"):
+                parts = t.split(":")
+                if len(parts) < 4:
+                    nm = parts[1]
+                    newf.append("new:%s:wl_output:99" % nm)  # wrong version
+                else:
+                    newf.append(t)
+            elif self.rng.random() < 0.4:
+                newf.append(self.rng.choice(["i:2147483647", "o:null", "u:4294967295",
+                                             "o:#305419896", "s:null", "a:"]))
+            else:
+                newf.append(t)
+        line.kind = "rawreq"
+        line.fields = newf
+        line.raw = None
+
+    def m_bind_bad_version(self, prog):
+        if not self.model.globals:
+            return
+        st = self._state(prog)
+        client = self.rng.choice(sorted(st.clients)) if st.clients else "c0"
+        if not st.clients:
+            self._insert_at(prog, 0, Line("connect", [client]))
+        iface, maxver = self.rng.choice(list(self.model.globals.items()))
+        ver = self.rng.choice([0, maxver + 1, maxver + 5, 99, 255])
+        nm = self._fresh_name(prog, base="bad")
+        self._insert_at(prog, self._rand_insert_point(prog),
+                        Line("bind!", [client, nm, iface, str(ver)]))
+
+    def m_rawreq_garbage(self, prog):
+        at, st = self._pick_insert(prog)
+        o = self._rand_live_obj(st)
+        if o:
+            target = o.name
+        else:
+            target = "#%d" % self.rng.choice([1, 2, 0xf00000, 0x12345678])
+        fields = [target, str(self.rng.randint(0, 20))]
+        for _ in range(self.rng.randint(0, 4)):
+            fields.append(self.rng.choice(
+                ["i:2147483647", "i:-2147483648", "u:4294967295", "o:null",
+                 "o:#48879", "s:null", 's:"' + "A" * 32 + '"', "a:deadbeef",
+                 "h:closed", "new:g:wl_output:99"]))
+        self._insert_at(prog, at, Line("rawreq", fields))
+
+    def m_raw_bytes(self, prog):
+        st = self._state(prog)
+        client = self.rng.choice(sorted(st.clients)) if st.clients else "c0"
+        self._insert_at(prog, self._rand_insert_point(prog),
+                        Line("raw", [client, self.rng.choice(RAW_GARBAGE)]))
+
+    def m_extra_client(self, prog):
+        used = set()
+        for l in prog.lines:
+            if l.kind in ("connect",) and l.fields:
+                used.add(l.fields[0])
+        free = [c for c in CLIENTS if c not in used]
+        if not free:
+            return
+        c = free[0]
+        prog.lines.insert(0, Line("connect", [c]))
+        # give it a registry bind
+        if self.model.globals:
+            iface, maxver = self.rng.choice(list(self.model.globals.items()))
+            nm = self._fresh_name(prog, base="x")
+            prog.lines.insert(1, Line("bind", [c, nm, iface, str(self.rng.randint(1, maxver))]))
+
+    def m_mid_disconnect(self, prog):
+        st = self._state(prog)
+        if not st.clients:
+            return
+        c = self.rng.choice(sorted(st.clients))
+        idxs = self._op_indices(prog)
+        if not idxs:
+            return
+        at = self.rng.choice(idxs)
+        prog.lines.insert(at, Line("disconnect", [c]))
+
+    def m_ctl(self, prog):
+        c = self.ctl
+        if not c or not (c.samples or c.gen):
+            return
+        if c.gen and (not c.samples or (c.gen_ratio > 0 and self.rng.random() < c.gen_ratio)):
+            cmd = c.gen(self.rng)
+        else:
+            cmd = self.rng.choice(c.samples)
+        if not self._ctl_ok(cmd):
+            return
+        self._insert_at(prog, self._rand_insert_point(prog),
+                        Line("ctl", [quote(cmd)]))
+
+    def _ctl_ok(self, cmd):
+        if not self.ctl.allow:
+            return False
+        return any(p.match(cmd) for p in self.ctl.allow)
+
+    # -- from-scratch generator --------------------------------------------
+
+    def generate(self, max_ops=None) -> Program:
+        max_ops = max_ops or self.rng.choice([8, 15, 25, 40])
+        prog = Program([Line(None, [], raw="# wlfz v1")])
+        client = "c0"
+        prog.lines.append(Line("connect", [client]))
+        st = State()
+        st.clients.add(client)
+        # bind a handful of globals
+        if self.model.globals:
+            items = list(self.model.globals.items())
+            for _ in range(self.rng.randint(2, 6)):
+                iface, maxver = self.rng.choice(items)
+                ver = self.rng.randint(1, maxver)
+                nm = self._fresh_name(prog, base=iface.split("_")[-1])
+                prog.lines.append(Line("bind", [client, nm, iface, str(ver)]))
+                st.objs[nm] = M.Obj(nm, client, iface, ver)
+        # follow creation chains
+        for _ in range(max_ops):
+            objs = st.live_objs()
+            if not objs:
+                break
+            host = self.rng.choice(objs)
+            it = self.model.iface(host.iface) if host.iface else None
+            if not it or not it.requests:
+                continue
+            reqs = [r for r in it.requests if r.get("type") != "destructor"] or it.requests
+            req = self.rng.choice(reqs)
+            line = self._build_request_line(host, req, st, prog)
+            prog.lines.append(line)
+            # update state for new objects
+            model_apply(st, self.model, line)
+            if self.rng.random() < 0.2:
+                prog.lines.append(Line("roundtrip", [client]))
+        prog.lines.append(Line("roundtrip", [client]))
+        return prog
+
+
+_SERVER_NAME_RE = re.compile(r"^(.*)_(\d+)$")
+
+
+def names_used_strict(line):
+    """Names whose absence makes the CLIENT skip the op (unknown_name):
+    the host of req/rawreq and literal o:NAME args of req. ($ev refs only
+    degrade; rawreq o:NAME args are sent as id 0.)"""
+    out = []
+    if line.kind == "req" and line.fields:
+        out.append(line.fields[0].split(".", 1)[0])
+        for t in line.fields[1:]:
+            if t.startswith("o:") and not t.startswith(("o:#", "o:$")) and t != "o:null":
+                out.append(t[2:])
+    elif line.kind == "rawreq" and line.fields and not line.fields[0].startswith("#"):
+        out.append(line.fields[0])
+    return out
+
+
+def prune_dangling(prog, model):
+    """Drop req/rawreq ops that use a name no earlier op defines. The client
+    skips exactly these as unknown_name (names are only created by bind and
+    new:, plus server-created IFACE_K names, which are kept), so removing
+    them never changes what is sent; it just stops corpus programs from
+    accumulating dead ops. Returns the number of ops dropped."""
+    defined = set()
+    keep, dropped = [], 0
+    for l in prog.lines:
+        if l.is_op and l.kind in ("req", "rawreq"):
+            bad = False
+            for nm in names_used_strict(l):
+                if nm in defined:
+                    continue
+                m = _SERVER_NAME_RE.match(nm)
+                if m and model.iface(m.group(1)):
+                    continue
+                bad = True
+                break
+            if bad:
+                dropped += 1
+                continue
+        if l.is_op:
+            defined.update(names_defined(l))
+        keep.append(l)
+    if dropped:
+        prog.lines = keep
+    return dropped
+
+
+def model_apply(st, model, line):
+    from model import _apply_req
+    if line.kind == "req":
+        try:
+            _apply_req(st, model, line)
+        except Exception:
+            pass

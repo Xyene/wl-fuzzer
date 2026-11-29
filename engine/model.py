@@ -1,0 +1,190 @@
+"""Protocol model loaded from client/protocols.json + a liveness analyzer.
+
+The model answers "what requests can I legally send on this live object?"
+and supplies type-correct argument tokens.  The liveness pass walks a
+Program and tracks, per client, which named objects are alive and at what
+bound version/interface.
+"""
+from __future__ import annotations
+
+import json
+import random
+
+from wlfz import Line, Program, names_defined
+
+INT_MAX = 2 ** 31 - 1
+INT_MIN = -(2 ** 31)
+BOUNDARY_INTS = [0, 1, -1, 7, 255, 256, 65535, INT_MAX, INT_MIN, 1 << 31,
+                 2, 3, 100, -256, 0x7fffffff]
+BOUNDARY_UINTS = [0, 1, 7, 255, 256, 65535, 0xffffffff, 1 << 31, 2, 3, 100]
+BOUNDARY_SIZES = [0, 1, 4, 256, 4096, 65536, 1 << 20, 16 * (1 << 20)]
+
+
+class Interface:
+    def __init__(self, name, data):
+        self.name = name
+        self.version = data.get("version", 1)
+        self.protocol = data.get("protocol")
+        self.requests = data.get("requests", [])
+        self.events = data.get("events", [])
+        self.req_by_name = {r["name"]: r for r in self.requests}
+
+    def destructors(self):
+        return [r for r in self.requests if r.get("type") == "destructor"]
+
+
+class Model:
+    def __init__(self, data):
+        self.raw = data
+        self.interfaces = {n: Interface(n, d)
+                           for n, d in data.get("interfaces", {}).items()}
+        self.enums = data.get("enums", {})
+        self.globals = data.get("globals", {})
+        # interface -> list of request-name producing a new_id of each iface
+        self._factories = None
+
+    @classmethod
+    def load(cls, path):
+        with open(path) as f:
+            return cls(json.load(f))
+
+    def iface(self, name):
+        return self.interfaces.get(name)
+
+    def enum_values(self, enum_ref):
+        d = self.enums.get(enum_ref)
+        return list(d.values()) if d else []
+
+    def new_id_requests(self, iface_name):
+        """Requests on iface that create a new_id, -> (req, arg_index, target_iface)."""
+        out = []
+        it = self.iface(iface_name)
+        if not it:
+            return out
+        for r in it.requests:
+            for ai, a in enumerate(r["args"]):
+                if a["type"] == "new_id":
+                    out.append((r, ai, a.get("interface")))
+        return out
+
+    def factories_for(self, target_iface):
+        """[(host_iface, request)] that create a new_id of target_iface."""
+        if self._factories is None:
+            self._factories = {}
+            for hn, it in self.interfaces.items():
+                for r in it.requests:
+                    for a in r["args"]:
+                        if a["type"] == "new_id" and a.get("interface"):
+                            self._factories.setdefault(a["interface"], []).append((hn, r))
+        return self._factories.get(target_iface, [])
+
+
+# ---- liveness --------------------------------------------------------------
+
+class Obj:
+    __slots__ = ("name", "client", "iface", "version", "alive")
+
+    def __init__(self, name, client, iface, version):
+        self.name = name
+        self.client = client
+        self.iface = iface
+        self.version = version
+        self.alive = True
+
+
+class State:
+    """Result of a liveness pass up to some line index."""
+
+    def __init__(self):
+        self.clients: set[str] = set()
+        self.objs: dict[str, Obj] = {}
+
+    def live_objs(self, client=None, iface=None):
+        out = []
+        for o in self.objs.values():
+            if not o.alive:
+                continue
+            if client and o.client != client:
+                continue
+            if iface and o.iface != iface:
+                continue
+            out.append(o)
+        return out
+
+
+def analyze(prog: Program, model: Model, upto: int | None = None) -> State:
+    st = State()
+    for i, line in enumerate(prog.lines):
+        if upto is not None and i >= upto:
+            break
+        if not line.is_op:
+            continue
+        k = line.kind
+        f = line.fields
+        try:
+            if k == "connect" and f:
+                st.clients.add(f[0])
+            elif k == "disconnect" and f:
+                st.clients.discard(f[0])
+                for o in st.objs.values():
+                    if o.client == f[0]:
+                        o.alive = False
+            elif k in ("bind", "bind!") and len(f) >= 4:
+                client, name, iface_spec, ver = f[0], f[1], f[2], f[3]
+                iface = iface_spec.split("@", 1)[0]
+                try:
+                    v = int(ver)
+                except ValueError:
+                    v = 1
+                st.objs[name] = Obj(name, client, iface, v)
+            elif k == "req" and f:
+                _apply_req(st, model, line)
+            elif k == "rawreq":
+                for nm in names_defined(line):
+                    # untyped new via rawreq: best effort
+                    st.objs.setdefault(nm, Obj(nm, _client_of(st, line), None, 1))
+        except Exception:
+            pass
+    return st
+
+
+def _client_of(st, line):
+    # resolve client owning the first object referenced
+    for o in st.objs.values():
+        pass
+    return "c0"
+
+
+def _apply_req(st, model, line):
+    f = line.fields
+    obj_name, _, req_name = f[0].partition(".")
+    host = st.objs.get(obj_name)
+    client = host.client if host else "c0"
+    # new_id args create objects
+    for t in f[1:]:
+        if t.startswith("new:"):
+            parts = t.split(":")
+            nm = parts[1]
+            if len(parts) >= 4:
+                iface, ver = parts[2], parts[3]
+                try:
+                    v = int(ver)
+                except ValueError:
+                    v = 1
+                st.objs[nm] = Obj(nm, client, iface, v)
+            else:
+                # typed new_id: look up interface from signature
+                iface = None
+                ver = host.version if host else 1
+                if host:
+                    it = model.iface(host.iface)
+                    if it and req_name in it.req_by_name:
+                        for a in it.req_by_name[req_name]["args"]:
+                            if a["type"] == "new_id":
+                                iface = a.get("interface")
+                st.objs[nm] = Obj(nm, client, iface, ver)
+    # destructor kills the host proxy
+    if host:
+        it = model.iface(host.iface)
+        if it and req_name in it.req_by_name and it.req_by_name[req_name].get("type") == "destructor":
+            host.alive = False

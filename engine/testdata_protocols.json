@@ -1,0 +1,55 @@
+{
+  "interfaces": {
+    "wl_compositor": {"version": 6, "protocol": "wayland", "requests": [
+      {"name": "create_surface", "opcode": 0, "since": 1, "type": null,
+       "args": [{"name": "id", "type": "new_id", "interface": "wl_surface", "allow_null": false, "enum": null}]},
+      {"name": "create_region", "opcode": 1, "since": 1, "type": null,
+       "args": [{"name": "id", "type": "new_id", "interface": "wl_region", "allow_null": false, "enum": null}]}
+    ], "events": []},
+    "wl_surface": {"version": 6, "protocol": "wayland", "requests": [
+      {"name": "destroy", "opcode": 0, "since": 1, "type": "destructor", "args": []},
+      {"name": "attach", "opcode": 1, "since": 1, "type": null,
+       "args": [{"name": "buffer", "type": "object", "interface": "wl_buffer", "allow_null": true, "enum": null},
+                {"name": "x", "type": "int", "interface": null, "allow_null": false, "enum": null},
+                {"name": "y", "type": "int", "interface": null, "allow_null": false, "enum": null}]},
+      {"name": "set_buffer_scale", "opcode": 8, "since": 3, "type": null,
+       "args": [{"name": "scale", "type": "int", "interface": null, "allow_null": false, "enum": null}]},
+      {"name": "commit", "opcode": 6, "since": 1, "type": null, "args": []}
+    ], "events": []},
+    "wl_region": {"version": 6, "protocol": "wayland", "requests": [
+      {"name": "destroy", "opcode": 0, "since": 1, "type": "destructor", "args": []}
+    ], "events": []},
+    "xdg_wm_base": {"version": 5, "protocol": "xdg_shell", "requests": [
+      {"name": "destroy", "opcode": 0, "since": 1, "type": "destructor", "args": []},
+      {"name": "get_xdg_surface", "opcode": 2, "since": 1, "type": null,
+       "args": [{"name": "id", "type": "new_id", "interface": "xdg_surface", "allow_null": false, "enum": null},
+                {"name": "surface", "type": "object", "interface": "wl_surface", "allow_null": false, "enum": null}]}
+    ], "events": []},
+    "xdg_surface": {"version": 5, "protocol": "xdg_shell", "requests": [
+      {"name": "destroy", "opcode": 0, "since": 1, "type": "destructor", "args": []},
+      {"name": "get_toplevel", "opcode": 1, "since": 1, "type": null,
+       "args": [{"name": "id", "type": "new_id", "interface": "xdg_toplevel", "allow_null": false, "enum": null}]},
+      {"name": "ack_configure", "opcode": 4, "since": 1, "type": null,
+       "args": [{"name": "serial", "type": "uint", "interface": null, "allow_null": false, "enum": null}]}
+    ], "events": [
+      {"name": "configure", "opcode": 0, "since": 1,
+       "args": [{"name": "serial", "type": "uint", "interface": null, "allow_null": false, "enum": null}]}
+    ]},
+    "xdg_toplevel": {"version": 5, "protocol": "xdg_shell", "requests": [
+      {"name": "destroy", "opcode": 0, "since": 1, "type": "destructor", "args": []},
+      {"name": "set_title", "opcode": 2, "since": 1, "type": null,
+       "args": [{"name": "title", "type": "string", "interface": null, "allow_null": false, "enum": null}]},
+      {"name": "set_app_id", "opcode": 3, "since": 1, "type": null,
+       "args": [{"name": "app_id", "type": "string", "interface": null, "allow_null": false, "enum": null}]},
+      {"name": "set_maximized", "opcode": 9, "since": 1, "type": null, "args": []}
+    ], "events": [
+      {"name": "configure", "opcode": 0, "since": 1,
+       "args": [{"name": "width", "type": "int", "interface": null, "allow_null": false, "enum": null},
+                {"name": "height", "type": "int", "interface": null, "allow_null": false, "enum": null},
+                {"name": "states", "type": "array", "interface": null, "allow_null": false, "enum": null}]}
+    ]}
+  },
+  "enums": {"xdg_toplevel.resize_edge": {"none": 0, "top": 1, "bottom": 2}},
+  "globals": {"wl_compositor": 6, "wl_subcompositor": 1, "wl_shm": 2,
+              "xdg_wm_base": 5, "wl_seat": 9, "wl_output": 4}
+}
