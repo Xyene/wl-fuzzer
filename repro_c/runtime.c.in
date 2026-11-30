@@ -1,0 +1,860 @@
+/* ============================ wlfz repro runtime ============================
+ * Fixed scaffold shared by every generated repro.c. It mirrors the wl-fuzzer
+ * reference client (client/src/run.c) op-for-op: generic event capture for
+ * $serial / $ev / $new, server-object adoption and auto-naming, wl_registry
+ * bind with version clamping, the raw wire encoder for rawreq / raw (fds via
+ * SCM_RIGHTS), shm / keymap / pipe / listen-socket fds, `ctl` through the
+ * target's transport (targets/<name>/ctl.c, inlined by wlfz2c.py), and
+ * bounded roundtrip / dispatch / wait. Typed requests (the DSL
+ * `req` op) are emitted as the generated libwayland wrapper calls directly.
+ * ===========================================================================*/
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <time.h>
+#include <unistd.h>
+#include <wayland-client-core.h>
+/* core protocol (wl_display/wl_registry/wl_callback/...) comes from the
+ * generated "wayland-core-client-protocol.h" included just below RT_IFACES
+ * declarations -- never the system <wayland-client.h>, which is too old. */
+
+#define RT_MAX_CLIENTS 4
+#define RT_MAX_ARGS 20
+#define RT_MAX_FDS_MSG 28
+#define RT_RAW_ID_BASE 0x00f00000u
+#define RT_ROUNDTRIP_MS 2000
+#define RT_MAX_SHM_ONE (16u << 20)
+
+/* ---- event metadata (generated RT_IFACES follows these types) ---- */
+struct rt_argm { char type; const char *name; const char *iface; };
+struct rt_evm  { const char *name; int destructor; int nargs; const struct rt_argm *args; };
+struct rt_iface {
+	const char *name;
+	const struct wl_interface *wl;
+	int nev;
+	const struct rt_evm *evs;
+};
+extern const struct rt_iface RT_IFACES[];
+extern const int RT_N_IFACES;
+
+/*@@SPLIT@@*/
+
+/* ---- stored event values, per object per event ---- */
+struct rt_evrec {
+	char ev[64];
+	int valid;
+	uint64_t seq, consumed;
+	int nargs;
+	uint32_t v[RT_MAX_ARGS];
+	char *s[RT_MAX_ARGS];
+	int sv[RT_MAX_ARGS];
+};
+
+struct rt_obj {
+	char *name;
+	int ci, gen;
+	uint32_t id;
+	struct wl_proxy *proxy;
+	const struct wl_interface *wl;
+	const struct rt_iface *meta;
+	uint32_t version;
+	int alive, is_display, server_created;
+	struct rt_evrec **evs;
+	int nevs, capevs;
+};
+
+struct rt_global { uint32_t name; char *iface; uint32_t ver; int removed; };
+
+struct rt_client {
+	int connected, dead, gen;
+	struct wl_display *d;
+	int fd;
+	struct rt_obj *display, *registry;
+	struct rt_global *globals;
+	int nglobals, capglobals;
+	uint32_t serial;
+	int have_serial;
+	uint32_t next_raw_id;
+	struct rt_obj **srv;
+	int nsrv, capsrv;
+};
+
+static struct rt_client rt_c[RT_MAX_CLIENTS];
+static struct rt_obj **rt_objs;
+static int rt_nobjs, rt_capobjs;
+static int rt_gen_counter;
+static uint64_t rt_evseq;
+static int rt_keep[256];
+static int rt_nkeep;
+static uint64_t rt_shm_total;
+
+/* keymap (same build as the reference client) */
+static char *rt_keymap_str;
+static size_t rt_keymap_len;        /* including NUL */
+static int rt_keymap_tried;
+
+static int64_t rt_now_ms(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static void *rt_xcalloc(size_t n, size_t s)
+{
+	void *p = calloc(n ? n : 1, s ? s : 1);
+	if (!p) { fprintf(stderr, "repro: out of memory\n"); exit(4); }
+	return p;
+}
+
+static char *rt_xstrdup(const char *s) { char *r = strdup(s ? s : ""); if (!r) exit(4); return r; }
+
+static size_t rt_pad4(size_t n) { return (n + 3) & ~(size_t)3; }
+
+static const struct rt_iface *rt_meta(const char *name)
+{
+	if (!name) return NULL;
+	for (int i = 0; i < RT_N_IFACES; i++)
+		if (!strcmp(RT_IFACES[i].name, name))
+			return &RT_IFACES[i];
+	return NULL;
+}
+
+const struct wl_interface *rt_wl_iface(const char *name)
+{
+	const struct rt_iface *m = rt_meta(name);
+	return m ? m->wl : NULL;
+}
+
+/* ---- name -> object table (an object may have several names/aliases; last
+ * writer wins per name, mirroring the reference client's hashtable) ---- */
+struct rt_nameent { char *key; struct rt_obj *o; };
+static struct rt_nameent *rt_names;
+static int rt_nnames, rt_capnames;
+
+static struct rt_obj *rt_lookup(const char *name)
+{
+	if (!name) return NULL;
+	for (int i = 0; i < rt_nnames; i++)
+		if (!strcmp(rt_names[i].key, name))
+			return rt_names[i].o;
+	return NULL;
+}
+
+/* A connection is dead once it hit a protocol error (wl_display.error): the
+ * reference client then skips every remaining op on it. Marshalling on such a
+ * proxy crashes libwayland, so rt_proxy returns NULL and generated req guards
+ * skip the op. ctl ops are out of band and keep running. */
+static int rt_conn_live(int ci)
+{
+	struct rt_client *c = &rt_c[ci];
+	if (!c->connected || c->dead) return 0;
+	if (c->d && wl_display_get_error(c->d)) { c->dead = 1; return 0; }
+	return 1;
+}
+
+struct wl_proxy *rt_proxy(const char *name)
+{
+	struct rt_obj *o = rt_lookup(name);
+	if (!o || !o->proxy || !o->alive) return NULL;
+	if (o->gen != rt_c[o->ci].gen || !rt_conn_live(o->ci)) return NULL;
+	return o->proxy;
+}
+
+uint32_t rt_proxy_id(struct wl_proxy *p) { return p ? wl_proxy_get_id(p) : 0; }
+
+static struct rt_obj *rt_find_by_id(int ci, uint32_t id)
+{
+	for (int i = rt_nobjs - 1; i >= 0; i--) {
+		struct rt_obj *o = rt_objs[i];
+		if (o->ci == ci && o->gen == rt_c[ci].gen && o->id == id && o->alive)
+			return o;
+	}
+	return NULL;
+}
+
+static struct rt_obj *rt_new_obj(int ci, const struct rt_iface *m, const struct wl_interface *wl,
+				 uint32_t id, uint32_t ver, struct wl_proxy *proxy)
+{
+	struct rt_obj *o = rt_xcalloc(1, sizeof *o);
+	o->ci = ci; o->gen = rt_c[ci].gen; o->meta = m; o->wl = wl;
+	o->id = id; o->version = ver; o->proxy = proxy; o->alive = 1;
+	if (rt_nobjs == rt_capobjs) {
+		rt_capobjs = rt_capobjs ? rt_capobjs * 2 : 64;
+		rt_objs = realloc(rt_objs, rt_capobjs * sizeof *rt_objs);
+		if (!rt_objs) exit(4);
+	}
+	rt_objs[rt_nobjs++] = o;
+	return o;
+}
+
+static void rt_name_obj(struct rt_obj *o, const char *name, int overwrite)
+{
+	if (!name) return;
+	if (!overwrite && rt_lookup(name)) return;
+	for (int i = 0; i < rt_nnames; i++)
+		if (!strcmp(rt_names[i].key, name)) { rt_names[i].o = o; return; }
+	if (rt_nnames == rt_capnames) {
+		rt_capnames = rt_capnames ? rt_capnames * 2 : 64;
+		rt_names = realloc(rt_names, rt_capnames * sizeof *rt_names);
+		if (!rt_names) exit(4);
+	}
+	rt_names[rt_nnames].key = rt_xstrdup(name);
+	rt_names[rt_nnames].o = o;
+	rt_nnames++;
+	if (!o->name) o->name = rt_xstrdup(name);   /* first name, for debugging */
+}
+
+/* ---- event dispatcher (capture + adopt + fd close) ---- */
+static int rt_dispatcher(const void *data, void *target, uint32_t opcode,
+			 const struct wl_message *msg, union wl_argument *args);
+
+static void rt_register_proxy(int ci, struct rt_obj *o)
+{
+	if (wl_proxy_add_dispatcher(o->proxy, rt_dispatcher, NULL, o) != 0)
+		wl_proxy_set_user_data(o->proxy, o);
+	(void)ci;
+}
+
+static void rt_adopt_server(int ci, struct wl_proxy *np, const struct wl_interface *iface)
+{
+	struct rt_client *c = &rt_c[ci];
+	const struct rt_iface *m = iface ? rt_meta(iface->name) : NULL;
+	struct rt_obj *no = rt_new_obj(ci, m, iface, wl_proxy_get_id(np),
+				       wl_proxy_get_version(np), np);
+	no->server_created = 1;
+	rt_register_proxy(ci, no);
+	int k = 0;
+	for (int i = 0; i < c->nsrv; i++)
+		if (c->srv[i]->meta == m)
+			k++;
+	if (c->nsrv == c->capsrv) {
+		c->capsrv = c->capsrv ? c->capsrv * 2 : 16;
+		c->srv = realloc(c->srv, c->capsrv * sizeof *c->srv);
+		if (!c->srv) exit(4);
+	}
+	c->srv[c->nsrv++] = no;
+	if (m) {
+		char nm[192];
+		snprintf(nm, sizeof nm, "%s_%d", m->name, k);
+		rt_name_obj(no, nm, 0);
+		snprintf(nm, sizeof nm, "c%d_%s_%d", ci, m->name, k);
+		rt_name_obj(no, nm, 0);
+	}
+}
+
+static struct rt_evrec *rt_evrec_for(struct rt_obj *o, const char *ev)
+{
+	for (int i = 0; i < o->nevs; i++)
+		if (!strcmp(o->evs[i]->ev, ev))
+			return o->evs[i];
+	struct rt_evrec *r = rt_xcalloc(1, sizeof *r);
+	snprintf(r->ev, sizeof r->ev, "%s", ev);
+	if (o->nevs == o->capevs) {
+		o->capevs = o->capevs ? o->capevs * 2 : 8;
+		o->evs = realloc(o->evs, o->capevs * sizeof *o->evs);
+		if (!o->evs) exit(4);
+	}
+	o->evs[o->nevs++] = r;
+	return r;
+}
+
+static int rt_dispatcher(const void *data, void *target, uint32_t opcode,
+			 const struct wl_message *msg, union wl_argument *args)
+{
+	(void)data; (void)opcode;
+	struct wl_proxy *p = target;
+	struct rt_obj *o = wl_proxy_get_user_data(p);
+	int ci = o ? o->ci : -1;
+	struct rt_client *c = ci >= 0 ? &rt_c[ci] : NULL;
+
+	/* capture values if this event is in our meta */
+	const struct rt_evm *em = NULL;
+	if (o && o->meta)
+		for (int i = 0; i < o->meta->nev; i++)
+			if (!strcmp(o->meta->evs[i].name, msg->name)) { em = &o->meta->evs[i]; break; }
+	if (o && em) {
+		struct rt_evrec *r = rt_evrec_for(o, msg->name);
+		for (int j = 0; j < RT_MAX_ARGS; j++) { free(r->s[j]); r->s[j] = NULL; r->sv[j] = 0; }
+		r->valid = 1;
+		r->nargs = em->nargs;
+		r->seq = ++rt_evseq;
+		for (int j = 0; j < em->nargs && j < RT_MAX_ARGS; j++) {
+			const struct rt_argm *am = &em->args[j];
+			union wl_argument *a = &args[j];
+			switch (am->type) {
+			case 'i': case 'u': case 'f': case 'h': r->v[j] = a->u; break;
+			case 's': r->s[j] = a->s ? rt_xstrdup(a->s) : NULL; r->sv[j] = 1; break;
+			case 'o': case 'n':
+				r->v[j] = a->o ? wl_proxy_get_id((struct wl_proxy *)a->o) : 0; break;
+			case 'a': r->v[j] = a->a ? (uint32_t)a->a->size : 0; break;
+			}
+			if (c && (am->type == 'u' || am->type == 'i') && !strcmp(am->name, "serial")) {
+				c->serial = a->u; c->have_serial = 1;
+			}
+		}
+	}
+
+	/* registry: track globals */
+	if (c && o == c->registry) {
+		if (!strcmp(msg->name, "global")) {
+			if (c->nglobals == c->capglobals) {
+				c->capglobals = c->capglobals ? c->capglobals * 2 : 64;
+				c->globals = realloc(c->globals, c->capglobals * sizeof *c->globals);
+				if (!c->globals) exit(4);
+			}
+			struct rt_global *g = &c->globals[c->nglobals++];
+			g->name = args[0].u; g->iface = rt_xstrdup(args[1].s);
+			g->ver = args[2].u; g->removed = 0;
+		} else if (!strcmp(msg->name, "global_remove")) {
+			for (int i = 0; i < c->nglobals; i++)
+				if (c->globals[i].name == args[0].u) c->globals[i].removed = 1;
+		}
+	}
+
+	/* fds are ours to close; adopt server-created new_id proxies */
+	int si = 0;
+	for (const char *s = msg->signature; *s; s++) {
+		if ((*s >= '0' && *s <= '9') || *s == '?') continue;
+		if (si >= RT_MAX_ARGS) break;
+		if (*s == 'h' && args[si].h >= 0) close(args[si].h);
+		else if (*s == 'n' && args[si].o && ci >= 0)
+			rt_adopt_server(ci, (struct wl_proxy *)args[si].o, msg->types[si]);
+		si++;
+	}
+
+	/* destructor events kill the proxy */
+	if (o && em && em->destructor && !o->is_display && o->proxy == p) {
+		wl_proxy_destroy(p);
+		o->alive = 0; o->proxy = NULL;
+	}
+	return 0;
+}
+
+/* ---- connection pumping (bounded) ---- */
+static int rt_read_events(int ci, int timeout_ms)
+{
+	struct rt_client *c = &rt_c[ci];
+	if (wl_display_dispatch_pending(c->d) < 0) return -1;
+	int guard = 0;
+	while (wl_display_prepare_read(c->d) != 0) {
+		if (wl_display_dispatch_pending(c->d) < 0) return -1;
+		if (++guard > 1000) return 0;
+	}
+	struct pollfd pf = {.fd = c->fd, .events = POLLIN};
+	int r = poll(&pf, 1, timeout_ms);
+	if (r <= 0) { wl_display_cancel_read(c->d); return 0; }
+	if (wl_display_read_events(c->d) < 0) return -1;
+	if (wl_display_dispatch_pending(c->d) < 0) return -1;
+	return 1;
+}
+
+static int rt_flush(int ci, int64_t end)
+{
+	struct rt_client *c = &rt_c[ci];
+	for (;;) {
+		if (wl_display_flush(c->d) >= 0) return 0;
+		if (errno != EAGAIN) return wl_display_get_error(c->d) ? -1 : 0;
+		if (rt_now_ms() >= end) return -2;
+		struct pollfd pf = {.fd = c->fd, .events = POLLOUT};
+		poll(&pf, 1, 20);
+		if (rt_read_events(ci, 0) < 0) return -1;
+	}
+}
+
+struct rt_syncdata { int done; };
+static int rt_sync_disp(const void *data, void *t, uint32_t op,
+			const struct wl_message *m, union wl_argument *a)
+{
+	(void)t; (void)op; (void)m; (void)a;
+	((struct rt_syncdata *)data)->done = 1;
+	return 0;
+}
+
+/* bounded wl_display.sync roundtrip */
+static void rt_roundtrip(int ci)
+{
+	struct rt_client *c = &rt_c[ci];
+	if (!c->connected || c->dead) return;
+	if (wl_display_get_error(c->d)) { c->dead = 1; return; }
+	struct rt_syncdata sd = {0};
+	struct wl_proxy *cb = wl_proxy_marshal_flags((struct wl_proxy *)c->d, 0 /* sync */,
+						     &wl_callback_interface, 1, 0, NULL);
+	if (!cb) { c->dead = 1; return; }
+	wl_proxy_add_dispatcher(cb, rt_sync_disp, &sd, NULL);
+	int64_t end = rt_now_ms() + RT_ROUNDTRIP_MS;
+	for (;;) {
+		int f = rt_flush(ci, end);
+		if (f == -1) { c->dead = 1; break; }
+		if (sd.done) break;
+		int64_t rem = end - rt_now_ms();
+		if (f == -2 || rem <= 0) break;
+		if (rt_read_events(ci, rem > 100 ? 100 : (int)rem) < 0) { c->dead = 1; break; }
+		if (sd.done) break;
+	}
+	wl_proxy_destroy(cb);
+	if (wl_display_get_error(c->d)) c->dead = 1;
+}
+
+void rt_dispatch(int ci)
+{
+	struct rt_client *c = &rt_c[ci];
+	if (!c->connected || c->dead) return;
+	rt_flush(ci, rt_now_ms() + 200);
+	for (int i = 0; i < 64; i++)
+		if (rt_read_events(ci, 0) <= 0) break;
+	if (wl_display_get_error(c->d)) c->dead = 1;
+}
+
+void rt_flush_now(int ci)
+{
+	struct rt_client *c = &rt_c[ci];
+	if (c->connected && !c->dead) {
+		rt_flush(ci, rt_now_ms() + RT_ROUNDTRIP_MS);
+		if (wl_display_get_error(c->d)) c->dead = 1;
+	}
+}
+
+void rt_wait(int ms)
+{
+	if (ms > 100) ms = 100;
+	struct timespec ts = {.tv_sec = ms / 1000, .tv_nsec = (long)(ms % 1000) * 1000000};
+	while (nanosleep(&ts, &ts) < 0 && errno == EINTR) ;
+}
+
+/* ---- connect / disconnect ---- */
+void rt_connect(int ci)
+{
+	struct rt_client *c = &rt_c[ci];
+	if (c->connected) return;
+	struct wl_display *d = wl_display_connect(NULL);
+	if (!d) { fprintf(stderr, "repro: cannot connect to compositor\n"); exit(3); }
+	int gen = ++rt_gen_counter;
+	memset(c, 0, sizeof *c);
+	c->connected = 1; c->d = d; c->fd = wl_display_get_fd(d);
+	c->gen = gen; c->next_raw_id = RT_RAW_ID_BASE;
+	c->display = rt_new_obj(ci, rt_meta("wl_display"), &wl_display_interface, 1, 1, (struct wl_proxy *)d);
+	c->display->is_display = 1;
+	char nm[32]; snprintf(nm, sizeof nm, "c%d_display", ci); rt_name_obj(c->display, nm, 1);
+	struct wl_proxy *reg = wl_proxy_marshal_flags((struct wl_proxy *)d, 1 /* get_registry */,
+						      &wl_registry_interface, 1, 0, NULL);
+	c->registry = rt_new_obj(ci, rt_meta("wl_registry"), &wl_registry_interface,
+				 wl_proxy_get_id(reg), 1, reg);
+	rt_register_proxy(ci, c->registry);
+	snprintf(nm, sizeof nm, "c%d_registry", ci); rt_name_obj(c->registry, nm, 1);
+	rt_roundtrip(ci);       /* collect globals */
+}
+
+void rt_disconnect(int ci);
+
+static void rt_free_obj(struct rt_obj *o)
+{
+	for (int i = 0; i < o->nevs; i++) {
+		for (int j = 0; j < RT_MAX_ARGS; j++) free(o->evs[i]->s[j]);
+		free(o->evs[i]);
+	}
+	free(o->evs);
+	free(o->name);
+	free(o);
+}
+
+/* Reset all state between recorded programs: the reference client runs each
+ * program with fresh connections and a fresh name scope. */
+void rt_reset(void)
+{
+	for (int ci = 0; ci < RT_MAX_CLIENTS; ci++)
+		if (rt_c[ci].connected)
+			rt_disconnect(ci);
+	for (int i = 0; i < rt_nobjs; i++)
+		rt_free_obj(rt_objs[i]);
+	free(rt_objs); rt_objs = NULL; rt_nobjs = rt_capobjs = 0;
+	for (int i = 0; i < rt_nnames; i++)
+		free(rt_names[i].key);
+	free(rt_names); rt_names = NULL; rt_nnames = rt_capnames = 0;
+	for (int i = 0; i < rt_nkeep; i++)
+		close(rt_keep[i]);
+	rt_nkeep = 0;
+	rt_shm_total = 0;
+	target_program_end();
+	target_program_begin();
+}
+
+void rt_disconnect(int ci)
+{
+	struct rt_client *c = &rt_c[ci];
+	if (!c->connected) return;
+	if (!c->dead) rt_roundtrip(ci);
+	for (int i = 0; i < rt_nobjs; i++) {
+		struct rt_obj *o = rt_objs[i];
+		if (o->ci != ci || o->gen != c->gen) continue;
+		o->proxy = NULL; o->alive = 0;
+	}
+	wl_display_disconnect(c->d);
+	for (int i = 0; i < c->nglobals; i++) free(c->globals[i].iface);
+	free(c->globals); free(c->srv);
+	int gen = c->gen; memset(c, 0, sizeof *c); c->gen = gen; c->fd = -1;
+}
+
+/* ---- bind with version clamping ---- */
+struct wl_proxy *rt_bind(int ci, const char *name, const char *iface,
+			 const struct wl_interface *wl, int k, uint32_t ver, int bang)
+{
+	struct rt_client *c = &rt_c[ci];
+	if (!c->connected || c->dead || !c->registry || !c->registry->proxy) return NULL;
+	struct rt_global *g = NULL;
+	int seen = 0;
+	for (int i = 0; i < c->nglobals; i++) {
+		if (c->globals[i].removed || strcmp(c->globals[i].iface, iface)) continue;
+		if (seen++ == k) { g = &c->globals[i]; break; }
+	}
+	if (!g) { fprintf(stderr, "repro: bind %s: no such global\n", iface); return NULL; }
+	if (!bang) { if (ver > g->ver) ver = g->ver; if (ver < 1) ver = 1; }
+	union wl_argument a[4];
+	a[0].u = g->name; a[1].s = wl->name; a[2].u = ver; a[3].o = NULL;
+	struct wl_proxy *np = wl_proxy_marshal_array_flags(c->registry->proxy, 0, wl, ver, 0, a);
+	if (!np) return NULL;
+	struct rt_obj *no = rt_new_obj(ci, rt_meta(iface), wl, wl_proxy_get_id(np), ver, np);
+	rt_register_proxy(ci, no);
+	rt_name_obj(no, name, 1);
+	return np;
+}
+
+/* register a typed-request new_id result */
+void rt_register(int ci, const char *name, struct wl_proxy *np, const struct wl_interface *wl)
+{
+	if (!np) return;
+	struct rt_obj *no = rt_new_obj(ci, wl ? rt_meta(wl->name) : NULL, wl,
+				       wl_proxy_get_id(np), wl_proxy_get_version(np), np);
+	rt_register_proxy(ci, no);
+	rt_name_obj(no, name, 1);
+}
+
+/* mark a named object destroyed (destructor request already marshalled) */
+void rt_killed(const char *name)
+{
+	struct rt_obj *o = rt_lookup(name);
+	if (o) { o->alive = 0; o->proxy = NULL; }
+}
+
+/* ---- value resolution for generated code ---- */
+uint32_t rt_serial(int ci) { return rt_c[ci].have_serial ? rt_c[ci].serial : 0; }
+
+static void rt_keymap_init(void);
+uint32_t rt_keymap_size(void) { rt_keymap_init(); return (uint32_t)rt_keymap_len; }
+
+static struct rt_evrec *rt_ev_lookup(int ci, const char *name, const char *ev, int idx,
+				     const struct rt_argm **am_out)
+{
+	(void)ci;
+	struct rt_obj *o = rt_lookup(name);
+	if (!o || !o->meta) return NULL;
+	const struct rt_evm *em = NULL;
+	for (int i = 0; i < o->meta->nev; i++)
+		if (!strcmp(o->meta->evs[i].name, ev)) { em = &o->meta->evs[i]; break; }
+	if (!em || idx >= em->nargs) return NULL;
+	struct rt_evrec *r = NULL;
+	for (int i = 0; i < o->nevs; i++)
+		if (!strcmp(o->evs[i]->ev, ev)) { r = o->evs[i]; break; }
+	if (!r || !r->valid) return NULL;
+	if (am_out) *am_out = &em->args[idx];
+	return r;
+}
+
+uint32_t rt_ev_u(int ci, const char *name, const char *ev, int idx, int want_fixed)
+{
+	const struct rt_argm *am;
+	struct rt_evrec *r = rt_ev_lookup(ci, name, ev, idx, &am);
+	if (!r || am->type == 's') return 0;
+	if (am->type == 'a') return r->v[idx];
+	uint32_t v = r->v[idx];
+	if (want_fixed && am->type != 'f') return (uint32_t)wl_fixed_from_int((int32_t)v);
+	if (!want_fixed && am->type == 'f') return (uint32_t)wl_fixed_to_int((wl_fixed_t)v);
+	return v;
+}
+
+const char *rt_ev_s(int ci, const char *name, const char *ev, int idx)
+{
+	const struct rt_argm *am;
+	struct rt_evrec *r = rt_ev_lookup(ci, name, ev, idx, &am);
+	if (!r || am->type != 's' || !r->sv[idx]) return "";
+	return r->s[idx] ? r->s[idx] : "";
+}
+
+struct wl_proxy *rt_ev_obj(int ci, const char *name, const char *ev, int idx)
+{
+	const struct rt_argm *am;
+	struct rt_evrec *r = rt_ev_lookup(ci, name, ev, idx, &am);
+	struct rt_obj *src = rt_lookup(name);
+	if (!r || !src || (am->type != 'o' && am->type != 'n') || !r->v[idx]) return NULL;
+	struct rt_obj *o = rt_find_by_id(src->ci, r->v[idx]);
+	return o ? o->proxy : NULL;
+}
+
+struct wl_proxy *rt_new_srv(int ci, const char *iface, int k)
+{
+	struct rt_client *c = &rt_c[ci];
+	const struct rt_iface *m = rt_meta(iface);
+	int seen = 0;
+	for (int i = 0; m && i < c->nsrv; i++)
+		if (c->srv[i]->meta == m && seen++ == k) return c->srv[i]->proxy;
+	return NULL;
+}
+
+/* 'once' ($ev!) staleness: has this (name,ev) a fresh value since last consume? */
+int rt_ev_stale(int ci, const char *name, const char *ev)
+{
+	struct rt_obj *o = rt_lookup(name);
+	if (!o) return 1;
+	for (int i = 0; i < o->nevs; i++)
+		if (!strcmp(o->evs[i]->ev, ev))
+			return o->evs[i]->seq == o->evs[i]->consumed;
+	(void)ci;
+	return 1;
+}
+void rt_ev_consume(int ci, const char *name, const char *ev)
+{
+	(void)ci;
+	struct rt_obj *o = rt_lookup(name);
+	if (!o) return;
+	for (int i = 0; i < o->nevs; i++)
+		if (!strcmp(o->evs[i]->ev, ev)) o->evs[i]->consumed = o->evs[i]->seq;
+}
+
+/* ---- fds ---- */
+static void rt_keep_fd(int fd) { if (rt_nkeep < 256) rt_keep[rt_nkeep++] = fd; else close(fd); }
+
+static void rt_keymap_init(void)
+{
+	if (rt_keymap_tried) return;
+	rt_keymap_tried = 1;
+#ifdef RT_USE_KEYMAP
+	/* identical keymap to the reference client: evdev/pc105/us, text-v1 */
+	struct xkb_context *xc = xkb_context_new(XKB_CONTEXT_NO_ENVIRONMENT_NAMES);
+	if (!xc) return;
+	struct xkb_rule_names names = {"evdev", "pc105", "us", "", ""};
+	struct xkb_keymap *km = xkb_keymap_new_from_names(xc, &names, XKB_KEYMAP_COMPILE_NO_FLAGS);
+	if (km) {
+		rt_keymap_str = xkb_keymap_get_as_string(km, XKB_KEYMAP_FORMAT_TEXT_V1);
+		if (rt_keymap_str) rt_keymap_len = strlen(rt_keymap_str) + 1;
+		xkb_keymap_unref(km);
+	}
+	xkb_context_unref(xc);
+#endif
+}
+
+int rt_fd_shm(uint32_t size, uint8_t byte, int has_byte, int ro)
+{
+	if (size > RT_MAX_SHM_ONE) size = RT_MAX_SHM_ONE;
+	int fd = memfd_create("wlfz-shm", MFD_CLOEXEC | (ro ? MFD_ALLOW_SEALING : 0));
+	if (fd < 0) return -1;
+	if (ftruncate(fd, size) < 0) { close(fd); return -1; }
+	if (has_byte && byte && size) {
+		void *m = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+		if (m != MAP_FAILED) { memset(m, byte, size); munmap(m, size); }
+	}
+	rt_shm_total += size;
+	if (ro) {
+		fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_SEAL);
+		char path[64]; snprintf(path, sizeof path, "/proc/self/fd/%d", fd);
+		int rfd = open(path, O_RDONLY | O_CLOEXEC); close(fd); fd = rfd;
+	}
+	return fd;
+}
+
+int rt_fd_keymap(void)
+{
+	rt_keymap_init();
+	if (!rt_keymap_str) return -1;
+	int fd = memfd_create("wlfz-keymap", MFD_CLOEXEC);
+	if (fd < 0) return -1;
+	if (write(fd, rt_keymap_str, rt_keymap_len) != (ssize_t)rt_keymap_len) { close(fd); return -1; }
+	return fd;
+}
+
+int rt_fd_devnull(void) { return open("/dev/null", O_RDWR | O_CLOEXEC); }
+
+int rt_fd_pipe(int want_w)
+{
+	int p[2];
+	if (pipe2(p, O_CLOEXEC | O_NONBLOCK) < 0) return -1;
+	if (!want_w) { rt_keep_fd(p[1]); return p[0]; }
+	rt_keep_fd(p[0]); return p[1];
+}
+
+int rt_fd_listen(void)
+{
+	int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+	if (fd < 0) return -1;
+	struct sockaddr_un sa = {.sun_family = AF_UNIX};
+	if (bind(fd, (struct sockaddr *)&sa, sizeof(sa_family_t)) < 0 || listen(fd, 4) < 0) {
+		close(fd); return -1;
+	}
+	return fd;
+}
+
+/* ---- raw wire ---- */
+static int rt_raw_send(int ci, const uint8_t *buf, size_t len, const int *fds, int nfds)
+{
+	struct rt_client *c = &rt_c[ci];
+	size_t off = 0;
+	int fds_sent = nfds == 0;
+	int64_t end = rt_now_ms() + RT_ROUNDTRIP_MS;
+	while (off < len || !fds_sent) {
+		struct iovec iov = {.iov_base = (void *)(buf + off), .iov_len = len - off};
+		union { char buf[CMSG_SPACE(sizeof(int) * RT_MAX_FDS_MSG)]; struct cmsghdr a; } cm;
+		struct msghdr m = {.msg_iov = &iov, .msg_iovlen = 1};
+		if (!fds_sent) {
+			memset(&cm, 0, sizeof cm);
+			m.msg_control = cm.buf;
+			m.msg_controllen = CMSG_SPACE(sizeof(int) * nfds);
+			struct cmsghdr *h = CMSG_FIRSTHDR(&m);
+			h->cmsg_level = SOL_SOCKET; h->cmsg_type = SCM_RIGHTS;
+			h->cmsg_len = CMSG_LEN(sizeof(int) * nfds);
+			memcpy(CMSG_DATA(h), fds, sizeof(int) * nfds);
+		}
+		ssize_t r = sendmsg(c->fd, &m, MSG_NOSIGNAL | MSG_DONTWAIT);
+		if (r < 0) {
+			if (errno == EINTR) continue;
+			if (errno == EAGAIN) {
+				if (rt_now_ms() >= end) return -2;
+				struct pollfd pf = {.fd = c->fd, .events = POLLOUT};
+				poll(&pf, 1, 20); continue;
+			}
+			return -1;
+		}
+		fds_sent = 1; off += (size_t)r;
+		if (len == 0) break;
+	}
+	return 0;
+}
+
+/* raw byte op */
+void rt_raw(int ci, const uint8_t *bytes, size_t n)
+{
+	struct rt_client *c = &rt_c[ci];
+	if (!c->connected || c->dead) return;
+	rt_flush(ci, rt_now_ms() + RT_ROUNDTRIP_MS);
+	rt_raw_send(ci, bytes, n, NULL, 0);
+}
+
+/* ---- rawreq encoder ---- */
+enum rt_rk { RK_U, RK_I, RK_F, RK_STR, RK_NULLSTR, RK_ARR, RK_OBJ_NAME, RK_OBJ_ID, RK_OBJ_NULL,
+	     RK_NEWID_TYPED, RK_NEWID_BARE, RK_FD, RK_FD_CLOSED };
+struct rt_rawarg {
+	enum rt_rk k;
+	uint32_t u;             /* scalar / raw id */
+	const char *s;          /* string / name / iface */
+	const uint8_t *data; size_t len;   /* array bytes */
+	const char *newname; const char *newiface; uint32_t newver;
+	int fd;                 /* prebuilt fd for RK_FD */
+};
+
+static void rt_put32(uint8_t *b, size_t *off, uint32_t v) { memcpy(b + *off, &v, 4); *off += 4; }
+static void rt_putbytes(uint8_t *b, size_t *off, const void *s, size_t n, int nul)
+{
+	if (n) memcpy(b + *off, s, n);
+	size_t tot = n + (nul ? 1 : 0);
+	memset(b + *off + n, 0, rt_pad4(tot) - n);
+	*off += rt_pad4(tot);
+}
+
+void rt_rawreq(int ci, const char *target_name, uint32_t target_id_lit, int have_target_id,
+	       uint32_t opcode, struct rt_rawarg *av, int na)
+{
+	struct rt_client *c = &rt_c[ci];
+	uint32_t target;
+	if (target_name) {
+		struct rt_obj *o = rt_lookup(target_name);
+		if (!o) return;
+		ci = o->ci; c = &rt_c[ci]; target = o->id;
+	} else {
+		(void)have_target_id; target = target_id_lit;
+	}
+	if (!c->connected) return;
+
+	size_t size = 8;
+	for (int j = 0; j < na; j++) {
+		struct rt_rawarg *t = &av[j];
+		switch (t->k) {
+		case RK_U: case RK_I: case RK_F: case RK_OBJ_NAME: case RK_OBJ_ID: case RK_OBJ_NULL:
+			size += 4; break;
+		case RK_STR: size += 4 + rt_pad4(t->len + 1); break;
+		case RK_NULLSTR: size += 4; break;
+		case RK_ARR: size += 4 + rt_pad4(t->len); break;
+		case RK_NEWID_TYPED: size += 8 + rt_pad4(strlen(t->newiface) + 1) + 4; break;
+		case RK_NEWID_BARE: size += 4; break;
+		case RK_FD: case RK_FD_CLOSED: break;
+		}
+	}
+	if (size > 0xfffc) return;
+
+	uint8_t *buf = rt_xcalloc(size + 4, 1);
+	int fds[RT_MAX_FDS_MSG], nf = 0;
+	size_t off = 8;
+	for (int j = 0; j < na; j++) {
+		struct rt_rawarg *t = &av[j];
+		switch (t->k) {
+		case RK_U: case RK_I: case RK_F: rt_put32(buf, &off, t->u); break;
+		case RK_STR:
+			rt_put32(buf, &off, (uint32_t)(t->len + 1));
+			rt_putbytes(buf, &off, t->s, t->len, 1); break;
+		case RK_NULLSTR: rt_put32(buf, &off, 0); break;
+		case RK_ARR:
+			rt_put32(buf, &off, (uint32_t)t->len);
+			rt_putbytes(buf, &off, t->data, t->len, 0); break;
+		case RK_OBJ_NAME: {
+			struct rt_obj *o = rt_lookup(t->s);
+			rt_put32(buf, &off, o ? o->id : 0); break;
+		}
+		case RK_OBJ_ID: rt_put32(buf, &off, t->u); break;
+		case RK_OBJ_NULL: rt_put32(buf, &off, 0); break;
+		case RK_NEWID_TYPED: {
+			const struct wl_interface *wl = rt_wl_iface(t->newiface);
+			rt_put32(buf, &off, (uint32_t)(strlen(t->newiface) + 1));
+			rt_putbytes(buf, &off, t->newiface, strlen(t->newiface), 1);
+			rt_put32(buf, &off, t->newver);
+			struct rt_obj *no;
+			struct wl_proxy *np = wl ? wl_proxy_create((struct wl_proxy *)c->d, wl) : NULL;
+			if (np) { no = rt_new_obj(ci, rt_meta(t->newiface), wl, wl_proxy_get_id(np), t->newver, np);
+				  rt_register_proxy(ci, no); }
+			else no = rt_new_obj(ci, rt_meta(t->newiface), wl, c->next_raw_id++, t->newver, NULL);
+			rt_name_obj(no, t->newname, 1);
+			rt_put32(buf, &off, no->id); break;
+		}
+		case RK_NEWID_BARE: {
+			struct rt_obj *no = rt_new_obj(ci, NULL, NULL, c->next_raw_id++, 1, NULL);
+			rt_name_obj(no, t->newname, 1);
+			rt_put32(buf, &off, no->id); break;
+		}
+		case RK_FD:
+			if (t->fd >= 0 && nf < RT_MAX_FDS_MSG) fds[nf++] = t->fd;
+			break;
+		case RK_FD_CLOSED: break;
+		}
+	}
+	rt_put32(buf, &(size_t){0}, target);
+	uint32_t w = (uint32_t)(off << 16) | (opcode & 0xffff);
+	memcpy(buf + 4, &w, 4);
+	if (rt_flush(ci, rt_now_ms() + RT_ROUNDTRIP_MS) == 0)
+		rt_raw_send(ci, buf, off, fds, nf);
+	for (int i = 0; i < nf; i++) close(fds[i]);
+	free(buf);
+}
+
+/* ---- ctl: hand the command to the target transport ---- */
+void rt_ctl(const char *cmd)
+{
+	const char *why = NULL;
+	target_ctl(cmd, strlen(cmd), rt_now_ms() + RT_ROUNDTRIP_MS, &why);
+}
