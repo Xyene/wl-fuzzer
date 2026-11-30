@@ -1,0 +1,18 @@
+# wlfz v1
+# invalid/raw_use_after_destroy: rawreq on destroyed surface/buffer/region ids
+
+connect c0
+bind c0 c0_comp wl_compositor 6
+req c0_comp.create_surface new:s
+bind c0 c0_shm wl_shm 2
+req c0_shm.create_pool new:b_pool h:shm:400:80 i:400
+req b_pool.create_buffer new:b i:0 i:10 i:10 i:40 u:1
+req c0_comp.create_region new:rg
+req rg.destroy
+req b.destroy
+roundtrip c0
+rawreq rg 1 i:0 i:0 i:5 i:5
+rawreq s 1 o:b i:0 i:0
+req s.destroy
+rawreq s 6
+roundtrip c0

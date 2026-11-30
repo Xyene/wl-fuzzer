@@ -1,0 +1,51 @@
+# wlfz v1
+# invalid/role_toplevel_as_lock_surface: lock surface requested on a toplevel surface; c1 then recovers the abandoned lock
+# PERSISTENT: lock abandoned by c0 is replaced+unlocked by c1 at the end
+
+connect c0
+bind c0 c0_wm xdg_wm_base 5
+bind c0 c0_comp wl_compositor 6
+req c0_comp.create_surface new:w0
+req c0_wm.get_xdg_surface new:w0_xs o:w0
+req w0_xs.get_toplevel new:w0_t
+req w0_t.set_title s:"wlfz w0"
+req w0_t.set_app_id s:"wlfz.w0"
+req w0.commit
+roundtrip c0
+req c0_wm.pong u:$ev:c0_wm.ping.0
+req w0_xs.ack_configure u:$ev:w0_xs.configure.0
+bind c0 c0_shm wl_shm 2
+req c0_shm.create_pool new:w0_buf_pool h:shm:160000:80 i:160000
+req w0_buf_pool.create_buffer new:w0_buf i:0 i:200 i:200 i:800 u:1
+req w0.attach o:w0_buf i:0 i:0
+req w0.damage_buffer i:0 i:0 i:200 i:200
+req w0.commit
+roundtrip c0
+req w0_xs.ack_configure u:$ev:w0_xs.configure.0
+req w0.commit
+bind c0 c0_slm ext_session_lock_manager_v1 1
+req c0_slm.lock new:lk
+roundtrip c0
+bind c0 c0_out wl_output 4
+req lk.get_lock_surface new:lsf o:w0 o:c0_out
+roundtrip c0
+connect c1
+bind c1 c1_slm ext_session_lock_manager_v1 1
+bind c1 c1_out wl_output 4
+req c1_slm.lock new:c1_rlk
+roundtrip c1
+bind c1 c1_comp wl_compositor 6
+req c1_comp.create_surface new:c1_rls
+req c1_rlk.get_lock_surface new:c1_rlsf o:c1_rls o:c1_out
+roundtrip c1
+req c1_rlsf.ack_configure u:$ev:c1_rlsf.configure.0
+bind c1 c1_spb wp_single_pixel_buffer_manager_v1 1
+bind c1 c1_vpr wp_viewporter 1
+req c1_spb.create_u32_rgba_buffer new:c1_rlb u:0 u:0 u:0 u:4294967295
+req c1_vpr.get_viewport new:c1_rlvp o:c1_rls
+req c1_rlvp.set_destination i:$ev:c1_rlsf.configure.1 i:$ev:c1_rlsf.configure.2
+req c1_rls.attach o:c1_rlb i:0 i:0
+req c1_rls.commit
+roundtrip c1
+req c1_rlk.unlock_and_destroy
+roundtrip c1

@@ -1,0 +1,26 @@
+# wlfz v1
+# invalid/xdg_wm_base_destroyed_with_surfaces: xdg_wm_base destroyed while xdg surfaces exist (defunct_surfaces)
+
+connect c0
+bind c0 c0_wm xdg_wm_base 5
+bind c0 c0_comp wl_compositor 6
+req c0_comp.create_surface new:w0
+req c0_wm.get_xdg_surface new:w0_xs o:w0
+req w0_xs.get_toplevel new:w0_t
+req w0_t.set_title s:"wlfz w0"
+req w0_t.set_app_id s:"wlfz.w0"
+req w0.commit
+roundtrip c0
+req c0_wm.pong u:$ev:c0_wm.ping.0
+req w0_xs.ack_configure u:$ev:w0_xs.configure.0
+bind c0 c0_shm wl_shm 2
+req c0_shm.create_pool new:w0_buf_pool h:shm:160000:80 i:160000
+req w0_buf_pool.create_buffer new:w0_buf i:0 i:200 i:200 i:800 u:1
+req w0.attach o:w0_buf i:0 i:0
+req w0.damage_buffer i:0 i:0 i:200 i:200
+req w0.commit
+roundtrip c0
+req w0_xs.ack_configure u:$ev:w0_xs.configure.0
+req w0.commit
+req c0_wm.destroy
+roundtrip c0

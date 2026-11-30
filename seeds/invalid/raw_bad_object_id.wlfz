@@ -1,0 +1,7 @@
+# wlfz v1
+# invalid/raw_bad_object_id: raw message addressed to an object id that never existed
+
+connect c0
+rawreq c0_registry 0 u:1 new:x:wl_compositor:1
+raw c0 0f2700000000080000000000
+roundtrip c0

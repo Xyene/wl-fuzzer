@@ -1,0 +1,8 @@
+# wlfz v1
+# invalid/data_offer_bad_actions: data source set_actions with invalid mask; offer accept after finish (invalid_action_mask)
+
+connect c0
+bind c0 c0_ddm wl_data_device_manager 3
+req c0_ddm.create_data_source new:src
+req src.set_actions u:255
+roundtrip c0

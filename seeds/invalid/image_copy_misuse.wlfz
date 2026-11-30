@@ -1,0 +1,53 @@
+# wlfz v1
+# invalid/image_copy_misuse: ext-image-copy: capture without buffer (no_buffer); capture twice; duplicate frame; bad damage
+
+connect c0
+bind c0 c0_icc ext_image_copy_capture_manager_v1 1
+bind c0 c0_oics ext_output_image_capture_source_manager_v1 1
+bind c0 c0_out wl_output 4
+req c0_oics.create_source new:c0src o:c0_out
+req c0_icc.create_session new:c0ses o:c0src u:0
+roundtrip c0
+req c0ses.create_frame new:c0fr
+req c0fr.capture
+roundtrip c0
+connect c1
+bind c1 c1_icc ext_image_copy_capture_manager_v1 1
+bind c1 c1_oics ext_output_image_capture_source_manager_v1 1
+bind c1 c1_out wl_output 4
+req c1_oics.create_source new:c1src o:c1_out
+req c1_icc.create_session new:c1ses o:c1src u:0
+roundtrip c1
+req c1ses.create_frame new:c1fr
+bind c1 c1_shm wl_shm 2
+req c1_shm.create_pool new:c1pl h:shm:4096000 i:4096000
+req c1pl.create_buffer new:c1b i:0 i:$ev:c1ses.buffer_size.0 i:$ev:c1ses.buffer_size.1 i:5120 u:$ev:c1ses.shm_format.0
+req c1fr.attach_buffer o:c1b
+req c1fr.capture
+req c1fr.capture
+roundtrip c1
+connect c2
+bind c2 c2_icc ext_image_copy_capture_manager_v1 1
+bind c2 c2_oics ext_output_image_capture_source_manager_v1 1
+bind c2 c2_out wl_output 4
+req c2_oics.create_source new:c2src o:c2_out
+req c2_icc.create_session new:c2ses o:c2src u:0
+roundtrip c2
+req c2ses.create_frame new:c2fr
+req c2ses.create_frame new:c2fr2
+roundtrip c2
+connect c3
+bind c3 c3_icc ext_image_copy_capture_manager_v1 1
+bind c3 c3_oics ext_output_image_capture_source_manager_v1 1
+bind c3 c3_out wl_output 4
+req c3_oics.create_source new:c3src o:c3_out
+req c3_icc.create_session new:c3ses o:c3src u:0
+roundtrip c3
+req c3ses.create_frame new:c3fr
+bind c3 c3_shm wl_shm 2
+req c3_shm.create_pool new:c3pl h:shm:4096000 i:4096000
+req c3pl.create_buffer new:c3b i:0 i:$ev:c3ses.buffer_size.0 i:$ev:c3ses.buffer_size.1 i:5120 u:$ev:c3ses.shm_format.0
+req c3fr.attach_buffer o:c3b
+req c3fr.damage_buffer i:-1 i:0 i:-5 i:10
+req c3fr.capture
+roundtrip c3

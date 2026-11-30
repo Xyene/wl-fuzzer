@@ -1,0 +1,7 @@
+# wlfz v1
+# invalid/raw_bad_opcode: rawreq with an opcode past the interface's last request
+
+connect c0
+bind c0 c0_comp wl_compositor 6
+rawreq c0_comp 99
+roundtrip c0

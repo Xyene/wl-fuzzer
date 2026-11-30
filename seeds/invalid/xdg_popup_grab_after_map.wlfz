@@ -1,0 +1,68 @@
+# wlfz v1
+# invalid/xdg_popup_grab_after_map: xdg_popup.grab after the popup is mapped (invalid_grab)
+
+connect c1
+bind c1 c1_seat wl_seat 9
+bind c1 c1_vpm zwlr_virtual_pointer_manager_v1 2
+req c1_vpm.create_virtual_pointer o:c1_seat new:c1_vp
+bind c1 c1_vkm zwp_virtual_keyboard_manager_v1 1
+req c1_vkm.create_virtual_keyboard o:c1_seat new:c1_vk
+req c1_vk.keymap u:1 h:keymap u:$keymap_size
+roundtrip c1
+connect c0
+bind c0 c0_seat wl_seat 9
+req c0_seat.get_pointer new:c0_ptr
+req c0_seat.get_keyboard new:c0_kbd
+bind c0 c0_wm xdg_wm_base 5
+bind c0 c0_comp wl_compositor 6
+req c0_comp.create_surface new:w0
+req c0_wm.get_xdg_surface new:w0_xs o:w0
+req w0_xs.get_toplevel new:w0_t
+req w0_t.set_title s:"wlfz w0"
+req w0_t.set_app_id s:"wlfz.w0"
+req w0.commit
+roundtrip c0
+req c0_wm.pong u:$ev:c0_wm.ping.0
+req w0_xs.ack_configure u:$ev:w0_xs.configure.0
+bind c0 c0_shm wl_shm 2
+req c0_shm.create_pool new:w0_buf_pool h:shm:480000:80 i:480000
+req w0_buf_pool.create_buffer new:w0_buf i:0 i:400 i:300 i:1600 u:1
+req w0.attach o:w0_buf i:0 i:0
+req w0.damage_buffer i:0 i:0 i:400 i:300
+req w0.commit
+roundtrip c0
+req w0_xs.ack_configure u:$ev:w0_xs.configure.0
+req w0.commit
+req c1_vp.motion_absolute u:0 u:150 u:120 u:1280 u:800
+req c1_vp.frame
+req c1_vp.motion u:0 f:1 f:1
+req c1_vp.frame
+roundtrip c1
+req c1_vp.button u:1 u:272 u:1
+req c1_vp.frame
+roundtrip c1
+roundtrip c0
+req c0_wm.create_positioner new:pos
+req pos.set_size i:100 i:100
+req pos.set_anchor_rect i:10 i:10 i:10 i:10
+req pos.set_anchor u:8
+req pos.set_gravity u:8
+req pos.set_constraint_adjustment u:0
+req c0_comp.create_surface new:m0
+req c0_wm.get_xdg_surface new:m0_xs o:m0
+req m0_xs.get_popup new:m0_p o:w0_xs o:pos
+req m0.commit
+roundtrip c0
+req m0_xs.ack_configure u:$ev:m0_xs.configure.0
+req c0_shm.create_pool new:m0_buf_pool h:shm:40000:c0 i:40000
+req m0_buf_pool.create_buffer new:m0_buf i:0 i:100 i:100 i:400 u:1
+req m0.attach o:m0_buf i:0 i:0
+req m0.damage_buffer i:0 i:0 i:100 i:100
+req m0.commit
+roundtrip c0
+req m0_p.grab o:c0_seat u:$ev:c0_ptr.button.0
+roundtrip c0
+req c1_vp.button u:2 u:272 u:0
+req c1_vp.frame
+roundtrip c1
+roundtrip c1

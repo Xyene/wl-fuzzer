@@ -1,0 +1,19 @@
+# wlfz v1
+# valid/core_output_xdg_output: wl_output v4 + zxdg_output v3 events, release
+# expect: wl_output.done zxdg_output_v1.logical_size
+
+connect c0
+bind c0 c0_out wl_output 4
+bind c0 c0_xout zxdg_output_manager_v1 3
+req c0_xout.get_xdg_output new:xo0 o:c0_out
+roundtrip c0
+bind c0 c0_outb wl_output 4
+req c0_xout.get_xdg_output new:xo1 o:c0_outb
+roundtrip c0
+req xo0.destroy
+req c0_out.release
+req c0_xout.destroy
+roundtrip c0
+req xo1.destroy
+req c0_outb.release
+roundtrip c0

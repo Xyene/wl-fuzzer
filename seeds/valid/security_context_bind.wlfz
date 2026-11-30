@@ -1,0 +1,9 @@
+# wlfz v1
+# valid/security_context_bind: wp_security_context_manager_v1: bind + destroy only (no listening-socket h: kind)
+# create_listener with a non-listening fd is in invalid/security_context_pipe_fd
+
+connect c0
+bind c0 c0_secctx wp_security_context_manager_v1 1
+roundtrip c0
+req c0_secctx.destroy
+roundtrip c0

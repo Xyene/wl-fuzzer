@@ -1,0 +1,60 @@
+# wlfz v1
+# invalid/text_input_ime_misuse: IME commit with huge delete lengths, preedit cursor out of range, commit after unavailable
+# no protocol error expected; stresses text-input bookkeeping
+
+connect c2
+bind c2 c2_seat wl_seat 9
+bind c2 c2_vpm zwlr_virtual_pointer_manager_v1 2
+req c2_vpm.create_virtual_pointer o:c2_seat new:c2_vp
+bind c2 c2_vkm zwp_virtual_keyboard_manager_v1 1
+req c2_vkm.create_virtual_keyboard o:c2_seat new:c2_vk
+req c2_vk.keymap u:1 h:keymap u:$keymap_size
+roundtrip c2
+connect c0
+bind c0 c0_imm zwp_input_method_manager_v2 1
+bind c0 c0_seat wl_seat 9
+req c0_imm.get_input_method o:c0_seat new:im
+connect c1
+bind c1 c1_tim zwp_text_input_manager_v3 1
+bind c1 c1_seat wl_seat 9
+req c1_tim.get_text_input new:ti o:c1_seat
+bind c1 c1_wm xdg_wm_base 5
+bind c1 c1_comp wl_compositor 6
+req c1_comp.create_surface new:w1
+req c1_wm.get_xdg_surface new:w1_xs o:w1
+req w1_xs.get_toplevel new:w1_t
+req w1_t.set_title s:"wlfz w1"
+req w1_t.set_app_id s:"wlfz.w1"
+req w1.commit
+roundtrip c1
+req c1_wm.pong u:$ev:c1_wm.ping.0
+req w1_xs.ack_configure u:$ev:w1_xs.configure.0
+bind c1 c1_shm wl_shm 2
+req c1_shm.create_pool new:w1_buf_pool h:shm:160000:80 i:160000
+req w1_buf_pool.create_buffer new:w1_buf i:0 i:200 i:200 i:800 u:1
+req w1.attach o:w1_buf i:0 i:0
+req w1.damage_buffer i:0 i:0 i:200 i:200
+req w1.commit
+roundtrip c1
+req w1_xs.ack_configure u:$ev:w1_xs.configure.0
+req w1.commit
+roundtrip c1
+req ti.enable
+req ti.set_surrounding_text s:"abc" i:99 i:-5
+req ti.set_cursor_rectangle i:-100 i:-100 i:-1 i:-1
+req ti.commit
+roundtrip c1
+roundtrip c0
+req im.set_preedit_string s:"x" i:-7 i:1000
+req im.delete_surrounding_text u:4294967295 u:4294967295
+req im.commit_string s:""
+req im.commit u:4294967295
+roundtrip c0
+roundtrip c1
+req ti.disable
+req ti.disable
+req ti.commit
+req ti.commit
+roundtrip c1
+req im.commit u:0
+roundtrip c0

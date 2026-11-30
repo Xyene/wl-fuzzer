@@ -1,0 +1,33 @@
+# wlfz v1
+# invalid/enum_out_of_range_layer: layer shell: layer 7, anchor 99, keyboard_interactivity 5, set_layer 9
+
+connect c0
+bind c0 c0_layer zwlr_layer_shell_v1 5
+bind c0 c0_comp wl_compositor 6
+req c0_comp.create_surface new:s0
+req c0_layer.get_layer_surface new:l0 o:s0 o:null u:7 s:"x"
+roundtrip c0
+connect c1
+bind c1 c1_layer zwlr_layer_shell_v1 5
+bind c1 c1_comp wl_compositor 6
+req c1_comp.create_surface new:c1s
+req c1_layer.get_layer_surface new:c1l o:c1s o:null u:1 s:"x"
+req c1l.set_anchor u:99
+req c1s.commit
+roundtrip c1
+connect c2
+bind c2 c2_layer zwlr_layer_shell_v1 5
+bind c2 c2_comp wl_compositor 6
+req c2_comp.create_surface new:c2s
+req c2_layer.get_layer_surface new:c2l o:c2s o:null u:1 s:"x"
+req c2l.set_keyboard_interactivity u:5
+req c2s.commit
+roundtrip c2
+connect c3
+bind c3 c3_layer zwlr_layer_shell_v1 5
+bind c3 c3_comp wl_compositor 6
+req c3_comp.create_surface new:c3s
+req c3_layer.get_layer_surface new:c3l o:c3s o:null u:1 s:"x"
+req c3l.set_layer u:9
+req c3s.commit
+roundtrip c3

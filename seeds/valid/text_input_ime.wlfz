@@ -1,0 +1,95 @@
+# wlfz v1
+# valid/text_input_ime: input-method-v2 (c0) <-> text-input-v3 (c1): enable, surrounding, preedit/commit, popup surface, kbd grab
+# expect: zwp_text_input_v3.enter zwp_input_method_v2.activate zwp_text_input_v3.commit_string zwp_input_popup_surface_v2.text_input_rectangle
+
+connect c2
+bind c2 c2_seat wl_seat 9
+bind c2 c2_vpm zwlr_virtual_pointer_manager_v1 2
+req c2_vpm.create_virtual_pointer o:c2_seat new:c2_vp
+bind c2 c2_vkm zwp_virtual_keyboard_manager_v1 1
+req c2_vkm.create_virtual_keyboard o:c2_seat new:c2_vk
+req c2_vk.keymap u:1 h:keymap u:$keymap_size
+roundtrip c2
+connect c0
+bind c0 c0_imm zwp_input_method_manager_v2 1
+bind c0 c0_seat wl_seat 9
+req c0_imm.get_input_method o:c0_seat new:im
+roundtrip c0
+connect c1
+bind c1 c1_tim zwp_text_input_manager_v3 1
+bind c1 c1_seat wl_seat 9
+req c1_tim.get_text_input new:ti o:c1_seat
+bind c1 c1_wm xdg_wm_base 5
+bind c1 c1_comp wl_compositor 6
+req c1_comp.create_surface new:w1
+req c1_wm.get_xdg_surface new:w1_xs o:w1
+req w1_xs.get_toplevel new:w1_t
+req w1_t.set_title s:"wlfz w1"
+req w1_t.set_app_id s:"wlfz.w1"
+req w1.commit
+roundtrip c1
+req c1_wm.pong u:$ev:c1_wm.ping.0
+req w1_xs.ack_configure u:$ev:w1_xs.configure.0
+bind c1 c1_shm wl_shm 2
+req c1_shm.create_pool new:w1_buf_pool h:shm:480000:80 i:480000
+req w1_buf_pool.create_buffer new:w1_buf i:0 i:400 i:300 i:1600 u:1
+req w1.attach o:w1_buf i:0 i:0
+req w1.damage_buffer i:0 i:0 i:400 i:300
+req w1.commit
+roundtrip c1
+req w1_xs.ack_configure u:$ev:w1_xs.configure.0
+req w1.commit
+roundtrip c1
+req ti.enable
+req ti.set_surrounding_text s:"hello world" i:5 i:5
+req ti.set_text_change_cause u:1
+req ti.set_content_type u:0x2a2 u:5
+req ti.set_cursor_rectangle i:20 i:30 i:2 i:16
+req ti.commit
+roundtrip c1
+roundtrip c0
+bind c0 c0_comp wl_compositor 6
+req c0_comp.create_surface new:ims
+req im.get_input_popup_surface new:imp o:ims
+bind c0 c0_shm wl_shm 2
+req c0_shm.create_pool new:imsb_pool h:shm:32000:f0 i:32000
+req imsb_pool.create_buffer new:imsb i:0 i:200 i:40 i:800 u:1
+req ims.attach o:imsb i:0 i:0
+req ims.damage_buffer i:0 i:0 i:200 i:40
+req ims.commit
+req im.set_preedit_string s:"pre\xc3\xa9dit" i:0 i:3
+req im.commit_string s:"committed"
+req im.delete_surrounding_text u:1 u:1
+req im.commit u:1
+roundtrip c0
+roundtrip c1
+req ti.set_cursor_rectangle i:300 i:250 i:2 i:16
+req ti.commit
+roundtrip c1
+roundtrip c0
+req im.grab_keyboard new:kg
+roundtrip c0
+req c2_vk.key u:3 u:30 u:1
+req c2_vk.key u:4 u:30 u:0
+roundtrip c2
+req c2_vk.key u:3 u:42 u:1
+roundtrip c2
+req c2_vk.key u:3 u:31 u:1
+req c2_vk.key u:4 u:31 u:0
+roundtrip c2
+req c2_vk.key u:4 u:42 u:0
+roundtrip c2
+roundtrip c0
+req kg.release
+req ti.disable
+req ti.commit
+roundtrip c1
+roundtrip c0
+req ti.enable
+req ti.commit
+roundtrip c1
+req imp.destroy
+req im.destroy
+roundtrip c0
+req ti.destroy
+roundtrip c1

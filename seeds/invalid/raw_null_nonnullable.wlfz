@@ -1,0 +1,13 @@
+# wlfz v1
+# invalid/raw_null_nonnullable: rawreq null for non-nullable object args (get_xdg_surface, get_subsurface, set_parent ok-null)
+
+connect c0
+bind c0 c0_wm xdg_wm_base 5
+rawreq c0_wm 2 new:xs o:null
+roundtrip c0
+connect c1
+bind c1 c1_subc wl_subcompositor 1
+bind c1 c1_comp wl_compositor 6
+req c1_comp.create_surface new:s
+rawreq c1_subc 1 new:sub o:s o:null
+roundtrip c1

@@ -1,0 +1,63 @@
+# wlfz v1
+# invalid/layer_popup_misuse: layer get_popup with a popup that already has an xdg parent; popup with null parent never assigned
+# the compositor may ignore or error; must not crash
+
+connect c0
+bind c0 c0_wm xdg_wm_base 5
+bind c0 c0_comp wl_compositor 6
+req c0_comp.create_surface new:w0
+req c0_wm.get_xdg_surface new:w0_xs o:w0
+req w0_xs.get_toplevel new:w0_t
+req w0_t.set_title s:"wlfz w0"
+req w0_t.set_app_id s:"wlfz.w0"
+req w0.commit
+roundtrip c0
+req c0_wm.pong u:$ev:c0_wm.ping.0
+req w0_xs.ack_configure u:$ev:w0_xs.configure.0
+bind c0 c0_shm wl_shm 2
+req c0_shm.create_pool new:w0_buf_pool h:shm:160000:80 i:160000
+req w0_buf_pool.create_buffer new:w0_buf i:0 i:200 i:200 i:800 u:1
+req w0.attach o:w0_buf i:0 i:0
+req w0.damage_buffer i:0 i:0 i:200 i:200
+req w0.commit
+roundtrip c0
+req w0_xs.ack_configure u:$ev:w0_xs.configure.0
+req w0.commit
+bind c0 c0_layer zwlr_layer_shell_v1 5
+req c0_comp.create_surface new:s
+req c0_layer.get_layer_surface new:lsf o:s o:null u:2 s:"x"
+req lsf.set_size u:100 u:100
+req s.commit
+roundtrip c0
+req lsf.ack_configure u:$ev:lsf.configure.0
+req c0_shm.create_pool new:b_pool h:shm:40000:80 i:40000
+req b_pool.create_buffer new:b i:0 i:100 i:100 i:400 u:1
+req s.attach o:b i:0 i:0
+req s.damage_buffer i:0 i:0 i:100 i:100
+req s.commit
+req c0_wm.create_positioner new:pos
+req pos.set_size i:50 i:50
+req pos.set_anchor_rect i:0 i:0 i:10 i:10
+req pos.set_anchor u:8
+req pos.set_gravity u:8
+req pos.set_constraint_adjustment u:0
+req c0_comp.create_surface new:pp
+req c0_wm.get_xdg_surface new:pp_xs o:pp
+req pp_xs.get_popup new:pp_p o:w0_xs o:pos
+req lsf.get_popup o:pp_p
+req pp.commit
+roundtrip c0
+connect c1
+bind c1 c1_wm xdg_wm_base 5
+req c1_wm.create_positioner new:pos1
+req pos1.set_size i:50 i:50
+req pos1.set_anchor_rect i:0 i:0 i:10 i:10
+req pos1.set_anchor u:8
+req pos1.set_gravity u:8
+req pos1.set_constraint_adjustment u:0
+bind c1 c1_comp wl_compositor 6
+req c1_comp.create_surface new:orph
+req c1_wm.get_xdg_surface new:orph_xs o:orph
+req orph_xs.get_popup new:orph_p o:null o:pos1
+req orph.commit
+roundtrip c1

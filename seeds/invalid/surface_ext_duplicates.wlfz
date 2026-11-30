@@ -1,0 +1,31 @@
+# wlfz v1
+# invalid/surface_ext_duplicates: second fractional-scale / tearing / content-type / alpha object on one surface
+
+connect c0
+bind c0 c0_frac wp_fractional_scale_manager_v1 1
+bind c0 c0_comp wl_compositor 6
+req c0_comp.create_surface new:c0s
+req c0_frac.get_fractional_scale new:c0x1 o:c0s
+req c0_frac.get_fractional_scale new:c0x2 o:c0s
+roundtrip c0
+connect c1
+bind c1 c1_tear wp_tearing_control_manager_v1 1
+bind c1 c1_comp wl_compositor 6
+req c1_comp.create_surface new:c1s
+req c1_tear.get_tearing_control new:c1x1 o:c1s
+req c1_tear.get_tearing_control new:c1x2 o:c1s
+roundtrip c1
+connect c2
+bind c2 c2_ctype wp_content_type_manager_v1 1
+bind c2 c2_comp wl_compositor 6
+req c2_comp.create_surface new:c2s
+req c2_ctype.get_surface_content_type new:c2x1 o:c2s
+req c2_ctype.get_surface_content_type new:c2x2 o:c2s
+roundtrip c2
+connect c3
+bind c3 c3_alpha wp_alpha_modifier_v1 1
+bind c3 c3_comp wl_compositor 6
+req c3_comp.create_surface new:c3s
+req c3_alpha.get_surface new:c3x1 o:c3s
+req c3_alpha.get_surface new:c3x2 o:c3s
+roundtrip c3

@@ -1,0 +1,9 @@
+# wlfz v1
+# invalid/raw_registry_bind_bad: registry bind with unknown name, and wrong interface name for a real global
+
+connect c0
+rawreq c0_registry 0 u:99999 new:x:wl_compositor:1
+roundtrip c0
+connect c1
+rawreq c1_registry 0 u:1 new:y:xdg_wm_base:1
+roundtrip c1

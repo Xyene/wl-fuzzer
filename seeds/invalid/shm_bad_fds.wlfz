@@ -1,0 +1,34 @@
+# wlfz v1
+# invalid/shm_bad_fds: create_pool with /dev/null fd, pipe fd, read-only memfd mapped RW
+# mmap failures -> invalid_fd; read-only sealed memfd should still work (MAP_PRIVATE?)
+
+connect c0
+bind c0 c0_shm wl_shm 2
+req c0_shm.create_pool new:pl0 h:devnull i:4096
+req pl0.create_buffer new:b0 i:0 i:32 i:32 i:128 u:1
+bind c0 c0_comp wl_compositor 6
+req c0_comp.create_surface new:s0
+req s0.attach o:b0 i:0 i:0
+req s0.damage_buffer i:0 i:0 i:32 i:32
+req s0.commit
+roundtrip c0
+connect c1
+bind c1 c1_shm wl_shm 2
+req c1_shm.create_pool new:pl1 h:pipe_r i:4096
+req pl1.create_buffer new:b1 i:0 i:32 i:32 i:128 u:1
+bind c1 c1_comp wl_compositor 6
+req c1_comp.create_surface new:s1
+req s1.attach o:b1 i:0 i:0
+req s1.damage_buffer i:0 i:0 i:32 i:32
+req s1.commit
+roundtrip c1
+connect c2
+bind c2 c2_shm wl_shm 2
+req c2_shm.create_pool new:pl2 h:shm_ro:4096 i:4096
+req pl2.create_buffer new:b2 i:0 i:32 i:32 i:128 u:1
+bind c2 c2_comp wl_compositor 6
+req c2_comp.create_surface new:s2
+req s2.attach o:b2 i:0 i:0
+req s2.damage_buffer i:0 i:0 i:32 i:32
+req s2.commit
+roundtrip c2

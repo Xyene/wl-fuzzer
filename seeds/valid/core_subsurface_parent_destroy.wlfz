@@ -1,0 +1,81 @@
+# wlfz v1
+# valid/core_subsurface_parent_destroy: destroy toplevel surface while subsurfaces live; disconnect with subsurface tree
+# expect: xdg_surface.configure
+
+connect c0
+bind c0 c0_wm xdg_wm_base 5
+bind c0 c0_comp wl_compositor 6
+req c0_comp.create_surface new:w0
+req c0_wm.get_xdg_surface new:w0_xs o:w0
+req w0_xs.get_toplevel new:w0_t
+req w0_t.set_title s:"wlfz w0"
+req w0_t.set_app_id s:"wlfz.w0"
+req w0.commit
+roundtrip c0
+req c0_wm.pong u:$ev:c0_wm.ping.0
+req w0_xs.ack_configure u:$ev:w0_xs.configure.0
+bind c0 c0_shm wl_shm 2
+req c0_shm.create_pool new:w0_buf_pool h:shm:240000:80 i:240000
+req w0_buf_pool.create_buffer new:w0_buf i:0 i:300 i:200 i:1200 u:1
+req w0.attach o:w0_buf i:0 i:0
+req w0.damage_buffer i:0 i:0 i:300 i:200
+req w0.commit
+roundtrip c0
+req w0_xs.ack_configure u:$ev:w0_xs.configure.0
+req w0.commit
+bind c0 c0_subc wl_subcompositor 1
+req c0_comp.create_surface new:ss0
+req c0_subc.get_subsurface new:sub0 o:ss0 o:w0
+req sub0.set_desync
+req c0_shm.create_pool new:sb0_pool h:shm:10000:ee i:10000
+req sb0_pool.create_buffer new:sb0 i:0 i:50 i:50 i:200 u:1
+req ss0.attach o:sb0 i:0 i:0
+req ss0.damage_buffer i:0 i:0 i:50 i:50
+req ss0.commit
+req w0.commit
+roundtrip c0
+req w0_t.destroy
+req w0_xs.destroy
+req w0.destroy
+req ss0.commit
+req sub0.set_position i:3 i:3
+req ss0.commit
+roundtrip c0
+connect c1
+bind c1 c1_wm xdg_wm_base 5
+bind c1 c1_comp wl_compositor 6
+req c1_comp.create_surface new:w1
+req c1_wm.get_xdg_surface new:w1_xs o:w1
+req w1_xs.get_toplevel new:w1_t
+req w1_t.set_title s:"wlfz w1"
+req w1_t.set_app_id s:"wlfz.w1"
+req w1.commit
+roundtrip c1
+req c1_wm.pong u:$ev:c1_wm.ping.0
+req w1_xs.ack_configure u:$ev:w1_xs.configure.0
+bind c1 c1_shm wl_shm 2
+req c1_shm.create_pool new:w1_buf_pool h:shm:240000:80 i:240000
+req w1_buf_pool.create_buffer new:w1_buf i:0 i:300 i:200 i:1200 u:1
+req w1.attach o:w1_buf i:0 i:0
+req w1.damage_buffer i:0 i:0 i:300 i:200
+req w1.commit
+roundtrip c1
+req w1_xs.ack_configure u:$ev:w1_xs.configure.0
+req w1.commit
+bind c1 c1_subc wl_subcompositor 1
+req c1_comp.create_surface new:ss1
+req c1_subc.get_subsurface new:sub1 o:ss1 o:w1
+req c1_comp.create_surface new:ss2
+req c1_subc.get_subsurface new:sub2 o:ss2 o:ss1
+req c1_shm.create_pool new:sb1_pool h:shm:10000:11 i:10000
+req sb1_pool.create_buffer new:sb1 i:0 i:50 i:50 i:200 u:1
+req ss1.attach o:sb1 i:0 i:0
+req ss1.damage_buffer i:0 i:0 i:50 i:50
+req ss1.commit
+req ss2.attach o:sb1 i:0 i:0
+req ss2.damage_buffer i:0 i:0 i:50 i:50
+req ss2.commit
+req w1.commit
+roundtrip c1
+disconnect c1
+roundtrip c0

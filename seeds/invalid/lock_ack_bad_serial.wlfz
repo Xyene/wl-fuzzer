@@ -1,0 +1,35 @@
+# wlfz v1
+# invalid/lock_ack_bad_serial: ext_session_lock_surface ack of unknown serial (invalid_serial); c1 recovers
+# PERSISTENT: abandoned lock replaced + unlocked by c1 at the end
+
+connect c0
+bind c0 c0_slm ext_session_lock_manager_v1 1
+bind c0 c0_out wl_output 4
+req c0_slm.lock new:lk
+roundtrip c0
+bind c0 c0_comp wl_compositor 6
+req c0_comp.create_surface new:a
+req lk.get_lock_surface new:la o:a o:c0_out
+roundtrip c0
+req la.ack_configure u:4242424
+roundtrip c0
+connect c1
+bind c1 c1_slm ext_session_lock_manager_v1 1
+bind c1 c1_out wl_output 4
+req c1_slm.lock new:c1_rlk
+roundtrip c1
+bind c1 c1_comp wl_compositor 6
+req c1_comp.create_surface new:c1_rls
+req c1_rlk.get_lock_surface new:c1_rlsf o:c1_rls o:c1_out
+roundtrip c1
+req c1_rlsf.ack_configure u:$ev:c1_rlsf.configure.0
+bind c1 c1_spb wp_single_pixel_buffer_manager_v1 1
+bind c1 c1_vpr wp_viewporter 1
+req c1_spb.create_u32_rgba_buffer new:c1_rlb u:0 u:0 u:0 u:4294967295
+req c1_vpr.get_viewport new:c1_rlvp o:c1_rls
+req c1_rlvp.set_destination i:$ev:c1_rlsf.configure.1 i:$ev:c1_rlsf.configure.2
+req c1_rls.attach o:c1_rlb i:0 i:0
+req c1_rls.commit
+roundtrip c1
+req c1_rlk.unlock_and_destroy
+roundtrip c1

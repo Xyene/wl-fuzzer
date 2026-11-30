@@ -1,0 +1,84 @@
+# wlfz v1
+# valid/kitchen_sink_one_surface: one toplevel with every surface extension attached at once, then torn down in reverse
+# expect: xdg_surface.configure
+
+connect c0
+bind c0 c0_frac wp_fractional_scale_manager_v1 1
+bind c0 c0_vpr wp_viewporter 1
+bind c0 c0_tear wp_tearing_control_manager_v1 1
+bind c0 c0_ctype wp_content_type_manager_v1 1
+bind c0 c0_alpha wp_alpha_modifier_v1 1
+bind c0 c0_kdeco org_kde_kwin_server_decoration_manager 1
+bind c0 c0_crep wp_color_representation_manager_v1 1
+bind c0 c0_pres wp_presentation 2
+bind c0 c0_ksi zwp_keyboard_shortcuts_inhibit_manager_v1 1
+bind c0 c0_iinh zwp_idle_inhibit_manager_v1 1
+bind c0 c0_tag xdg_toplevel_tag_manager_v1 1
+bind c0 c0_exp2 zxdg_exporter_v2 1
+bind c0 c0_wm xdg_wm_base 5
+bind c0 c0_comp wl_compositor 6
+req c0_comp.create_surface new:w0
+req c0_wm.get_xdg_surface new:w0_xs o:w0
+req w0_xs.get_toplevel new:w0_t
+req w0_t.set_title s:"wlfz w0"
+req w0_t.set_app_id s:"wlfz.w0"
+bind c0 c0_deco zxdg_decoration_manager_v1 2
+req c0_deco.get_toplevel_decoration new:w0_deco o:w0_t
+req w0_deco.set_mode u:2
+req w0.commit
+roundtrip c0
+req c0_wm.pong u:$ev:c0_wm.ping.0
+req w0_xs.ack_configure u:$ev:w0_xs.configure.0
+bind c0 c0_seat wl_seat 9
+req c0_frac.get_fractional_scale new:fs o:w0
+req c0_vpr.get_viewport new:vw o:w0
+req c0_tear.get_tearing_control new:tc o:w0
+req c0_ctype.get_surface_content_type new:ctp o:w0
+req c0_alpha.get_surface new:am o:w0
+req c0_crep.get_surface new:crs o:w0
+req c0_iinh.create_inhibitor new:ii o:w0
+req c0_ksi.inhibit_shortcuts new:ks o:w0 o:c0_seat
+req c0_tag.set_toplevel_tag o:w0_t s:"ks"
+req c0_exp2.export_toplevel new:ex o:w0
+req c0_pres.feedback o:w0 new:pf
+req vw.set_destination i:640 i:480
+req tc.set_presentation_hint u:1
+req ctp.set_content_type u:2
+req am.set_multiplier u:3000000000
+req crs.set_alpha_mode u:0
+req w0.set_buffer_scale i:2
+bind c0 c0_shm wl_shm 2
+req c0_shm.create_pool new:w0_buf_pool h:shm:480000:80 i:480000
+req w0_buf_pool.create_buffer new:w0_buf i:0 i:400 i:300 i:1600 u:1
+req w0.attach o:w0_buf i:0 i:0
+req w0.damage_buffer i:0 i:0 i:400 i:300
+req w0.commit
+roundtrip c0
+req w0_xs.ack_configure u:$ev:w0_xs.configure.0
+req w0.commit
+roundtrip c0
+req w0.commit
+req ex.destroy
+req w0.commit
+req ks.destroy
+req w0.commit
+req ii.destroy
+req w0.commit
+req crs.destroy
+req w0.commit
+req am.destroy
+req w0.commit
+req ctp.destroy
+req w0.commit
+req tc.destroy
+req w0.commit
+req vw.destroy
+req w0.commit
+req fs.destroy
+req w0.commit
+req w0_deco.destroy
+req w0.commit
+roundtrip c0
+req w0.attach o:null i:0 i:0
+req w0.commit
+roundtrip c0

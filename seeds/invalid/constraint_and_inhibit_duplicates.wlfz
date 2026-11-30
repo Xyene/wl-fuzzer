@@ -1,0 +1,29 @@
+# wlfz v1
+# invalid/constraint_and_inhibit_duplicates: lock_pointer twice on one surface/pointer; inhibit_shortcuts twice
+
+connect c2
+bind c2 c2_seat wl_seat 9
+bind c2 c2_vpm zwlr_virtual_pointer_manager_v1 2
+req c2_vpm.create_virtual_pointer o:c2_seat new:c2_vp
+bind c2 c2_vkm zwp_virtual_keyboard_manager_v1 1
+req c2_vkm.create_virtual_keyboard o:c2_seat new:c2_vk
+req c2_vk.keymap u:1 h:keymap u:$keymap_size
+roundtrip c2
+connect c0
+bind c0 c0_seat wl_seat 9
+req c0_seat.get_pointer new:c0_ptr
+req c0_seat.get_keyboard new:c0_kbd
+bind c0 c0_pcon zwp_pointer_constraints_v1 1
+bind c0 c0_comp wl_compositor 6
+req c0_comp.create_surface new:s
+req c0_pcon.lock_pointer new:l1 o:s o:c0_ptr o:null u:1
+req c0_pcon.confine_pointer new:l2 o:s o:c0_ptr o:null u:2
+roundtrip c0
+connect c1
+bind c1 c1_ksi zwp_keyboard_shortcuts_inhibit_manager_v1 1
+bind c1 c1_comp wl_compositor 6
+req c1_comp.create_surface new:s1
+bind c1 c1_seat wl_seat 9
+req c1_ksi.inhibit_shortcuts new:i1 o:s1 o:c1_seat
+req c1_ksi.inhibit_shortcuts new:i2 o:s1 o:c1_seat
+roundtrip c1

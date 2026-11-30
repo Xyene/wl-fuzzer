@@ -1,0 +1,10 @@
+# wlfz v1
+# invalid/xdg_commit_before_role: xdg_surface committed with no role (not_constructed)
+
+connect c0
+bind c0 c0_wm xdg_wm_base 5
+bind c0 c0_comp wl_compositor 6
+req c0_comp.create_surface new:s
+req c0_wm.get_xdg_surface new:xs o:s
+req s.commit
+roundtrip c0

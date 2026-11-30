@@ -1,0 +1,30 @@
+# wlfz v1
+# valid/session_lock_two_clients: two lockers race: second lock gets finished; first unlocks
+# expect: ext_session_lock_v1.locked ext_session_lock_v1.finished
+
+connect c0
+bind c0 c0_slm ext_session_lock_manager_v1 1
+connect c1
+bind c1 c1_slm ext_session_lock_manager_v1 1
+bind c0 c0_out wl_output 4
+req c0_slm.lock new:lkA
+req c1_slm.lock new:lkB
+roundtrip c0
+roundtrip c1
+bind c0 c0_comp wl_compositor 6
+req c0_comp.create_surface new:la
+req lkA.get_lock_surface new:la_ls o:la o:c0_out
+roundtrip c0
+req la_ls.ack_configure u:$ev:la_ls.configure.0
+bind c0 c0_spb wp_single_pixel_buffer_manager_v1 1
+bind c0 c0_vpr wp_viewporter 1
+req c0_spb.create_u32_rgba_buffer new:la_b u:0 u:2147483648 u:0 u:4294967295
+req c0_vpr.get_viewport new:la_vp o:la
+req la_vp.set_destination i:$ev:la_ls.configure.1 i:$ev:la_ls.configure.2
+req la.attach o:la_b i:0 i:0
+req la.commit
+roundtrip c0
+req lkB.destroy
+roundtrip c1
+req lkA.unlock_and_destroy
+roundtrip c0

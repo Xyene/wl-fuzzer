@@ -1,0 +1,33 @@
+# wlfz v1
+# invalid/output_config_misuse: output config: head enabled twice; set_mode twice; scale 0; apply twice
+
+connect c0
+bind c0 c0_opm zwlr_output_manager_v1 4
+roundtrip c0
+req c0_opm.create_configuration new:c0cfg u:$ev:c0_opm.done.0
+req c0cfg.enable_head new:c0h o:zwlr_output_head_v1_0
+req c0cfg.enable_head new:c0h2 o:zwlr_output_head_v1_0
+roundtrip c0
+connect c1
+bind c1 c1_opm zwlr_output_manager_v1 4
+roundtrip c1
+req c1_opm.create_configuration new:c1cfg u:$ev:c1_opm.done.0
+req c1cfg.enable_head new:c1h o:zwlr_output_head_v1_0
+req c1h.set_mode o:zwlr_output_mode_v1_0
+req c1h.set_custom_mode i:800 i:600 i:0
+roundtrip c1
+connect c2
+bind c2 c2_opm zwlr_output_manager_v1 4
+roundtrip c2
+req c2_opm.create_configuration new:c2cfg u:$ev:c2_opm.done.0
+req c2cfg.enable_head new:c2h o:zwlr_output_head_v1_0
+req c2h.set_scale f:0
+roundtrip c2
+connect c3
+bind c3 c3_opm zwlr_output_manager_v1 4
+roundtrip c3
+req c3_opm.create_configuration new:c3cfg u:$ev:c3_opm.done.0
+req c3cfg.enable_head new:c3h o:zwlr_output_head_v1_0
+req c3cfg.test
+req c3cfg.apply
+roundtrip c3

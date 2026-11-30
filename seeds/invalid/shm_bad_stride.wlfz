@@ -1,0 +1,13 @@
+# wlfz v1
+# invalid/shm_bad_stride: create_buffer with stride < width*4 and negative stride
+
+connect c0
+bind c0 c0_shm wl_shm 2
+req c0_shm.create_pool new:pl h:shm:65536 i:65536
+req pl.create_buffer new:b i:0 i:100 i:100 i:100 u:1
+roundtrip c0
+connect c1
+bind c1 c1_shm wl_shm 2
+req c1_shm.create_pool new:pl1 h:shm:65536 i:65536
+req pl1.create_buffer new:b1 i:0 i:10 i:10 i:-40 u:1
+roundtrip c1

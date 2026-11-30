@@ -1,0 +1,93 @@
+# wlfz v1
+# valid/core_subsurface_tree: subsurfaces: sync/desync, place_above/below, nested, positions
+# expect: xdg_surface.configure
+
+connect c0
+bind c0 c0_wm xdg_wm_base 5
+bind c0 c0_comp wl_compositor 6
+req c0_comp.create_surface new:w0
+req c0_wm.get_xdg_surface new:w0_xs o:w0
+req w0_xs.get_toplevel new:w0_t
+req w0_t.set_title s:"wlfz w0"
+req w0_t.set_app_id s:"wlfz.w0"
+req w0.commit
+roundtrip c0
+req c0_wm.pong u:$ev:c0_wm.ping.0
+req w0_xs.ack_configure u:$ev:w0_xs.configure.0
+bind c0 c0_shm wl_shm 2
+req c0_shm.create_pool new:w0_buf_pool h:shm:480000:80 i:480000
+req w0_buf_pool.create_buffer new:w0_buf i:0 i:400 i:300 i:1600 u:1
+req w0.attach o:w0_buf i:0 i:0
+req w0.damage_buffer i:0 i:0 i:400 i:300
+req w0.commit
+roundtrip c0
+req w0_xs.ack_configure u:$ev:w0_xs.configure.0
+req w0.commit
+bind c0 c0_subc wl_subcompositor 1
+req c0_comp.create_surface new:ss0
+req c0_subc.get_subsurface new:sub0 o:ss0 o:w0
+req sub0.set_position i:10 i:10
+req c0_shm.create_pool new:sb0_pool h:shm:9600:ff i:9600
+req sb0_pool.create_buffer new:sb0 i:0 i:60 i:40 i:240 u:1
+req ss0.attach o:sb0 i:0 i:0
+req ss0.damage_buffer i:0 i:0 i:60 i:40
+req ss0.commit
+req c0_comp.create_surface new:ss1
+req c0_subc.get_subsurface new:sub1 o:ss1 o:w0
+req sub1.set_position i:50 i:40
+req c0_shm.create_pool new:sb1_pool h:shm:9600:40 i:9600
+req sb1_pool.create_buffer new:sb1 i:0 i:60 i:40 i:240 u:1
+req ss1.attach o:sb1 i:0 i:0
+req ss1.damage_buffer i:0 i:0 i:60 i:40
+req ss1.commit
+req c0_comp.create_surface new:ss2
+req c0_subc.get_subsurface new:sub2 o:ss2 o:w0
+req sub2.set_position i:-20 i:-20
+req c0_shm.create_pool new:sb2_pool h:shm:9600:a0 i:9600
+req sb2_pool.create_buffer new:sb2 i:0 i:60 i:40 i:240 u:1
+req ss2.attach o:sb2 i:0 i:0
+req ss2.damage_buffer i:0 i:0 i:60 i:40
+req ss2.commit
+req c0_comp.create_surface new:ssn
+req c0_subc.get_subsurface new:subn o:ssn o:ss1
+req subn.set_position i:5 i:5
+req c0_shm.create_pool new:sbn_pool h:shm:1600:33 i:1600
+req sbn_pool.create_buffer new:sbn i:0 i:20 i:20 i:80 u:1
+req ssn.attach o:sbn i:0 i:0
+req ssn.damage_buffer i:0 i:0 i:20 i:20
+req ssn.commit
+req w0.commit
+roundtrip c0
+req sub0.place_above o:ss1
+req sub2.place_below o:w0
+req sub1.place_above o:w0
+req sub1.set_desync
+req ss1.commit
+req sub1.set_position i:100 i:100
+req ss1.commit
+req sub1.set_sync
+req subn.set_desync
+req ssn.commit
+req w0.commit
+roundtrip c0
+# unmap child, remap, then destroy parent subsurface before grandchild
+req ss0.attach o:null i:0 i:0
+req ss0.commit
+req w0.commit
+req ss0.attach o:sb0 i:0 i:0
+req ss0.damage_buffer i:0 i:0 i:60 i:40
+req ss0.commit
+req w0.commit
+roundtrip c0
+req sub1.destroy
+req w0.commit
+roundtrip c0
+req ssn.commit
+req ss1.destroy
+req w0.commit
+roundtrip c0
+req c0_subc.destroy
+req w0_t.destroy
+req w0_xs.destroy
+req w0.destroy
+roundtrip c0

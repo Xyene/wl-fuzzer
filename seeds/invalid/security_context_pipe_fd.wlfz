@@ -1,0 +1,7 @@
+# wlfz v1
+# invalid/security_context_pipe_fd: security_context create_listener with non-socket fds (invalid_listen_fd); commit twice
+
+connect c0
+bind c0 c0_secctx wp_security_context_manager_v1 1
+req c0_secctx.create_listener new:ctx h:pipe_r h:pipe_w
+roundtrip c0

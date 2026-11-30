@@ -1,0 +1,37 @@
+# wlfz v1
+# invalid/gamma_bad_tables: gamma: table too short, pipe fd (EAGAIN), /dev/null; second control on same output (failed)
+# PERSISTENT: none (controls destroyed with clients)
+# the compositor reports failed() or errors; must not crash/hang
+
+connect c0
+bind c0 c0_gamma zwlr_gamma_control_manager_v1 1
+bind c0 c0_out wl_output 4
+req c0_gamma.get_gamma_control new:g0 o:c0_out
+roundtrip c0
+req g0.set_gamma h:shm:100
+roundtrip c0
+disconnect c0
+connect c1
+bind c1 c1_gamma zwlr_gamma_control_manager_v1 1
+bind c1 c1_out wl_output 4
+req c1_gamma.get_gamma_control new:g1 o:c1_out
+roundtrip c1
+req g1.set_gamma h:pipe_r
+roundtrip c1
+disconnect c1
+connect c2
+bind c2 c2_gamma zwlr_gamma_control_manager_v1 1
+bind c2 c2_out wl_output 4
+req c2_gamma.get_gamma_control new:g2 o:c2_out
+roundtrip c2
+req g2.set_gamma h:devnull
+roundtrip c2
+disconnect c2
+connect c3
+bind c3 c3_gamma zwlr_gamma_control_manager_v1 1
+bind c3 c3_out wl_output 4
+req c3_gamma.get_gamma_control new:g3a o:c3_out
+req c3_gamma.get_gamma_control new:g3b o:c3_out
+roundtrip c3
+req g3b.set_gamma h:shm:3072
+roundtrip c3

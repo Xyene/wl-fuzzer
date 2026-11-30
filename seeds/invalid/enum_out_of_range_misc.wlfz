@@ -1,0 +1,26 @@
+# wlfz v1
+# invalid/enum_out_of_range_misc: output power mode 5, virtual pointer axis 5 / axis_source 9, output-config transform 99
+
+connect c0
+bind c0 c0_opow zwlr_output_power_manager_v1 1
+bind c0 c0_out wl_output 4
+req c0_opow.get_output_power new:op o:c0_out
+req op.set_mode u:5
+roundtrip c0
+connect c1
+bind c1 c1_vpm zwlr_virtual_pointer_manager_v1 2
+req c1_vpm.create_virtual_pointer o:null new:vp1
+req vp1.axis u:0 u:5 f:1
+roundtrip c1
+connect c2
+bind c2 c2_vpm zwlr_virtual_pointer_manager_v1 2
+req c2_vpm.create_virtual_pointer o:null new:vp2
+req vp2.axis_source u:9
+roundtrip c2
+connect c3
+bind c3 c3_opm zwlr_output_manager_v1 4
+roundtrip c3
+req c3_opm.create_configuration new:cfg u:$ev:c3_opm.done.0
+req cfg.enable_head new:ch o:zwlr_output_head_v1_0
+req ch.set_transform i:99
+roundtrip c3

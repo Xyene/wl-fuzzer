@@ -1,0 +1,49 @@
+# wlfz v1
+# invalid/viewport_bad_values: viewport: dest 0x0, negative src size, out_of_buffer src, second viewport, use after surface death
+
+connect c0
+bind c0 c0_vpr wp_viewporter 1
+bind c0 c0_comp wl_compositor 6
+req c0_comp.create_surface new:s0
+req c0_vpr.get_viewport new:v0 o:s0
+req v0.set_destination i:0 i:0
+roundtrip c0
+connect c1
+bind c1 c1_vpr wp_viewporter 1
+bind c1 c1_comp wl_compositor 6
+req c1_comp.create_surface new:s1
+req c1_vpr.get_viewport new:v1 o:s1
+req v1.set_source f:0 f:0 f:-2 f:5
+roundtrip c1
+connect c2
+bind c2 c2_wm xdg_wm_base 5
+bind c2 c2_comp wl_compositor 6
+req c2_comp.create_surface new:w2
+req c2_wm.get_xdg_surface new:w2_xs o:w2
+req w2_xs.get_toplevel new:w2_t
+req w2_t.set_title s:"wlfz w2"
+req w2_t.set_app_id s:"wlfz.w2"
+req w2.commit
+roundtrip c2
+req c2_wm.pong u:$ev:c2_wm.ping.0
+req w2_xs.ack_configure u:$ev:w2_xs.configure.0
+bind c2 c2_vpr wp_viewporter 1
+req c2_vpr.get_viewport new:v2 o:w2
+req v2.set_source f:50 f:50 f:100 f:100
+bind c2 c2_shm wl_shm 2
+req c2_shm.create_pool new:w2_buf_pool h:shm:40000:80 i:40000
+req w2_buf_pool.create_buffer new:w2_buf i:0 i:100 i:100 i:400 u:1
+req w2.attach o:w2_buf i:0 i:0
+req w2.damage_buffer i:0 i:0 i:100 i:100
+req w2.commit
+roundtrip c2
+req w2_xs.ack_configure u:$ev:w2_xs.configure.0
+req w2.commit
+roundtrip c2
+connect c3
+bind c3 c3_vpr wp_viewporter 1
+bind c3 c3_comp wl_compositor 6
+req c3_comp.create_surface new:s3
+req c3_vpr.get_viewport new:v3 o:s3
+req c3_vpr.get_viewport new:v3b o:s3
+roundtrip c3

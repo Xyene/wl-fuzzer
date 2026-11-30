@@ -1,0 +1,15 @@
+# wlfz v1
+# invalid/bind_above_version: bind! globals above the advertised version and version 0
+
+connect c0
+bind! c0 c0_wm xdg_wm_base 99
+roundtrip c0
+connect c1
+bind! c1 c1_comp wl_compositor 0
+roundtrip c1
+connect c2
+bind! c2 c2_layer zwlr_layer_shell_v1 6
+roundtrip c2
+connect c3
+bind! c3 c3_seat wl_seat 10
+roundtrip c3

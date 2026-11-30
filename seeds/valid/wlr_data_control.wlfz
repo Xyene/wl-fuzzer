@@ -1,0 +1,67 @@
+# wlfz v1
+# valid/wlr_data_control: zwlr_data_control v2: set selection + primary from a manager client; regular client sees offers
+# expect: zwlr_data_control_device_v1.selection zwlr_data_control_source_v1.send
+
+connect c2
+bind c2 c2_seat wl_seat 9
+bind c2 c2_vpm zwlr_virtual_pointer_manager_v1 2
+req c2_vpm.create_virtual_pointer o:c2_seat new:c2_vp
+bind c2 c2_vkm zwp_virtual_keyboard_manager_v1 1
+req c2_vkm.create_virtual_keyboard o:c2_seat new:c2_vk
+req c2_vk.keymap u:1 h:keymap u:$keymap_size
+roundtrip c2
+connect c0
+bind c0 c0_wdc zwlr_data_control_manager_v1 2
+bind c0 c0_seat wl_seat 9
+req c0_wdc.get_data_device new:dcd o:c0_seat
+roundtrip c0
+req c0_wdc.create_data_source new:dcs
+req dcs.offer s:"text/plain"
+req dcs.offer s:"image/png"
+req dcd.set_selection o:dcs
+req c0_wdc.create_data_source new:dcp
+req dcp.offer s:"text/plain"
+req dcd.set_primary_selection o:dcp
+roundtrip c0
+req zwlr_data_control_offer_v1_0.receive s:"text/plain" h:pipe_w
+roundtrip c0
+connect c1
+bind c1 c1_ddm wl_data_device_manager 3
+bind c1 c1_seat wl_seat 9
+req c1_seat.get_keyboard new:c1_kbd
+req c1_ddm.get_data_device new:dd1 o:c1_seat
+bind c1 c1_wm xdg_wm_base 5
+bind c1 c1_comp wl_compositor 6
+req c1_comp.create_surface new:w1
+req c1_wm.get_xdg_surface new:w1_xs o:w1
+req w1_xs.get_toplevel new:w1_t
+req w1_t.set_title s:"wlfz w1"
+req w1_t.set_app_id s:"wlfz.w1"
+req w1.commit
+roundtrip c1
+req c1_wm.pong u:$ev:c1_wm.ping.0
+req w1_xs.ack_configure u:$ev:w1_xs.configure.0
+bind c1 c1_shm wl_shm 2
+req c1_shm.create_pool new:w1_buf_pool h:shm:240000:80 i:240000
+req w1_buf_pool.create_buffer new:w1_buf i:0 i:300 i:200 i:1200 u:1
+req w1.attach o:w1_buf i:0 i:0
+req w1.damage_buffer i:0 i:0 i:300 i:200
+req w1.commit
+roundtrip c1
+req w1_xs.ack_configure u:$ev:w1_xs.configure.0
+req w1.commit
+roundtrip c1
+req wl_data_offer_0.receive s:"image/png" h:pipe_w
+roundtrip c1
+roundtrip c0
+req c1_ddm.create_data_source new:s1
+req s1.offer s:"text/html"
+req dd1.set_selection o:s1 u:$ev:c1_kbd.enter.0
+roundtrip c1
+roundtrip c0
+req dcd.set_selection o:null
+req dcd.set_primary_selection o:null
+roundtrip c0
+req dcd.destroy
+req c0_wdc.destroy
+roundtrip c0

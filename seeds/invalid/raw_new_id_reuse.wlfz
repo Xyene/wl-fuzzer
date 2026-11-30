@@ -1,0 +1,11 @@
+# wlfz v1
+# invalid/raw_new_id_reuse: rawreq create_surface with an already-used id, and with id 0
+
+connect c0
+bind c0 c0_comp wl_compositor 6
+rawreq c0_comp 0 u:2
+roundtrip c0
+connect c1
+bind c1 c1_comp wl_compositor 6
+rawreq c1_comp 0 u:0
+roundtrip c1

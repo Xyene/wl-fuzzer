@@ -1,0 +1,128 @@
+# wlfz v1
+# valid/data_device_dnd_cancel: DnD started, dragged over and back out, cancelled by source destroy and by client disconnect
+# expect: wl_data_device.enter
+
+connect c2
+bind c2 c2_seat wl_seat 9
+bind c2 c2_vpm zwlr_virtual_pointer_manager_v1 2
+req c2_vpm.create_virtual_pointer o:c2_seat new:c2_vp
+bind c2 c2_vkm zwp_virtual_keyboard_manager_v1 1
+req c2_vkm.create_virtual_keyboard o:c2_seat new:c2_vk
+req c2_vk.keymap u:1 h:keymap u:$keymap_size
+roundtrip c2
+connect c0
+bind c0 c0_ddm wl_data_device_manager 3
+connect c1
+bind c1 c1_ddm wl_data_device_manager 3
+bind c0 c0_seat wl_seat 9
+req c0_seat.get_pointer new:c0_ptr
+req c0_seat.get_keyboard new:c0_kbd
+bind c1 c1_seat wl_seat 9
+req c1_seat.get_pointer new:c1_ptr
+req c1_seat.get_keyboard new:c1_kbd
+req c0_ddm.get_data_device new:dd0 o:c0_seat
+req c1_ddm.get_data_device new:dd1 o:c1_seat
+bind c0 c0_wm xdg_wm_base 5
+bind c0 c0_comp wl_compositor 6
+req c0_comp.create_surface new:w0
+req c0_wm.get_xdg_surface new:w0_xs o:w0
+req w0_xs.get_toplevel new:w0_t
+req w0_t.set_title s:"wlfz w0"
+req w0_t.set_app_id s:"wlfz.w0"
+req w0.commit
+roundtrip c0
+req c0_wm.pong u:$ev:c0_wm.ping.0
+req w0_xs.ack_configure u:$ev:w0_xs.configure.0
+bind c0 c0_shm wl_shm 2
+req c0_shm.create_pool new:w0_buf_pool h:shm:4096000:80 i:4096000
+req w0_buf_pool.create_buffer new:w0_buf i:0 i:1280 i:800 i:5120 u:1
+req w0.attach o:w0_buf i:0 i:0
+req w0.damage_buffer i:0 i:0 i:1280 i:800
+req w0.commit
+roundtrip c0
+req w0_xs.ack_configure u:$ev:w0_xs.configure.0
+req w0.commit
+bind c1 c1_wm xdg_wm_base 5
+bind c1 c1_comp wl_compositor 6
+req c1_comp.create_surface new:w1
+req c1_wm.get_xdg_surface new:w1_xs o:w1
+req w1_xs.get_toplevel new:w1_t
+req w1_t.set_title s:"wlfz w1"
+req w1_t.set_app_id s:"wlfz.w1"
+req w1.commit
+roundtrip c1
+req c1_wm.pong u:$ev:c1_wm.ping.0
+req w1_xs.ack_configure u:$ev:w1_xs.configure.0
+bind c1 c1_shm wl_shm 2
+req c1_shm.create_pool new:w1_buf_pool h:shm:4096000:80 i:4096000
+req w1_buf_pool.create_buffer new:w1_buf i:0 i:1280 i:800 i:5120 u:1
+req w1.attach o:w1_buf i:0 i:0
+req w1.damage_buffer i:0 i:0 i:1280 i:800
+req w1.commit
+roundtrip c1
+req w1_xs.ack_configure u:$ev:w1_xs.configure.0
+req w1.commit
+roundtrip c0
+req w0_xs.ack_configure u:$ev:w0_xs.configure.0
+req w0.commit
+roundtrip c1
+req w1.commit
+roundtrip c0
+roundtrip c1
+wait 10
+req c2_vp.motion_absolute u:0 u:150 u:120 u:1280 u:800
+req c2_vp.frame
+req c2_vp.motion u:0 f:1 f:1
+req c2_vp.frame
+roundtrip c2
+req c2_vp.button u:1 u:272 u:1
+req c2_vp.frame
+roundtrip c2
+roundtrip c2
+roundtrip c0
+req c0_ddm.create_data_source new:src0
+req src0.offer s:"text/plain"
+req src0.set_actions u:1
+req dd0.start_drag o:src0 o:w0 o:null u:$ev:c0_ptr.button.0
+roundtrip c0
+req c2_vp.motion_absolute u:0 u:790 u:120 u:1280 u:800
+req c2_vp.frame
+req c2_vp.motion u:0 f:1 f:1
+req c2_vp.frame
+roundtrip c2
+roundtrip c1
+req c2_vp.motion_absolute u:0 u:120 u:120 u:1280 u:800
+req c2_vp.frame
+req c2_vp.motion u:0 f:1 f:1
+req c2_vp.frame
+roundtrip c2
+req c2_vp.motion_absolute u:0 u:740 u:90 u:1280 u:800
+req c2_vp.frame
+req c2_vp.motion u:0 f:1 f:1
+req c2_vp.frame
+roundtrip c2
+req src0.destroy
+roundtrip c0
+roundtrip c1
+req c2_vp.button u:2 u:272 u:0
+req c2_vp.frame
+roundtrip c2
+roundtrip c2
+# drag without source (client-internal drag), then disconnect mid-drag
+req c2_vp.button u:1 u:272 u:1
+req c2_vp.frame
+roundtrip c2
+roundtrip c1
+req dd1.start_drag o:null o:w1 o:null u:$ev:c1_ptr.button.0
+roundtrip c1
+req c2_vp.motion_absolute u:0 u:150 u:120 u:1280 u:800
+req c2_vp.frame
+req c2_vp.motion u:0 f:1 f:1
+req c2_vp.frame
+roundtrip c2
+disconnect c1
+req c2_vp.button u:2 u:272 u:0
+req c2_vp.frame
+roundtrip c2
+roundtrip c2
+roundtrip c0

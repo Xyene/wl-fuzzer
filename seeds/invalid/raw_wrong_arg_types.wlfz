@@ -1,0 +1,60 @@
+# wlfz v1
+# invalid/raw_wrong_arg_types: rawreq with wrong arg types: int for string, missing fd, extra args, null string
+# four clients, each should die with a protocol error
+
+connect c0
+bind c0 c0_wm xdg_wm_base 5
+bind c0 c0_comp wl_compositor 6
+req c0_comp.create_surface new:w0
+req c0_wm.get_xdg_surface new:w0_xs o:w0
+req w0_xs.get_toplevel new:w0_t
+req w0_t.set_title s:"wlfz w0"
+req w0_t.set_app_id s:"wlfz.w0"
+req w0.commit
+roundtrip c0
+req c0_wm.pong u:$ev:c0_wm.ping.0
+req w0_xs.ack_configure u:$ev:w0_xs.configure.0
+bind c0 c0_shm wl_shm 2
+req c0_shm.create_pool new:w0_buf_pool h:shm:10000:80 i:10000
+req w0_buf_pool.create_buffer new:w0_buf i:0 i:50 i:50 i:200 u:1
+req w0.attach o:w0_buf i:0 i:0
+req w0.damage_buffer i:0 i:0 i:50 i:50
+req w0.commit
+roundtrip c0
+req w0_xs.ack_configure u:$ev:w0_xs.configure.0
+req w0.commit
+rawreq w0_t 2 i:5
+roundtrip c0
+connect c1
+bind c1 c1_shm wl_shm 2
+rawreq c1_shm 0 new:pl i:4096
+roundtrip c1
+connect c2
+bind c2 c2_wm xdg_wm_base 5
+bind c2 c2_comp wl_compositor 6
+req c2_comp.create_surface new:w2
+req c2_wm.get_xdg_surface new:w2_xs o:w2
+req w2_xs.get_toplevel new:w2_t
+req w2_t.set_title s:"wlfz w2"
+req w2_t.set_app_id s:"wlfz.w2"
+req w2.commit
+roundtrip c2
+req c2_wm.pong u:$ev:c2_wm.ping.0
+req w2_xs.ack_configure u:$ev:w2_xs.configure.0
+bind c2 c2_shm wl_shm 2
+req c2_shm.create_pool new:w2_buf_pool h:shm:10000:80 i:10000
+req w2_buf_pool.create_buffer new:w2_buf i:0 i:50 i:50 i:200 u:1
+req w2.attach o:w2_buf i:0 i:0
+req w2.damage_buffer i:0 i:0 i:50 i:50
+req w2.commit
+roundtrip c2
+req w2_xs.ack_configure u:$ev:w2_xs.configure.0
+req w2.commit
+rawreq w2_t 2 s:null
+roundtrip c2
+connect c3
+bind c3 c3_comp wl_compositor 6
+req c3_comp.create_surface new:s3
+rawreq s3 2 i:0 i:0 i:5
+rawreq s3 6 i:1 i:2 i:3
+roundtrip c3
