@@ -1,0 +1,89 @@
+#!/usr/bin/env python3
+"""End-to-end engine loop against the MockBackend: P1 crash detection,
+cold-boot confirmation, ddmin minimization, and stack_sig dedup."""
+import json, os, sys, shutil, tempfile, subprocess
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+
+FAIL = 0
+def check(n, c):
+    global FAIL
+    print(("ok   " if c else "FAIL ")+n)
+    if not c: FAIL += 1
+
+tmp = tempfile.mkdtemp(prefix="wlfz-e2e-")
+seeds = os.path.join(tmp, "seeds")
+out = os.path.join(tmp, "out")
+os.makedirs(seeds)
+
+# P1 seed padded with ~30 irrelevant ops (two variants -> must dedupe to 1)
+def p1_prog(tag):
+    lines = ["# wlfz v1", "connect c0",
+             "bind c0 comp wl_compositor 6", "bind c0 wm xdg_wm_base 5",
+             "req comp.create_surface new:surf",
+             "req wm.get_xdg_surface new:xs o:surf",
+             "req xs.get_toplevel new:tl"]
+    for i in range(30):
+        lines.append('req tl.set_app_id s:"pad%s_%d"' % (tag, i))
+        if i % 5 == 0:
+            lines.append("req surf.commit")
+    lines.append('req tl.set_title s:"WLFZ_PLANTED_P1"')
+    lines.append("req surf.commit")
+    return "\n".join(lines) + "\n"
+
+open(os.path.join(seeds, "p1a.wlfz"), "w").write(p1_prog("a"))
+open(os.path.join(seeds, "p1b.wlfz"), "w").write(p1_prog("b"))
+
+# Run a short mock campaign
+cmd = [sys.executable, "-I", os.path.join(HERE, "fuzz.py"), "run",
+       "--build", "mock", "--mock", "--workers", "2", "--duration", "20",
+       "--seeds", seeds, "--out", out, "--restart-n", "50"]
+r = subprocess.run(cmd, capture_output=True, text=True)
+sys.stdout.write(r.stdout)
+sys.stderr.write(r.stderr[-2000:])
+
+cd = os.path.join(out, "crashes")
+dirs = [d for d in os.listdir(cd) if os.path.isdir(os.path.join(cd, d))] if os.path.isdir(cd) else []
+repros = {d: json.load(open(os.path.join(cd, d, "repro.json"))) for d in dirs}
+
+# P1 buckets: both P1 seeds must collapse to exactly one stack_sig.
+p1 = [d for d, r in repros.items() if r["stack_sig"].startswith("handle_set_title")]
+p2 = [d for d, r in repros.items() if "buffer_scale" in r["stack_sig"]]
+check("p1_detected", len(p1) >= 1)
+check("p1_deduped_to_one_bucket", len(p1) == 1)
+
+if p1:
+    d = os.path.join(cd, p1[0])
+    r = repros[p1[0]]
+    check("p1_confirmed", r.get("confirmed") is True)
+    nops = sum(1 for pf in os.listdir(os.path.join(d, "programs"))
+               for ln in open(os.path.join(d, "programs", pf))
+               if ln.strip() and not ln.strip().startswith("#"))
+    print("P1 minimized op lines:", nops)
+    check("p1_minimized_to_few", nops <= 6)
+    check("run_sh_exists", os.path.exists(os.path.join(d, "run.sh")))
+    check("report_exists", os.path.exists(os.path.join(d, "report.txt")))
+    check("stack_sig", "|" in r.get("stack_sig", ""))
+    # two different P1 programs (a/b) must collapse into this one bucket
+    print("P1 bucket hit count:", r.get("hits"))
+    check("p1_dedup_hits_ge_2", r.get("hits", 0) >= 2)
+    # programs dir must not contain stale leftovers beyond the minimized set
+    nfiles = len([f for f in os.listdir(os.path.join(d, "programs")) if f.endswith(".wlfz")])
+    check("p1_no_stale_programs", nfiles == len(r["programs"]))
+
+# P2 discovery (buffer_scale 7) via mutation from the P1 seeds is a bonus
+# that demonstrates the discovery path works end-to-end.
+print("P2 (buffer-scale-7) discovered via mutation:", bool(p2))
+
+# stats.json
+sp = os.path.join(out, "stats.json")
+check("stats_exists", os.path.exists(sp))
+if os.path.exists(sp):
+    st = json.load(open(sp))
+    print("stats:", json.dumps({k: st[k] for k in ("execs","execs_per_s","crashes","corpus","edges")}))
+    check("stats_execs", st["execs"] > 0)
+
+shutil.rmtree(tmp, ignore_errors=True)
+print("\nFAILS:", FAIL)
+sys.exit(1 if FAIL else 0)
