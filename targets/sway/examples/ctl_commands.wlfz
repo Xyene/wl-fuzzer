@@ -1,0 +1,50 @@
+# wlfz v1
+# sway IPC commands through `ctl`, checked against targets/sway/ctl_allowlist.txt.
+connect c0
+bind c0 comp wl_compositor 6
+bind c0 shm wl_shm 1
+bind c0 wm xdg_wm_base 5
+req comp.create_surface new:surf
+req wm.get_xdg_surface new:xs o:surf
+req xs.get_toplevel new:top
+req top.set_app_id s:"wlfz.ctl"
+req surf.commit
+roundtrip c0
+req xs.ack_configure u:$ev:xs.configure.0
+req shm.create_pool new:pool h:shm:16384 i:16384
+req pool.create_buffer new:buf i:0 i:64 i:64 i:256 u:0
+req surf.attach o:buf i:0 i:0
+req surf.commit
+roundtrip c0
+ctl "create_output"
+roundtrip c0
+# the newest global is the new wl_output; bind it with an untyped new_id
+req c0_registry.bind u:$ev:c0_registry.global.0 new:out2:wl_output:4
+roundtrip c0
+ctl "workspace number 2"
+ctl "[app_id=\"wlfz.ctl\"] move container to workspace number 2"
+ctl "[app_id=\"wlfz.ctl\"] focus"
+ctl "floating toggle"
+ctl "resize set 300 200"
+ctl "move position 10 10"
+ctl "mark --add wlfz"
+ctl "[con_mark=\"wlfz\"] border pixel 3"
+ctl "fullscreen toggle"
+ctl "output HEADLESS-2 scale 2"
+ctl "output HEADLESS-2 transform 90"
+ctl "output HEADLESS-2 mode 3840x2160"
+ctl "seat seat0 cursor move 5 5"
+roundtrip c0
+# all of these are skip:ctl_denied
+ctl "exec foot"
+ctl "focus left; exec foot"
+ctl "output HEADLESS-1 scale 5"
+ctl "output HEADLESS-1 mode 7680x4320"
+ctl "reload"
+ctl "bindsym Mod4+x exit"
+# a command sway rejects shows up in ctl_failed
+ctl "swap container with mark nosuchmark"
+ctl "kill"
+roundtrip c0
+ctl "output HEADLESS-2 disable"
+roundtrip c0

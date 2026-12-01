@@ -1,0 +1,60 @@
+# wlfz v1
+# valid/output_management_multihead: two heads: disable one via config, re-enable, positions; concurrent ipc change cancels config
+# expect: zwlr_output_head_v1.name zwlr_output_configuration_v1.succeeded
+# PERSISTENT: creates a HEADLESS-N output (outputs accumulate); both heads re-enabled at end
+
+connect c0
+ctl "create_output"
+bind c0 c0_opm zwlr_output_manager_v1 4
+connect c1
+bind c1 c1_wm xdg_wm_base 5
+bind c1 c1_comp wl_compositor 6
+req c1_comp.create_surface new:w0
+req c1_wm.get_xdg_surface new:w0_xs o:w0
+req w0_xs.get_toplevel new:w0_t
+req w0_t.set_title s:"wlfz w0"
+req w0_t.set_app_id s:"wlfz.w0"
+req w0.commit
+roundtrip c1
+req c1_wm.pong u:$ev:c1_wm.ping.0
+req w0_xs.ack_configure u:$ev:w0_xs.configure.0
+bind c1 c1_shm wl_shm 2
+req c1_shm.create_pool new:w0_buf_pool h:shm:240000:80 i:240000
+req w0_buf_pool.create_buffer new:w0_buf i:0 i:300 i:200 i:1200 u:1
+req w0.attach o:w0_buf i:0 i:0
+req w0.damage_buffer i:0 i:0 i:300 i:200
+req w0.commit
+roundtrip c1
+req w0_xs.ack_configure u:$ev:w0_xs.configure.0
+req w0.commit
+roundtrip c0
+req c0_opm.create_configuration new:cfg0 u:$ev:c0_opm.done.0
+req cfg0.enable_head new:ch0 o:zwlr_output_head_v1_0
+req ch0.set_position i:0 i:0
+req cfg0.disable_head o:zwlr_output_head_v1_1
+req cfg0.apply
+roundtrip c0
+roundtrip c1
+req cfg0.destroy
+req c0_opm.create_configuration new:cfg1 u:$ev:c0_opm.done.0
+req cfg1.enable_head new:ch1a o:zwlr_output_head_v1_0
+req cfg1.enable_head new:ch1b o:zwlr_output_head_v1_1
+req ch1b.set_position i:1280 i:0
+req ch1b.set_mode o:zwlr_output_mode_v1_0
+req cfg1.test
+req cfg1.destroy
+req c0_opm.create_configuration new:cfg2 u:$ev:c0_opm.done.0
+req cfg2.enable_head new:ch2a o:zwlr_output_head_v1_0
+req cfg2.enable_head new:ch2b o:zwlr_output_head_v1_1
+req ch2b.set_position i:1280 i:0
+ctl "output HEADLESS-1 scale 1"
+roundtrip c0
+req cfg2.apply
+roundtrip c0
+req cfg2.destroy
+req c0_opm.create_configuration new:cfg3 u:$ev:c0_opm.done.0
+req cfg3.enable_head new:ch3a o:zwlr_output_head_v1_0
+req cfg3.enable_head new:ch3b o:zwlr_output_head_v1_1
+req cfg3.apply
+roundtrip c0
+roundtrip c1

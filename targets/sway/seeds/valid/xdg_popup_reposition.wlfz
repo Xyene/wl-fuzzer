@@ -1,0 +1,150 @@
+# wlfz v1
+# valid/xdg_popup_reposition: reactive positioners, reposition with tokens, parent move/resize, constraint adjustments at edges
+# expect: xdg_popup.repositioned
+
+connect c0
+bind c0 c0_wm xdg_wm_base 5
+bind c0 c0_comp wl_compositor 6
+req c0_comp.create_surface new:w0
+req c0_wm.get_xdg_surface new:w0_xs o:w0
+req w0_xs.get_toplevel new:w0_t
+req w0_t.set_title s:"wlfz w0"
+req w0_t.set_app_id s:"wlfz.w0"
+req w0.commit
+roundtrip c0
+req c0_wm.pong u:$ev:c0_wm.ping.0
+req w0_xs.ack_configure u:$ev:w0_xs.configure.0
+bind c0 c0_shm wl_shm 2
+req c0_shm.create_pool new:w0_buf_pool h:shm:480000:80 i:480000
+req w0_buf_pool.create_buffer new:w0_buf i:0 i:400 i:300 i:1600 u:1
+req w0.attach o:w0_buf i:0 i:0
+req w0.damage_buffer i:0 i:0 i:400 i:300
+req w0.commit
+roundtrip c0
+req w0_xs.ack_configure u:$ev:w0_xs.configure.0
+req w0.commit
+req c0_wm.create_positioner new:pos0
+req pos0.set_size i:200 i:150
+req pos0.set_anchor_rect i:0 i:0 i:10 i:10
+req pos0.set_anchor u:5
+req pos0.set_gravity u:5
+req pos0.set_constraint_adjustment u:0
+req pos0.set_reactive
+req c0_comp.create_surface new:pp
+req c0_wm.get_xdg_surface new:pp_xs o:pp
+req pp_xs.get_popup new:pp_p o:w0_xs o:pos0
+req pp.commit
+roundtrip c0
+req pp_xs.ack_configure u:$ev:pp_xs.configure.0
+req c0_shm.create_pool new:pp_buf_pool h:shm:120000:c0 i:120000
+req pp_buf_pool.create_buffer new:pp_buf i:0 i:200 i:150 i:800 u:1
+req pp.attach o:pp_buf i:0 i:0
+req pp.damage_buffer i:0 i:0 i:200 i:150
+req pp.commit
+roundtrip c0
+req c0_wm.create_positioner new:rp0
+req rp0.set_size i:300 i:200
+req rp0.set_anchor_rect i:1000 i:700 i:50 i:50
+req rp0.set_anchor u:8
+req rp0.set_gravity u:8
+req rp0.set_constraint_adjustment u:1
+req rp0.set_reactive
+req pp_p.reposition o:rp0 u:100
+roundtrip c0
+req pp_xs.ack_configure u:$ev:pp_xs.configure.0
+req pp.commit
+req c0_wm.create_positioner new:rp1
+req rp1.set_size i:400 i:250
+req rp1.set_anchor_rect i:1000 i:700 i:50 i:50
+req rp1.set_anchor u:8
+req rp1.set_gravity u:8
+req rp1.set_constraint_adjustment u:2
+req rp1.set_offset i:30 i:20
+req rp1.set_reactive
+req pp_p.reposition o:rp1 u:101
+roundtrip c0
+req pp_xs.ack_configure u:$ev:pp_xs.configure.0
+req pp.commit
+req c0_wm.create_positioner new:rp2
+req rp2.set_size i:500 i:300
+req rp2.set_anchor_rect i:1000 i:700 i:50 i:50
+req rp2.set_anchor u:8
+req rp2.set_gravity u:8
+req rp2.set_constraint_adjustment u:4
+req rp2.set_offset i:60 i:40
+req rp2.set_reactive
+req pp_p.reposition o:rp2 u:102
+roundtrip c0
+req pp_xs.ack_configure u:$ev:pp_xs.configure.0
+req pp.commit
+req c0_wm.create_positioner new:rp3
+req rp3.set_size i:600 i:350
+req rp3.set_anchor_rect i:1000 i:700 i:50 i:50
+req rp3.set_anchor u:8
+req rp3.set_gravity u:8
+req rp3.set_constraint_adjustment u:8
+req rp3.set_offset i:90 i:60
+req rp3.set_reactive
+req pp_p.reposition o:rp3 u:103
+roundtrip c0
+req pp_xs.ack_configure u:$ev:pp_xs.configure.0
+req pp.commit
+req c0_wm.create_positioner new:rp4
+req rp4.set_size i:700 i:400
+req rp4.set_anchor_rect i:1000 i:700 i:50 i:50
+req rp4.set_anchor u:8
+req rp4.set_gravity u:8
+req rp4.set_constraint_adjustment u:16
+req rp4.set_offset i:120 i:80
+req rp4.set_reactive
+req pp_p.reposition o:rp4 u:104
+roundtrip c0
+req pp_xs.ack_configure u:$ev:pp_xs.configure.0
+req pp.commit
+req c0_wm.create_positioner new:rp5
+req rp5.set_size i:800 i:450
+req rp5.set_anchor_rect i:1000 i:700 i:50 i:50
+req rp5.set_anchor u:8
+req rp5.set_gravity u:8
+req rp5.set_constraint_adjustment u:32
+req rp5.set_offset i:150 i:100
+req rp5.set_reactive
+req pp_p.reposition o:rp5 u:105
+roundtrip c0
+req pp_xs.ack_configure u:$ev:pp_xs.configure.0
+req pp.commit
+req c0_wm.create_positioner new:rp6
+req rp6.set_size i:900 i:500
+req rp6.set_anchor_rect i:1000 i:700 i:50 i:50
+req rp6.set_anchor u:8
+req rp6.set_gravity u:8
+req rp6.set_constraint_adjustment u:63
+req rp6.set_offset i:180 i:120
+req rp6.set_reactive
+req pp_p.reposition o:rp6 u:106
+roundtrip c0
+req pp_xs.ack_configure u:$ev:pp_xs.configure.0
+req pp.commit
+req c0_wm.create_positioner new:rp7
+req rp7.set_size i:1000 i:550
+req rp7.set_anchor_rect i:1000 i:700 i:50 i:50
+req rp7.set_anchor u:8
+req rp7.set_gravity u:8
+req rp7.set_constraint_adjustment u:0
+req rp7.set_offset i:210 i:140
+req rp7.set_reactive
+req pp_p.reposition o:rp7 u:107
+roundtrip c0
+req pp_xs.ack_configure u:$ev:pp_xs.configure.0
+req pp.commit
+ctl "floating enable"
+ctl "move position 900 600"
+roundtrip c0
+req w0_xs.ack_configure u:$ev:w0_xs.configure.0
+req w0.commit
+req pp.commit
+ctl "resize set 200 100"
+roundtrip c0
+req w0_xs.ack_configure u:$ev:w0_xs.configure.0
+req w0.commit
+roundtrip c0

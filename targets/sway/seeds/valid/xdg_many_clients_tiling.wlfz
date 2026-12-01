@@ -1,0 +1,228 @@
+# wlfz v1
+# valid/xdg_many_clients_tiling: 4 clients x 2 windows, layout changes, focus moves, kill some
+# expect: xdg_toplevel.configure
+
+connect c0
+bind c0 c0_wm xdg_wm_base 5
+bind c0 c0_comp wl_compositor 6
+req c0_comp.create_surface new:w0a
+req c0_wm.get_xdg_surface new:w0a_xs o:w0a
+req w0a_xs.get_toplevel new:w0a_t
+req w0a_t.set_title s:"wlfz w0a"
+req w0a_t.set_app_id s:"wlfz.w0a"
+req w0a.commit
+roundtrip c0
+req c0_wm.pong u:$ev:c0_wm.ping.0
+req w0a_xs.ack_configure u:$ev:w0a_xs.configure.0
+bind c0 c0_shm wl_shm 2
+req c0_shm.create_pool new:w0a_buf_pool h:shm:120000:80 i:120000
+req w0a_buf_pool.create_buffer new:w0a_buf i:0 i:200 i:150 i:800 u:1
+req w0a.attach o:w0a_buf i:0 i:0
+req w0a.damage_buffer i:0 i:0 i:200 i:150
+req w0a.commit
+roundtrip c0
+req w0a_xs.ack_configure u:$ev:w0a_xs.configure.0
+req w0a.commit
+req c0_comp.create_surface new:w0b
+req c0_wm.get_xdg_surface new:w0b_xs o:w0b
+req w0b_xs.get_toplevel new:w0b_t
+req w0b_t.set_title s:"wlfz w0b"
+req w0b_t.set_app_id s:"wlfz.w0b"
+req w0b.commit
+roundtrip c0
+req w0b_xs.ack_configure u:$ev:w0b_xs.configure.0
+req c0_shm.create_pool new:w0b_buf_pool h:shm:120000:80 i:120000
+req w0b_buf_pool.create_buffer new:w0b_buf i:0 i:200 i:150 i:800 u:1
+req w0b.attach o:w0b_buf i:0 i:0
+req w0b.damage_buffer i:0 i:0 i:200 i:150
+req w0b.commit
+roundtrip c0
+req w0b_xs.ack_configure u:$ev:w0b_xs.configure.0
+req w0b.commit
+connect c1
+bind c1 c1_wm xdg_wm_base 5
+bind c1 c1_comp wl_compositor 6
+req c1_comp.create_surface new:w1a
+req c1_wm.get_xdg_surface new:w1a_xs o:w1a
+req w1a_xs.get_toplevel new:w1a_t
+req w1a_t.set_title s:"wlfz w1a"
+req w1a_t.set_app_id s:"wlfz.w1a"
+req w1a.commit
+roundtrip c1
+req c1_wm.pong u:$ev:c1_wm.ping.0
+req w1a_xs.ack_configure u:$ev:w1a_xs.configure.0
+bind c1 c1_shm wl_shm 2
+req c1_shm.create_pool new:w1a_buf_pool h:shm:120000:80 i:120000
+req w1a_buf_pool.create_buffer new:w1a_buf i:0 i:200 i:150 i:800 u:1
+req w1a.attach o:w1a_buf i:0 i:0
+req w1a.damage_buffer i:0 i:0 i:200 i:150
+req w1a.commit
+roundtrip c1
+req w1a_xs.ack_configure u:$ev:w1a_xs.configure.0
+req w1a.commit
+req c1_comp.create_surface new:w1b
+req c1_wm.get_xdg_surface new:w1b_xs o:w1b
+req w1b_xs.get_toplevel new:w1b_t
+req w1b_t.set_title s:"wlfz w1b"
+req w1b_t.set_app_id s:"wlfz.w1b"
+req w1b.commit
+roundtrip c1
+req w1b_xs.ack_configure u:$ev:w1b_xs.configure.0
+req c1_shm.create_pool new:w1b_buf_pool h:shm:120000:80 i:120000
+req w1b_buf_pool.create_buffer new:w1b_buf i:0 i:200 i:150 i:800 u:1
+req w1b.attach o:w1b_buf i:0 i:0
+req w1b.damage_buffer i:0 i:0 i:200 i:150
+req w1b.commit
+roundtrip c1
+req w1b_xs.ack_configure u:$ev:w1b_xs.configure.0
+req w1b.commit
+connect c2
+bind c2 c2_wm xdg_wm_base 5
+bind c2 c2_comp wl_compositor 6
+req c2_comp.create_surface new:w2a
+req c2_wm.get_xdg_surface new:w2a_xs o:w2a
+req w2a_xs.get_toplevel new:w2a_t
+req w2a_t.set_title s:"wlfz w2a"
+req w2a_t.set_app_id s:"wlfz.w2a"
+req w2a.commit
+roundtrip c2
+req c2_wm.pong u:$ev:c2_wm.ping.0
+req w2a_xs.ack_configure u:$ev:w2a_xs.configure.0
+bind c2 c2_shm wl_shm 2
+req c2_shm.create_pool new:w2a_buf_pool h:shm:120000:80 i:120000
+req w2a_buf_pool.create_buffer new:w2a_buf i:0 i:200 i:150 i:800 u:1
+req w2a.attach o:w2a_buf i:0 i:0
+req w2a.damage_buffer i:0 i:0 i:200 i:150
+req w2a.commit
+roundtrip c2
+req w2a_xs.ack_configure u:$ev:w2a_xs.configure.0
+req w2a.commit
+req c2_comp.create_surface new:w2b
+req c2_wm.get_xdg_surface new:w2b_xs o:w2b
+req w2b_xs.get_toplevel new:w2b_t
+req w2b_t.set_title s:"wlfz w2b"
+req w2b_t.set_app_id s:"wlfz.w2b"
+req w2b.commit
+roundtrip c2
+req w2b_xs.ack_configure u:$ev:w2b_xs.configure.0
+req c2_shm.create_pool new:w2b_buf_pool h:shm:120000:80 i:120000
+req w2b_buf_pool.create_buffer new:w2b_buf i:0 i:200 i:150 i:800 u:1
+req w2b.attach o:w2b_buf i:0 i:0
+req w2b.damage_buffer i:0 i:0 i:200 i:150
+req w2b.commit
+roundtrip c2
+req w2b_xs.ack_configure u:$ev:w2b_xs.configure.0
+req w2b.commit
+connect c3
+bind c3 c3_wm xdg_wm_base 5
+bind c3 c3_comp wl_compositor 6
+req c3_comp.create_surface new:w3a
+req c3_wm.get_xdg_surface new:w3a_xs o:w3a
+req w3a_xs.get_toplevel new:w3a_t
+req w3a_t.set_title s:"wlfz w3a"
+req w3a_t.set_app_id s:"wlfz.w3a"
+req w3a.commit
+roundtrip c3
+req c3_wm.pong u:$ev:c3_wm.ping.0
+req w3a_xs.ack_configure u:$ev:w3a_xs.configure.0
+bind c3 c3_shm wl_shm 2
+req c3_shm.create_pool new:w3a_buf_pool h:shm:120000:80 i:120000
+req w3a_buf_pool.create_buffer new:w3a_buf i:0 i:200 i:150 i:800 u:1
+req w3a.attach o:w3a_buf i:0 i:0
+req w3a.damage_buffer i:0 i:0 i:200 i:150
+req w3a.commit
+roundtrip c3
+req w3a_xs.ack_configure u:$ev:w3a_xs.configure.0
+req w3a.commit
+req c3_comp.create_surface new:w3b
+req c3_wm.get_xdg_surface new:w3b_xs o:w3b
+req w3b_xs.get_toplevel new:w3b_t
+req w3b_t.set_title s:"wlfz w3b"
+req w3b_t.set_app_id s:"wlfz.w3b"
+req w3b.commit
+roundtrip c3
+req w3b_xs.ack_configure u:$ev:w3b_xs.configure.0
+req c3_shm.create_pool new:w3b_buf_pool h:shm:120000:80 i:120000
+req w3b_buf_pool.create_buffer new:w3b_buf i:0 i:200 i:150 i:800 u:1
+req w3b.attach o:w3b_buf i:0 i:0
+req w3b.damage_buffer i:0 i:0 i:200 i:150
+req w3b.commit
+roundtrip c3
+req w3b_xs.ack_configure u:$ev:w3b_xs.configure.0
+req w3b.commit
+ctl "layout tabbed"
+roundtrip c0
+req w0a_xs.ack_configure u:$ev:w0a_xs.configure.0
+req w0a.commit
+req w1a_xs.ack_configure u:$ev:w1a_xs.configure.0
+req w1a.commit
+req w2a_xs.ack_configure u:$ev:w2a_xs.configure.0
+req w2a.commit
+req w3a_xs.ack_configure u:$ev:w3a_xs.configure.0
+req w3a.commit
+ctl "layout stacking"
+roundtrip c0
+req w0a_xs.ack_configure u:$ev:w0a_xs.configure.0
+req w0a.commit
+req w1a.commit
+req w2a.commit
+req w3a.commit
+ctl "layout toggle split"
+roundtrip c0
+req w0a.commit
+req w1a.commit
+req w2a.commit
+req w3a.commit
+ctl "splith"
+roundtrip c0
+req w0a.commit
+req w1a.commit
+req w2a.commit
+req w3a.commit
+ctl "focus left"
+roundtrip c0
+req w0a.commit
+req w1a.commit
+req w2a.commit
+req w3a.commit
+ctl "focus parent"
+roundtrip c0
+req w0a_xs.ack_configure u:$ev:w0a_xs.configure.0
+req w0a.commit
+req w1a.commit
+req w2a.commit
+req w3a.commit
+ctl "layout tabbed"
+roundtrip c0
+req w0a.commit
+req w1a.commit
+req w2a.commit
+req w3a.commit
+ctl "focus child"
+roundtrip c0
+req w0a_xs.ack_configure u:$ev:w0a_xs.configure.0
+req w0a.commit
+req w1a.commit
+req w2a.commit
+req w3a.commit
+ctl "splitv"
+roundtrip c0
+req w0a.commit
+req w1a.commit
+req w2a.commit
+req w3a.commit
+ctl "move up"
+roundtrip c0
+req w0a.commit
+req w1a.commit
+req w2a.commit
+req w3a.commit
+ctl "kill"
+roundtrip c0
+req w0a.commit
+req w1a.commit
+req w2a.commit
+req w3a.commit
+disconnect c2
+ctl "layout splith"
+roundtrip c1
