@@ -1,0 +1,127 @@
+# wlfz v1
+# Campaign hang bucket 030acf37f29d (a mutated seeds/valid/xdg_popup_nested_grab):
+# m2_p.grab twice links the seat's popup grab list into a cycle. When
+# the client disconnects, wlr_pointer_finish releases the virtual
+# pointer's held button and xdg_popup_grab_end loops forever (wlroots
+# b79e7f2). Used by test_hang_live.py.
+
+connect c0
+bind c0 c0_seat wl_seat 9
+bind c0 c0_vpm zwlr_virtual_pointer_manager_v1 2
+req c0_vpm.create_virtual_pointer o:c0_seat new:c0_vp
+bind c0 c0_vkm zwp_virtual_keyboard_manager_v1 1
+req c0_vkm.create_virtual_keyboard o:c0_seat new:c0_vk
+req c0_vk.keymap u:1 h:keymap u:$keymap_size
+bind c0 v10 zwp_pointer_constraints_v1 1
+roundtrip c0
+req c0_seat.get_pointer new:c0_ptr
+req c0_seat.get_keyboard new:c0_kbd
+bind c0 c0_wm xdg_wm_base 5
+bind c0 c0_comp wl_compositor 6
+req c0_comp.create_surface new:w0
+req c0_wm.get_xdg_surface new:w0_xs o:w0
+req w0_xs.get_toplevel new:w0_t
+req w0_t.set_title s:"wlfz w0"
+req w0_t.set_app_id s:"wl0z.w0"
+req w0.commit
+roundtrip c0
+req c0_wm.pong u:$ev:c0_wm.ping.0
+req w0_xs.ack_configure u:$ev:w0_xs.configure.0
+req v10.lock_pointer new:o0 o:w0 o:c0_ptr o:null u:0
+bind c0 c0_shm wl_shm 2
+req c0_shm.create_pool new:w0_buf_pool h:shm:960000:80 i:960000
+req w0_buf_pool.create_buffer new:w0_buf i:0 i:600 i:400 i:2400 u:1
+req w0.attach o:w0_buf i:0 i:0
+req w0.damage_buffer i:0 i:0 i:600 i:400
+req w0.commit
+roundtrip c0
+req w0_xs.ack_configure u:$ev:w0_xs.configure.0
+req w0.commit
+req c0_vp.motion_absolute u:0 u:150 u:120 u:1280 u:800
+req c0_vp.frame
+req c0_vp.motion u:0 f:1 f:1
+req c0_vp.frame
+roundtrip c0
+req c0_vp.frame
+roundtrip c0
+roundtrip c0
+req c0_wm.create_positioner new:pos0
+req pos0.set_size i:150 i:200
+req pos0.set_anchor_rect i:100 i:100 i:1 i:1
+req pos0.set_anchor u:8
+req pos0.set_gravity u:8
+req pos0.set_constraint_adjustment u:15
+req c0_comp.create_surface new:m0
+req c0_wm.get_xdg_surface new:m0_xs o:m0
+req m0_xs.get_popup new:m0_p o:w0_xs o:pos0
+req m0_p.grab o:c0_seat u:$ev:c0_ptr.button.0
+req m0.commit
+roundtrip c0
+req m0_xs.ack_configure u:$ev:m0_xs.configure.0
+req c0_shm.create_pool new:m0_buf_pool h:shm:120000:c0 i:120000
+req m0_buf_pool.create_buffer new:m0_buf i:0 i:150 i:200 i:600 u:1
+req m0.attach o:m0_buf i:0 i:0
+req m0.damage_buffer i:0 i:0 i:150 i:200
+req m0.commit
+roundtrip c0
+req c0_vp.button u:7 u:3 u:1
+req c0_wm.create_positioner new:pos1
+req pos1.set_size i:150 i:100
+req pos1.set_anchor_rect i:150 i:20 i:1 i:20
+req pos1.set_anchor u:4
+req pos1.set_gravity u:4
+req pos1.set_constraint_adjustment u:15
+req c0_comp.create_surface new:m1
+req c0_wm.get_xdg_surface new:m1_xs o:m1
+req m1_xs.get_popup new:m1_p o:m0_xs o:pos1
+req m1_p.grab o:c0_seat u:$ev:c0_ptr.button.0
+req m1.commit
+roundtrip c0
+req m1_xs.ack_configure u:$ev:m1_xs.configure.0
+req c0_shm.create_pool new:m1_buf_pool h:shm:60000:c0 i:60000
+req m1_buf_pool.create_buffer new:m1_buf i:0 i:150 i:100 i:600 u:1
+req m1.attach o:m1_buf i:0 i:0
+req m1.damage_buffer i:0 i:0 i:150 i:100
+req m1.commit
+roundtrip c0
+req c0_comp.create_surface new:m2
+req c0_wm.get_xdg_surface new:m2_xs o:m2
+req m2_xs.get_popup new:m2_p o:m1_xs o:pos1
+req m2_p.grab o:c0_seat u:$ev:c0_ptr.button.0
+req m2_p.grab o:c0_seat u:$ev:c0_ptr.button.0
+req m2.commit
+roundtrip c0
+req m2_xs.ack_configure u:$ev:m2_xs.configure.0
+req c0_shm.create_pool new:m2_buf_pool h:shm:60000:c0 i:60000
+req m2_buf_pool.create_buffer new:m2_buf i:0 i:150 i:100 i:600 u:1
+req m2.attach o:m2_buf i:0 i:0
+req m2.damage_buffer i:0 i:0 i:150 i:100
+req m2.commit
+roundtrip c0
+req c0_vp.motion_absolute u:0 u:900 u:700 u:1280 u:800
+req m1_p.grab o:c0_seat u:0
+req c0_vp.frame
+req c0_vp.motion u:0 f:1 f:1
+req c0_vp.frame
+roundtrip c0
+req c0_vp.button u:2 u:273 u:0
+req c0_vp.frame
+roundtrip c0
+roundtrip c0
+req c0_vk.key u:3 u:1 u:1
+req c0_vk.key u:4 u:1 u:0
+roundtrip c0
+roundtrip c0
+req m2_p.destroy
+bind c0 compositor0 wl_compositor 6
+req m1_p.destroy
+roundtrip c0
+# click outside the grab -> popup_done on m0
+req c0_vp.button u:1 u:272 u:1
+req c0_vp.frame
+req c0_vp.button u:2 u:272 u:0
+req c0_vp.frame
+roundtrip c0
+roundtrip c0
+req m0_p.destroy
+roundtrip c0
