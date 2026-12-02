@@ -1,0 +1,111 @@
+diff --git a/meson.build b/meson.build
+--- a/meson.build
++++ b/meson.build
+@@ -51,9 +51,9 @@ endif
+ add_project_arguments('-DLABWC_VERSION=@0@'.format(version), language: 'c')
+ 
+ wlroots = dependency(
+-  'wlroots-0.20',
++  'wlroots-0.21',
+   default_options: ['default_library=static', 'examples=false'],
+-  version: ['>=0.20.1', '<0.21.0'],
++  version: ['>=0.21.0-dev', '<0.22.0'],
+ )
+ 
+ wlroots_has_xwayland = wlroots.get_variable('have_xwayland') == 'true'
+diff --git a/src/decorations/xdg-deco.c b/src/decorations/xdg-deco.c
+--- a/src/decorations/xdg-deco.c
++++ b/src/decorations/xdg-deco.c
+@@ -118,7 +118,7 @@ void
+ xdg_server_decoration_init(void)
+ {
+ 	struct wlr_xdg_decoration_manager_v1 *xdg_deco_mgr = NULL;
+-	xdg_deco_mgr = wlr_xdg_decoration_manager_v1_create(server.wl_display);
++	xdg_deco_mgr = wlr_xdg_decoration_manager_v1_create(server.wl_display, 1);
+ 	if (!xdg_deco_mgr) {
+ 		wlr_log(WLR_ERROR, "unable to create the XDG deco manager");
+ 		exit(EXIT_FAILURE);
+diff --git a/src/input/cursor.c b/src/input/cursor.c
+--- a/src/input/cursor.c
++++ b/src/input/cursor.c
+@@ -774,10 +774,8 @@ static void
+ handle_constraint_commit(struct wl_listener *listener, void *data)
+ {
+ 	struct seat *seat = wl_container_of(listener, seat, constraint_commit);
+-	struct wlr_pointer_constraint_v1 *constraint = seat->current_constraint;
+-	/* Prevents unused variable warning when compiled without asserts */
+-	(void)constraint;
+-	assert(constraint->surface == data);
++	/* wlroots 0.21 emits wlr_surface.events.commit without data */
++	(void)seat;
+ }
+ 
+ static void
+@@ -785,7 +783,7 @@ handle_constraint_destroy(struct wl_listener *listener, void *data)
+ {
+ 	struct constraint *constraint = wl_container_of(listener, constraint,
+ 		destroy);
+-	struct wlr_pointer_constraint_v1 *wlr_constraint = data;
++	struct wlr_pointer_constraint_v1 *wlr_constraint = constraint->constraint;
+ 	struct seat *seat = constraint->seat;
+ 
+ 	wl_list_remove(&constraint->destroy.link);
+diff --git a/src/input/ime.c b/src/input/ime.c
+--- a/src/input/ime.c
++++ b/src/input/ime.c
+@@ -571,8 +571,6 @@ handle_focused_surface_destroy(struct wl_listener *listener, void *data)
+ {
+ 	struct input_method_relay *relay =
+ 		wl_container_of(listener, relay, focused_surface_destroy);
+-	assert(relay->focused_surface == data);
+-
+ 	input_method_relay_set_focus(relay, NULL);
+ }
+ 
+diff --git a/src/server.c b/src/server.c
+--- a/src/server.c
++++ b/src/server.c
+@@ -456,7 +456,7 @@ handle_toplevel_capture_source_destroy(struct wl_listener *listener, void *data)
+ static void
+ handle_toplevel_capture_request(struct wl_listener *listener, void *data)
+ {
+-	struct wlr_ext_foreign_toplevel_image_capture_source_manager_v1_request *request = data;
++	struct wlr_ext_foreign_toplevel_image_capture_source_manager_v1_request_event *request = data;
+ 	struct view *view = request->toplevel_handle->data;
+ 	assert(view);
+ 	wlr_log(WLR_INFO, "Capturing toplevel %s", view->app_id);
+@@ -761,7 +761,7 @@ server_init(void)
+ 			server.wl_display, 1);
+ 	if (server.toplevel_capture.manager) {
+ 		server.toplevel_capture.on.new_request.notify = handle_toplevel_capture_request;
+-		wl_signal_add(&server.toplevel_capture.manager->events.new_request,
++		wl_signal_add(&server.toplevel_capture.manager->events.capture_request,
+ 			&server.toplevel_capture.on.new_request);
+ 	} else {
+ 		/* Allow safe removal on shutdown */
+diff --git a/src/xwayland.c b/src/xwayland.c
+--- a/src/xwayland.c
++++ b/src/xwayland.c
+@@ -288,7 +288,7 @@ static void
+ handle_commit(struct wl_listener *listener, void *data)
+ {
+ 	struct view *view = wl_container_of(listener, view, commit);
+-	assert(data && data == view->surface);
++	assert(view->surface);
+ 
+ 	/* Must receive commit signal before accessing surface->current* */
+ 	struct wlr_surface_state *state = &view->surface->current;
+diff --git a/subprojects/wlroots.wrap b/subprojects/wlroots.wrap
+--- a/subprojects/wlroots.wrap
++++ b/subprojects/wlroots.wrap
+@@ -1,7 +1,7 @@
+ [wrap-git]
+ url = https://gitlab.freedesktop.org/wlroots/wlroots.git
+-revision = 0.20
++revision = master
+ 
+ [provide]
+-dependency_names = wlroots-0.20
+-wlroots-0.20=wlroots
++dependency_names = wlroots-0.21
++wlroots-0.21=wlroots

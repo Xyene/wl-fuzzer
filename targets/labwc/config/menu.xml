@@ -1,0 +1,19 @@
+<?xml version="1.0"?>
+<!--
+  wl-fuzzer root menu: labwc's built-in one has Exit. No item starts a
+  process or ends the session. client-menu is labwc's built-in one.
+-->
+<openbox_menu>
+  <menu id="root-menu" label="">
+    <item label="Desktop 2"><action name="GoToDesktop" to="2" /></item>
+    <item label="Show desktop"><action name="ToggleShowDesktop" /></item>
+    <separator label="windows" />
+    <menu id="client-list-combined-menu" />
+    <menu id="wlfz-sub" label="More">
+      <item label="Magnify"><action name="ToggleMagnify" /></item>
+      <separator />
+      <item label="Add output"><action name="VirtualOutputAdd" /></item>
+      <item label="Reconfigure"><action name="Reconfigure" /></item>
+    </menu>
+  </menu>
+</openbox_menu>
