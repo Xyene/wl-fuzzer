@@ -1001,8 +1001,7 @@ def cmd_run(args):
         if current_spec().variant:
             sys.stderr.write("[engine] --config-variants and --variant exclude each other\n")
             sys.exit(2)
-        if current_spec().compositor or \
-                not hasattr(current_spec().module(), "instance_variant"):
+        if not current_spec().has_variants():
             sys.stderr.write("[engine] target %r has no instance variants "
                              "(instance_variant)\n" % current_spec().target)
             sys.exit(2)
