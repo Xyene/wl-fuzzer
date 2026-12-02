@@ -1,22 +1,67 @@
 """sway target: see README.md."""
+import json
 import os
 
-from targets.sway.instance import SwayInstance as Instance, RULES  # noqa: F401
+from targets.sway.instance import SwayInstance as Instance, RULES, has_synth_input  # noqa: F401
 from targets.sway import ctlgen
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CTL_POLICY = os.path.join(HERE, "ctl_allowlist.txt")
 # environment the ctl transport reads (named in C reproducers' run line)
 CTL_ENV = "SWAYSOCK"
-INSTANCE_ARGS = "build=asan|planted|plain (or root=PREFIX)"
+INSTANCE_ARGS = "build=asan|planted|plain[-input] (or root=PREFIX)"
+
+# share of generated ctl commands that are `synth` input when the build has it
+SYNTH_GEN_RATIO = 0.5
+_synth = None
+
+
+def synth_enabled():
+    """True when the build being fuzzed has synth-input.patch (an -input
+    build, or a root whose build.json says so); WLFZ_SWAY_SYNTH=0/1
+    overrides. The engine passes the build to workers in WLFZ_SPEC."""
+    global _synth
+    if _synth is None:
+        v = os.environ.get("WLFZ_SWAY_SYNTH")
+        if v in ("0", "1"):
+            _synth = v == "1"
+        else:
+            try:
+                spec = json.loads(os.environ.get("WLFZ_SPEC") or "{}")
+            except ValueError:
+                spec = {}
+            _synth = has_synth_input(build=spec.get("build"), root=spec.get("root"))
+    return _synth
 
 
 def ctl_gen(rng):
+    if synth_enabled() and rng.random() < SYNTH_GEN_RATIO:
+        return ctlgen.gen_synth(rng)
     return ctlgen.gen(rng)
 
 
+SYNTH_SAMPLES = [
+    "synth touch tap @focused:title", "synth touch drag @focused:title by 300 120",
+    "synth touch hold @tab:1", "synth touch up all", "synth touch cancel all",
+    "synth touch drag @focused:border:right by 80 0",
+    "synth ptr drag BTN_LEFT @focused:title @view:1:content",
+    "synth ptr drag BTN_LEFT @focused:border:left by -60 0",
+    "synth ptr drag BTN_LEFT @focused:corner:br by 80 80",
+    "synth ptr click BTN_LEFT @tab:0", "synth ptr click BTN_RIGHT @focused:content",
+    "synth ptr move @view:0:content", "synth ptr scroll v 1", "synth ptr scroll h -2 finger",
+    "synth ptr swipe 3 200 0", "synth ptr pinch 2 0.5 0", "synth ptr hold 3",
+    "synth kbd tap KEY_LEFTMETA KEY_ENTER", "synth kbd press KEY_LEFTMETA",
+    "synth kbd release KEY_LEFTMETA", "synth kbd tap KEY_LEFTMETA KEY_LEFTSHIFT KEY_SPACE",
+    "synth tablet pen tap @focused:content", "synth tablet pen drag @focused:title by 200 50",
+    "synth tablet pen out", "synth tablet eraser in @view:1:content",
+    "synth tablet pen button BTN_STYLUS press", "synth pad button 0 press",
+    "synth pad ring 0 90", "synth lid toggle", "synth tabletmode toggle",
+    "synth remove touch", "synth unplug ptr", "synth reset",
+]
+
+
 def ctl_samples():
-    return [
+    base = [
         "workspace 1", "workspace 2", "workspace number 3",
         "focus left", "focus right", "focus up", "focus down",
         "layout tabbed", "layout stacking", "layout toggle split",
@@ -33,3 +78,4 @@ def ctl_samples():
         "gaps inner all set 5", "title_format %title",
         "nop test", "workspace prev", "workspace next",
     ]
+    return base + (SYNTH_SAMPLES if synth_enabled() else [])

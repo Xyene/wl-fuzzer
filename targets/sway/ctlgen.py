@@ -141,3 +141,168 @@ def gen(r: random.Random) -> str:
         return c + r.choice(["focus parent", "focus child", "layout tabbed", "layout stacking", "floating toggle", "move scratchpad",
             "scratchpad show", "fullscreen toggle global", "sticky toggle", "move to workspace back_and_forth", "split none", "kill"])
     return c + "mark --add " + r.choice(MARKS)
+
+
+# ---- synth (builds with synth-input.patch): synthetic input devices -------
+# One command per ctl op, so whole gestures (tap, drag, swipe, pinch, ...)
+# are single commands next to the primitives that leave state held (touch
+# hold, button/key press, tool down) for later ops to interleave with.
+
+KEYS = ["KEY_LEFTMETA", "KEY_LEFTSHIFT", "KEY_LEFTCTRL", "KEY_LEFTALT", "KEY_RIGHTALT",
+        "KEY_A", "KEY_Q", "KEY_F", "KEY_X", "KEY_1", "KEY_ENTER", "KEY_SPACE", "KEY_ESC",
+        "KEY_TAB", "KEY_LEFT", "KEY_RIGHT", "KEY_UP", "KEY_DOWN", "KEY_F1", "KEY_CAPSLOCK",
+        "KEY_NUMLOCK", "KEY_MUTE"]
+MODS = ["KEY_LEFTMETA", "KEY_LEFTSHIFT", "KEY_LEFTCTRL", "KEY_LEFTALT"]
+BTNS = ["BTN_LEFT"] * 4 + ["BTN_RIGHT", "BTN_MIDDLE", "BTN_SIDE", "BTN_EXTRA"]
+TOOLS = ["pen"] * 3 + ["eraser", "brush", "pencil", "airbrush", "mouse", "lens", "totem"]
+DEVS = ["kbd", "kbd2", "ptr", "ptr2", "touch", "touch2", "tablet", "pad", "lid", "tabletmode"]
+BOX = ["center", "tl", "tr", "bl", "br", "left", "right", "top", "bottom"]
+SIDES = ["left", "right", "top", "bottom"]
+CORNERS = ["tl", "tr", "bl", "br"]
+
+
+def _region(r):
+    k = r.random()
+    if k < 0.35:
+        return ":title"
+    if k < 0.55:
+        return ":border:" + r.choice(SIDES)
+    if k < 0.65:
+        return ":corner:" + r.choice(CORNERS)
+    if k < 0.8:
+        return ":content"
+    return r.choice(["", ":center"])
+
+
+def _idx(r):
+    return str(r.choice([0, 0, 1, 1, 2, 3, r.randint(0, 999)]))
+
+
+def _pos(r):
+    k = r.random()
+    if k < 0.25:
+        return "@focused" + _region(r)
+    if k < 0.45:
+        return "@view:%s%s" % (_idx(r), _region(r))
+    if k < 0.55:
+        return "@tab:" + _idx(r) + r.choice(["", "", ":content", _region(r)])
+    if k < 0.6:
+        return "@con:%s%s" % (_idx(r), _region(r))
+    if k < 0.68:
+        return "@ws" + r.choice(["", ":" + r.choice(BOX)])
+    if k < 0.74:
+        return "@output:%s%s" % (_idx(r), r.choice(["", ":" + r.choice(BOX)]))
+    if k < 0.8:
+        return "@cursor"
+    x = r.choice([r.randint(0, 1279), r.randint(0, 3199), r.choice([0, 1, 639, 1279, 1280, 3199])])
+    y = r.choice([r.randint(0, 799), r.randint(0, 2159), r.choice([0, 1, 399, 799, 800])])
+    if r.random() < 0.05:
+        x, y = -r.randint(1, 500), -r.randint(1, 500)
+    return "%d %d" % (x, y)
+
+
+def _pos2(r):
+    if r.random() < 0.5:
+        return "by %d %d" % (r.choice([0, 5, 12, 40, 150, 400, -12, -40, -150, -400]),
+                             r.choice([0, 5, 12, 40, 150, 300, -12, -40, -150, -300]))
+    return _pos(r)
+
+
+def _f(r, lo, hi, nd=2):
+    v = r.uniform(lo, hi)
+    return ("%.*f" % (nd, v)).rstrip("0").rstrip(".") or "0"
+
+
+def gen_synth(r: random.Random) -> str:
+    t = r.randrange(32)
+    touch = "synth " + r.choice(["touch"] * 5 + ["touch2"]) + " "
+    ptr = "synth " + r.choice(["ptr"] * 5 + ["ptr2"]) + " "
+    kbd = "synth " + r.choice(["kbd"] * 4 + ["kbd2"]) + " "
+    tool = "synth tablet %s " % r.choice(TOOLS)
+    if t < 3:
+        return touch + "tap " + _pos(r)
+    if t < 6:
+        return touch + "drag %s %s" % (_pos(r), _pos2(r))
+    if t == 6:
+        return touch + "hold " + _pos(r)
+    if t == 7:
+        i = r.randint(0, 2)
+        return touch + r.choice(["down %d %s" % (i, _pos(r)), "motion %d %s" % (i, _pos(r)),
+                                 "up %s" % r.choice([str(i), "all"]), "cancel %s" % r.choice([str(i), "all"])])
+    if t < 11:
+        return ptr + "drag %s %s %s" % (r.choice(BTNS), _pos(r), _pos2(r))
+    if t == 11:
+        return ptr + "click %s%s" % (r.choice(BTNS), r.choice(["", " " + _pos(r)]))
+    if t == 12:
+        return ptr + r.choice(["move ", "warp "]) + _pos(r)
+    if t == 13:
+        return ptr + r.choice(["press ", "release "]) + r.choice(BTNS)
+    if t == 14:
+        return ptr + "rel %d %d" % (r.randint(-300, 300), r.randint(-300, 300))
+    if t == 15:
+        return ptr + "scroll %s %d%s" % (r.choice("vh"), r.choice([-3, -1, 1, 1, 2, 5, -20, 20]),
+                                         r.choice(["", " wheel", " finger", " continuous", " tilt"]))
+    if t == 16:
+        g = r.random()
+        if g < 0.4:
+            return ptr + "swipe %d %d %d" % (r.choice([3, 3, 4, 2, 5]), r.choice([0, 200, -200, 40]), r.choice([0, 200, -200, 40]))
+        if g < 0.7:
+            return ptr + "pinch %d %s %s" % (r.choice([2, 2, 3, 4]), r.choice(["0.5", "2", "1", "0.01", "100"]),
+                                             r.choice(["0", "90", "-45", "360"]))
+        return ptr + "hold %d" % r.choice([1, 3, 3, 4])
+    if t == 17:
+        kind = r.choice(["swipe", "pinch", "hold"])
+        step = r.choice(["begin %d" % r.randint(1, 5), "end", "end cancel",
+                         "update %d %d" % (r.randint(-50, 50), r.randint(-50, 50))])
+        if kind == "pinch" and step.startswith("update"):
+            step += " %s %s" % (r.choice(["0.5", "1.5", "1"]), r.choice(["0", "15", "-30"]))
+        if kind == "hold" and step.startswith("update"):
+            step = "end"
+        return ptr + kind + " " + step
+    if t < 20:
+        ks = r.sample(MODS, r.randint(0, 2)) + [r.choice(KEYS)]
+        ks = list(dict.fromkeys(ks))
+        return kbd + "tap " + " ".join(ks)
+    if t == 20:
+        return kbd + r.choice(["press ", "release "]) + r.choice(MODS + KEYS[:8])
+    if t < 23:
+        return tool + r.choice(["tap " + _pos(r), "drag %s %s" % (_pos(r), _pos2(r))])
+    if t == 23:
+        return tool + r.choice(["in " + _pos(r), "out", "move " + _pos(r), "down", "down " + _pos(r), "up"])
+    if t == 24:
+        return tool + r.choice(["button %s %s" % (r.choice(["BTN_STYLUS", "BTN_STYLUS2", "BTN_STYLUS3"]),
+                                                    r.choice(["press", "release"])),
+                                "pressure " + _f(r, 0, 1), "distance " + _f(r, 0, 1),
+                                "tilt %s %s" % (_f(r, -90, 90, 1), _f(r, -90, 90, 1)),
+                                "rotation " + _f(r, 0, 360, 1), "slider " + _f(r, -1, 1),
+                                "wheel " + _f(r, -30, 30, 1)])
+    if t == 25:
+        return "synth pad " + r.choice(["button %d %s" % (r.randint(0, 3), r.choice(["press", "release"])),
+                                        "ring 0 " + r.choice(["-1", _f(r, 0, 360, 1)]),
+                                        "strip 0 " + r.choice(["-1", _f(r, 0, 1)]),
+                                        "mode %d" % r.randint(0, 1)])
+    if t == 26:
+        return "synth %s %s" % (r.choice(["lid", "lid", "tabletmode"]), r.choice(["on", "off", "toggle", "toggle"]))
+    if t == 27:
+        d = r.choice(DEVS)
+        if d in ("ptr", "ptr2", "touch", "touch2") and r.random() < 0.3:
+            return "synth add %s map %s" % (d, r.choice(OUTS[:2]))
+        return "synth add " + d
+    if t == 28:
+        return "synth %s %s" % (r.choice(["remove", "remove", "unplug"]), r.choice(DEVS + ["all"]))
+    if t == 29:
+        return "synth reset"
+    if t == 30:
+        return r.choice(["floating_modifier " + r.choice(["Mod4", "Mod1", "none"]) + r.choice(["", " normal", " inverse"]),
+                         "tiling_drag " + r.choice(["enable", "disable"])])
+    # t == 31: resize / move via decorations, the routes that start seatops
+    pre = r.choice([touch + "drag ", ptr + "drag BTN_LEFT ", ptr + "drag BTN_LEFT ", tool + "drag "])
+    return pre + r.choice([
+        "@focused:border:%s by %d 0" % (r.choice(["left", "right"]), r.choice([-60, 60, 200])),
+        "@focused:border:%s by 0 %d" % (r.choice(["top", "bottom"]), r.choice([-60, 60, 200])),
+        "@focused:corner:%s by %d %d" % (r.choice(CORNERS), r.choice([-80, 80]), r.choice([-80, 80])),
+        "@focused:title by %d %d" % (r.randint(-400, 400), r.randint(-300, 300)),
+        "@focused:title " + _pos(r),
+        "@view:%s:title @view:%s:%s" % (_idx(r), _idx(r), r.choice(["content", "border:left", "border:top", "center"])),
+        "@tab:%s by %d 0" % (_idx(r), r.choice([-300, 300])),
+    ])
