@@ -4,7 +4,7 @@ Fuzzes sway (and with it wlroots, libwayland-server, libxkbcommon, libdrm and
 pixman) on wlroots' headless backend with the pixman renderer.
 
 ```
-targets/sway/build.sh asan  ~/src/sway     # also: plain, planted
+targets/sway/build.sh asan  ~/src/sway     # also: plain, planted, *-input
 make -C client TARGET=sway [SWAY_SRC=~/src/sway]
 engine/fuzz.py run --target sway --build asan --out out/run1 --workers 4
 ```
@@ -25,15 +25,15 @@ warning.
 | `ctl` policy: allowlist + hard denies | `ctl_policy.c`, `ctl_allowlist.txt` |
 | mutator commands: fixed samples + a generator inside the allowlist | `__init__.py`, `ctlgen.py` |
 | advertised globals | `globals.txt` |
-| builds | `build.sh`, `planted.patch` |
+| builds | `build.sh`, `planted.patch`, `synth-input.patch` |
 | programs that use `ctl` | `examples/`, `seeds/` |
 
 Every instance gets the config `xwayland disable`, `swaybg_command -`,
 `output HEADLESS-1 resolution 1280x800`, and the env `WLR_BACKENDS=headless
 WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1`.
 
-`SwayInstance` kwargs beyond the base class: `build=asan|planted|plain` or
-`root=PREFIX`, and `uninstrumented_pixman=True` (see pixman below);
+`SwayInstance` kwargs beyond the base class:
+`build=asan|planted|plain[-input]` or `root=PREFIX`, and `uninstrumented_pixman=True` (see pixman below);
 `inst.ipc(type, payload)` sends a raw IPC request.
 
 ## ctl
@@ -61,6 +61,82 @@ The engine inserts ctl ops with weight 4 from 45 fixed samples by default;
 `--ctl-weight 14 --ctl-gen-ratio 0.85` draws most of them from `ctlgen.py`
 instead, which found most of the tree-state bugs.
 
+The allowlist also has `floating_modifier (none|Mod1|Mod4|Shift|Control)
+[normal|inverse]`, and the `synth` commands below.
+
+### synth: real input devices (`-input` builds)
+
+`synth-input.patch` adds a fuzz-only IPC command, `synth`, in a new file
+`sway/commands/synth.c` plus three one-line hooks (it applies to sway master
+9bb43093 and builds with `-Dwerror=true`). It creates real,
+non-virtual wlroots devices with the `wlr_*_init` interfaces, announces them
+on the backend's `new_input` signal like libinput does, and emits
+libinput-like event sequences. So the fuzzer reaches what only hardware
+reaches: touch, tablet tool and pad, touchpad gestures, lid and tablet-mode
+switches, keyboard groups, and through them sway's seatops (move/resize
+floating and tiling, down, tablet tool) and its bindings.
+
+```
+synth add DEV [map OUTPUT]          (map: ptr/touch only)
+synth remove DEV|all                release everything held, then destroy
+synth unplug DEV|all                destroy with state held (hot-unplug)
+synth reset                         remove all
+synth kbd|kbd2 press|release|tap KEY_* [KEY_* ...]      (1-6 keys)
+synth ptr|ptr2 move POS | warp POS | rel DX DY | press|release BTN_*
+               | click BTN [POS] | drag BTN POS POS2
+               | scroll v|h N [wheel|finger|continuous|tilt]
+               | swipe|pinch|hold begin F | swipe update DX DY
+               | pinch update DX DY SCALE ROT | swipe|pinch|hold end [cancel]
+               | swipe F DX DY | pinch F SCALE ROT | hold F
+synth touch|touch2 down ID POS | motion ID POS | up|cancel ID|all
+               | tap POS | drag POS POS2 | hold POS
+synth tablet TOOL in POS | out | move POS | down [POS] | up | tap POS
+               | drag POS POS2 | button BTN_STYLUS[2|3] press|release
+               | pressure P | distance D | tilt X Y | rotation R
+               | slider S | wheel D
+synth pad button 0-3 press|release | ring 0 ANGLE|-1 | strip 0 POS|-1
+               | mode 0|1
+synth lid|tabletmode on|off|toggle
+
+TOOL = pen eraser brush pencil airbrush mouse lens totem
+POS  = X Y | @cursor | @ws[:B] | @output:N[:B]
+     | @focused|@view:N|@con:N|@tab:N [:center|content|title
+       |border:left|right|top|bottom|corner:tl|tr|bl|br]
+B    = center tl tr bl br left right top bottom
+POS2 = POS | by DX DY
+```
+
+- Devices are created on first use (or by `add`). Their identifiers are
+  `0:0:wlfz_synth_KIND_N`, so `input` and `seat` config apply to them.
+- Positions are resolved inside sway when the command runs. `@view:N` and
+  `@con:N` count views or containers on the visible workspaces in tree
+  order, and `@tab:N` counts the siblings of the focus's nearest tabbed or
+  stacked ancestor (both modulo the count). `@output:N` counts outputs. The
+  geometry is the pending state, which is what sway's own edge and title
+  tests use. Absolute device events are mapped back through the device's
+  output mapping, so they land on the target.
+- Each command is checked against the device state first: no release of an
+  unpressed key, no second down on an active touch id, one tool in
+  proximity, valid pad indices. A target that does not exist (no views, no
+  border, no tabbed parent, no outputs) fails with `synth: ...` and queues
+  nothing. A failing command changes nothing.
+- Events are queued and emitted from an idle callback, i.e. from the event
+  loop like real input, never from inside command execution. Composite
+  commands (`tap`, `drag`, `click`, `swipe F ...`) emit a whole sequence,
+  with frames and increasing timestamps.
+- The name is `synth` because the policy denies `input `. The criteria
+  prefix is not allowed. Title regions are spelled `title` because the
+  policy denies `bar`.
+- Device state persists across programs. Seeds end with `synth reset`.
+  Sway exit destroys all devices.
+
+`ctlgen.gen_synth` makes sensible sequences, e.g. drags on title, border and
+corner targets, touch on tabs, tablet tap and drag, and gestures. `ctl_gen`
+draws half of its commands from it, and `ctl_samples` adds 33 synth
+samples. This happens only when the build has the patch: `--build *-input`,
+or a root whose `build.json` says `synth_input`, or `WLFZ_SWAY_SYNTH=1`
+(`=0` turns it off).
+
 ## Builds
 
 `build.sh VARIANT SWAY_SRC` installs to `build/inst-VARIANT/opt/sway`
@@ -71,6 +147,24 @@ instead, which found most of the tree-state bugs.
 | `asan` | sway + wlroots, libwayland, libxkbcommon, libdrm, pixman: `-fsanitize=address,undefined -fno-omit-frame-pointer -fsanitize-coverage=trace-pc`, every DSO links `libcov_shim.so` |
 | `planted` | same + `planted.patch` (only `sway/desktop/xdg_shell.c`) |
 | `plain` | no coverage, no sanitizers, for triage |
+| `asan-input`, `planted-input`, `plain-input` | the same + `synth-input.patch` (see synth above) |
+
+Patched variants build from a copy of the source, `build/src-VARIANT/sway-src`,
+which is redone when a patch's sha256 changes. Every install records its
+variant, source, sway revision and patches (name + sha256) in
+`opt/sway/share/wlfz/build.json`. `instance.py` reads this file to tell a
+synth build. For crash triage of a program that uses `synth`, replay it on
+`plain-input` or `asan-input`.
+
+`-input` instances get extra config so that synthetic input reaches
+bindings and mod+drag: `floating_modifier Mod4 normal`, a few `bindsym`
+(plain, `--release`, `--whole-window`, `--border`, `--locked`) and
+`bindcode`, and `bindswitch` for lid and tablet mode, all bound to `nop`
+or tree commands. The `bindgesture` lines are added only when UBSan is
+non-fatal (or with `WLFZ_SWAY_BINDGESTURE=1`). The reason: every gesture
+that sway tracks ends in `gesture_to_string`, which shifts an `int` 1 by 31
+(`common/gesture.c:137`, a UBSan report on every 3-finger gesture), so with
+halt_on_error each such gesture would end the run.
 
 Instrumentation, measured on an asan build of sway master 9bb43093
 (`nm -D -u`, `objdump -d`, `readelf -d` on the installed files):
@@ -150,10 +244,17 @@ Results measured on the asan/planted/plain builds of sway master:
 
 ## Seeds
 
-`seeds/` holds the 22 valid programs that use `ctl` (generated by
+`seeds/` holds the 29 valid programs that use `ctl` (generated by
 `seeds/gen.py` from `seeds/gen_sway.py` here, with the shared
 `seeds/gen/lib.py`); `engine/fuzz.py run --target sway` loads them by
-default next to the generic `seeds/`. Outputs made with `create_output` accumulate for the life of the
+default next to the generic `seeds/`. The 7 `synth_*` seeds need an
+`-input` build (on other builds their synth commands just fail). They cover
+touch on titles and tabs, `move_tiling`, `resize_tiling`, `move_floating`
+and `resize_floating` by pointer, touch and Super+drag, touch delivery to a
+`wl_touch` client, a touchscreen mapped to an output that is disabled
+mid-touch, a tablet tool and pad on a tablet-v2 client, gestures on a
+pointer-gestures client, switches, keyboard grouping, and devices removed or
+unplugged while they hold state. Outputs made with `create_output` accumulate for the life of the
 instance (HEADLESS-2, -3, ...), so `wl_output@1` and `zwlr_output_head_v1_1`
 may be a different output in later cases.
 
