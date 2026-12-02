@@ -401,12 +401,23 @@ for _ in range(300):
 check("server_objs_requests_generated", {"c0_tool_0.destroy", "c0_ring_0.set_feedback"} <= _srv_reqs)
 
 # fd args named for a listening socket / hangup pipe get one
-from mutate import FD_TOKENS
+from mutate import FD_TOKENS, UDMABUF_FD_TOKENS
 check("fd_tokens_listen_sock", "h:listen_sock" in FD_TOKENS)
+check("fd_tokens_no_udmabuf_by_default",
+      not any(t.startswith("h:udmabuf:") for t in FD_TOKENS))
 _fr = Mutator(MODEL, None, rng=random.Random(9))
 _toks = [_fr._arg_token({"type": "fd", "name": "listen_fd"}, analyze(base, MODEL), "c0")
          for _ in range(200)]
 check("fd_listen_fd_mostly_socket", _toks.count("h:listen_sock") > 140)
+_gen_fds = [_fr._arg_token({"type": "fd", "name": "fd"}, analyze(base, MODEL), "c0")
+            for _ in range(200)]
+check("fd_default_mutator_no_udmabuf",
+      not any(t.startswith("h:udmabuf:") for t in _gen_fds))
+_fr_dma = Mutator(MODEL, None, rng=random.Random(9), dmabuf=True)
+_dma_fds = [_fr_dma._arg_token({"type": "fd", "name": "fd"}, analyze(base, MODEL), "c0")
+            for _ in range(200)]
+check("fd_dmabuf_mutator_emits_udmabuf",
+      any(t in UDMABUF_FD_TOKENS for t in _dma_fds))
 
 # generator
 for _ in range(200):

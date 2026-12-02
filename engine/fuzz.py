@@ -1382,10 +1382,12 @@ class Worker:
     def _make_mutator(self):
         """A mutator for the current spec: its ctl, x11 and proto sources,
         and so its method weights, depend on the target and build."""
+        dmabuf = (current_spec().renderer_name() != "pixman"
+                  and os.access("/dev/udmabuf", os.R_OK | os.W_OK))
         return Mutator(self.model, make_ctl(), corpus=[], rng=self.rng, x11=make_x11(),
                        upload=make_upload(self.model),
                        txn=make_txn(), proto=make_proto(self.model),
-                       max_wait_ms=max_wait_ms())
+                       max_wait_ms=max_wait_ms(), dmabuf=dmabuf)
 
     def _apply_spec(self):
         """Switch this process to its --build-mix, --x11-workers,
