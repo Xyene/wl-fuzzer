@@ -204,11 +204,7 @@ KEYS = ["KEY_LEFTMETA", "KEY_LEFTSHIFT", "KEY_LEFTCTRL", "KEY_LEFTALT", "KEY_RIG
         "KEY_NUMLOCK", "KEY_MUTE"]
 MODS = ["KEY_LEFTMETA", "KEY_LEFTSHIFT", "KEY_LEFTCTRL", "KEY_LEFTALT"]
 BTNS = ["BTN_LEFT"] * 4 + ["BTN_RIGHT", "BTN_MIDDLE", "BTN_SIDE", "BTN_EXTRA"]
-# no "totem": the grammar and allowlist take it, but its first proximity-in
-# crashes sway (wlroots' tablet-v2 has no totem tool, `wlr_tablet_tool_create`
-# returns NULL and `sway_tablet_tool_configure` dereferences it), so every
-# generated totem command would end the run in that one bucket
-TOOLS = ["pen"] * 3 + ["eraser", "brush", "pencil", "airbrush", "mouse", "lens"]
+TOOLS = ["pen"] * 3 + ["eraser", "brush", "pencil", "airbrush", "mouse", "lens", "totem"]
 DEVS = ["kbd", "kbd2", "ptr", "ptr2", "touch", "touch2", "tablet", "pad", "lid", "tabletmode"]
 # libinput: swipes take 3+ fingers, pinches 2+, holds 1+; touchpads count
 # up to 5
