@@ -12,6 +12,9 @@ import re
 NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
 OP_KINDS = ("connect", "disconnect", "bind", "bind!", "req", "rawreq", "raw",
             "roundtrip", "dispatch", "ctl", "wait")
+# old op names still accepted: "ipc" was "ctl" in programs from earlier
+# campaigns. Parsed as the new kind; the line's text is kept as written.
+OP_ALIASES = {"ipc": "ctl"}
 
 
 class ParseError(ValueError):
@@ -163,11 +166,12 @@ def parse_line(text: str, strict: bool = False) -> Line:
     m = _trailing_comment(stripped)
     if m is not None:
         comment = m
-    if not toks or toks[0] not in OP_KINDS:
+    kind = OP_ALIASES.get(toks[0], toks[0]) if toks else None
+    if kind not in OP_KINDS:
         if strict:
             raise ParseError("unknown op: %r" % stripped)
         return Line(None, [], raw=text)
-    return Line(toks[0], toks[1:], raw=text, comment=comment)
+    return Line(kind, toks[1:], raw=text, comment=comment)
 
 
 def _trailing_comment(s: str):

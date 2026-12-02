@@ -27,7 +27,7 @@ One operation per line. `#` starts a comment.
 | `dispatch c0` | read and dispatch pending events |
 | `wait 20` | sleep 20 ms |
 | `disconnect c0` | close the connection |
-| `ctl "COMMAND"` | hand COMMAND to the target, e.g. a sway IPC command; skipped when the target has none or its policy denies it |
+| `ctl "COMMAND"` | hand COMMAND to the target, e.g. a sway IPC command; skipped when the target has none or its policy denies it (`ipc "COMMAND"`, its old name in programs from earlier campaigns, is accepted too) |
 
 Arguments are typed by a prefix:
 

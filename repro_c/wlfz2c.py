@@ -317,7 +317,7 @@ def parse_program(path):
                 op.kind = "raw"
                 op.client = parse_client(toks[1])
                 op.bytes = bytes.fromhex(toks[2])
-            elif k == "ctl":
+            elif k in ("ctl", "ipc"):        # ipc: old name of ctl
                 op.kind = "ctl"
                 op.cmd = parse_quoted(toks[1])
             elif k == "wait":

@@ -511,7 +511,9 @@ static int parse_op(struct pstate *ps, struct op *op, char **t, int n)
 			return -1;
 		return parse_hex(ps, t[2], &op->bytes, &op->nbytes);
 	}
-	if (!strcmp(k, "ctl")) {
+	/* "ipc" is the old name of "ctl": accepted so that programs from
+	 * earlier campaigns replay with all their ops */
+	if (!strcmp(k, "ctl") || !strcmp(k, "ipc")) {
 		op->kind = OP_CTL;
 		if (n != 2)
 			return perr(ps, "ctl \"COMMAND\"");
