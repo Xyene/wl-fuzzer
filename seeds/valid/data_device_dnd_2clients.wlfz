@@ -71,20 +71,6 @@ roundtrip c0
 roundtrip c1
 wait 10
 roundtrip c0
-# data-control selection while c1 is focused: c1 gets wl_data_offer_2 first, so
-# c1's DnD offer below is wl_data_offer_2 (auto-names are first-creator-wins)
-bind c2 c2_wdc zwlr_data_control_manager_v1 2
-req c2_wdc.get_data_device new:dcd2 o:c2_seat
-req c2_wdc.create_data_source new:dcs2
-req dcs2.offer s:"text/plain"
-req dcd2.set_selection o:dcs2
-roundtrip c2
-roundtrip c1
-req c2_wdc.create_data_source new:dcs3
-req dcs3.offer s:"text/html"
-req dcd2.set_selection o:dcs3
-roundtrip c2
-roundtrip c1
 req c2_vp.motion_absolute u:0 u:150 u:120 u:1280 u:800
 req c2_vp.frame
 req c2_vp.motion u:0 f:1 f:1
@@ -105,6 +91,8 @@ req iconb_pool.create_buffer new:iconb i:0 i:32 i:32 i:128 u:0
 req icon.attach o:iconb i:0 i:0
 req icon.damage_buffer i:0 i:0 i:32 i:32
 req icon.commit
+# no selection is set yet, so c1's only wl_data_offer is the one of the
+# drag's enter on w1: c1_wl_data_offer_0 (wl_data_offer_0 is c0's, from w0)
 req dd0.start_drag o:src0 o:w0 o:icon u:$ev:c0_ptr.button.0
 roundtrip c0
 req c2_vp.motion_absolute u:0 u:110 u:110 u:1280 u:800
@@ -119,8 +107,8 @@ req c2_vp.frame
 roundtrip c2
 roundtrip c2
 roundtrip c1
-req wl_data_offer_2.accept u:$ev:dd1.enter.0 s:"text/plain"
-req wl_data_offer_2.set_actions u:3 u:2
+req c1_wl_data_offer_0.accept u:$ev:dd1.enter.0 s:"text/plain"
+req c1_wl_data_offer_0.set_actions u:3 u:2
 req c2_vp.motion_absolute u:0 u:750 u:120 u:1280 u:800
 req c2_vp.frame
 req c2_vp.motion u:0 f:1 f:1
@@ -133,10 +121,24 @@ req c2_vp.frame
 roundtrip c2
 roundtrip c2
 roundtrip c1
-req wl_data_offer_2.receive s:"text/plain" h:pipe_w
-req wl_data_offer_2.finish
-req wl_data_offer_2.destroy
+req c1_wl_data_offer_0.receive s:"text/plain" h:pipe_w
+req c1_wl_data_offer_0.finish
+req c1_wl_data_offer_0.destroy
 roundtrip c1
 roundtrip c0
 req src0.destroy
 roundtrip c0
+# data-control selection after the drop: c1 gets no selection offer during
+# the drag, when the compositor may move the keyboard focus to w1
+bind c2 c2_wdc zwlr_data_control_manager_v1 2
+req c2_wdc.get_data_device new:dcd2 o:c2_seat
+req c2_wdc.create_data_source new:dcs2
+req dcs2.offer s:"text/plain"
+req dcd2.set_selection o:dcs2
+roundtrip c2
+roundtrip c1
+req c2_wdc.create_data_source new:dcs3
+req dcs3.offer s:"text/html"
+req dcd2.set_selection o:dcs3
+roundtrip c2
+roundtrip c1
