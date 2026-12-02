@@ -40,6 +40,7 @@ from ddmin import ddmin
 from wlfz import Program, Line
 from model import Model
 from mutate import Mutator, Ctl
+from x11gen import X11Gen
 import backend as backend_mod
 from reqstats import ReqStats, merge as rq_merge, atomic_json
 import targets
@@ -98,6 +99,19 @@ def make_ctl():
     return Ctl(allow=targets.ctl_policy_regexes(t), samples=samples, gen=gen,
                gen_ratio=float(os.environ.get("WLFZ_CTL_GEN_RATIO", "0")),
                weight=int(os.environ.get("WLFZ_CTL_WEIGHT", "4")))
+
+
+def x11_enabled():
+    """Whether the target runs an X server for `x11` ops (sway: Xwayland)."""
+    t = targets.load(current_spec().target)
+    f = getattr(t, "x11_enabled", None)
+    return bool(f and f())
+
+
+def make_x11():
+    """X11 op source for the mutator, or None (weight 0 or no X server)."""
+    w = int(os.environ.get("WLFZ_X11_WEIGHT", "6"))
+    return X11Gen(weight=w) if w > 0 and x11_enabled() else None
 
 
 def backend_kind(build, mock):
@@ -287,7 +301,7 @@ class Worker:
         self.rng = random.Random(rng_seed + wid)
         self.ubsan_nonfatal = ubsan_nonfatal
         self.model = load_model(mock)
-        self.mut = Mutator(self.model, make_ctl(), corpus=[], rng=self.rng)
+        self.mut = Mutator(self.model, make_ctl(), corpus=[], rng=self.rng, x11=make_x11())
         self.corpus_dir = os.path.join(out, "corpus")
         self.crash_dir = os.path.join(out, "crashes")
         self.hang_dir = os.path.join(out, "hangs")
@@ -972,6 +986,9 @@ def cmd_run(args):
         tseeds = os.path.join(REPO, "targets", current_spec().target, "seeds")
         if os.path.isdir(tseeds):
             args.seeds.append(tseeds)
+        xseeds = getattr(targets.load(current_spec().target), "X11_SEEDS", None)
+        if xseeds and os.path.isdir(xseeds) and x11_enabled():
+            args.seeds.append(xseeds)
     out = args.out
     os.makedirs(os.path.join(out, "corpus"), exist_ok=True)
     os.makedirs(os.path.join(out, "crashes"), exist_ok=True)
@@ -1547,6 +1564,9 @@ def main():
                    help="boot every instance with a random variant from the target "
                         "(sway: config profiles), drawn from --rng-seed and recorded "
                         "in each finding's repro.json and run.sh")
+    r.add_argument("--x11-weight", dest="x11_weight", type=int, default=6,
+                   help="mutator weight of x11 ops when the target runs an X server "
+                        "(sway: an -xwl build or WLFZ_SWAY_XWAYLAND=1); 0: never")
     r.set_defaults(func=cmd_run)
 
     t = sub.add_parser("triage")
@@ -1583,6 +1603,7 @@ def main():
     set_spec(TargetSpec.from_args(args))
     os.environ["WLFZ_CTL_WEIGHT"] = str(getattr(args, "ctl_weight", 4))
     os.environ["WLFZ_CTL_GEN_RATIO"] = str(getattr(args, "ctl_gen_ratio", 0.0))
+    os.environ["WLFZ_X11_WEIGHT"] = str(getattr(args, "x11_weight", 6))
     args.func(args)
 
 

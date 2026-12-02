@@ -51,11 +51,13 @@ class Ctl:
 
 class Mutator:
     def __init__(self, model: Model, ctl: Ctl | None = None,
-                 corpus: list[Program] | None = None, rng: random.Random | None = None):
+                 corpus: list[Program] | None = None, rng: random.Random | None = None,
+                 x11=None):
         self.model = model
         self.rng = rng or random.Random()
         self.corpus = corpus or []
         self.ctl = ctl
+        self.x11 = x11              # x11gen.X11Gen when the target runs an X server
         # (weight, method)
         self._weighted = [
             (10, self.m_insert_request),       # valid lifecycle — highest
@@ -72,6 +74,7 @@ class Mutator:
             (4,  self.m_op_delete),
             (4,  self.m_destroy_then_use),
             (ctl.weight if ctl else 0, self.m_ctl),
+            (x11.weight if x11 else 0, self.m_x11),
             (3,  self.m_extra_client),
             (3,  self.m_mid_disconnect),
             (3,  self.m_req_to_rawreq),
@@ -405,6 +408,12 @@ class Mutator:
         if hi < lo:
             lo = hi = i
         prog.lines.insert(self.rng.randint(lo, hi), line)
+
+    def m_x11(self, prog):
+        """X11 client behaviour: windows, properties, client messages
+        (engine/x11gen.py)."""
+        if self.x11:
+            self.x11.mutate(prog, self.rng)
 
     def m_op_insert_roundtrip(self, prog):
         st = self._state(prog)
