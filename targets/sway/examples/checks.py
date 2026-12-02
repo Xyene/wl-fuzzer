@@ -2,4 +2,10 @@
 CHECKS = {
     "ctl_commands": lambda r: skips(r) == ["skip:ctl_denied"] * 6 and len(r["ctl_failed"]) == 1
         and not r["protocol_errors"] and not r["client_dead"],
+    # with synth-input.patch only the three deliberate failures fail; without
+    # it every synth command that passes the policy does
+    "synth_input": lambda r: skips(r) == ["skip:ctl_denied"] * 3
+        and not r["protocol_errors"] and not r["client_dead"]
+        and r["ctl_failed"] in ([36, 37, 38],
+                                [4, 5, 6] + list(range(21, 32)) + [36, 37, 38, 39]),
 }
