@@ -62,7 +62,9 @@ The engine inserts ctl ops with weight 4 from 45 fixed samples by default;
 instead, which found most of the tree-state bugs.
 
 The allowlist also has `floating_modifier (none|Mod1|Mod4|Shift|Control)
-[normal|inverse]`, and the `synth` commands below.
+[normal|inverse]`, the `synth` commands below, and `seat seat0|seat1
+attach` of a synth device's identifier (seat config persists across
+programs).
 
 ### synth: real input devices (`-input` builds)
 
@@ -130,10 +132,18 @@ POS2 = POS | by DX DY
 - Device state persists across programs. Seeds end with `synth reset`.
   Sway exit destroys all devices.
 
+Fuzz `-input` builds with `--ubsan-nonfatal`. sway's `split_titlebar`
+(`seatop_move_tiling.c:142`) takes `&con->pending.parent->node` with a
+NULL parent whenever a tiling drag passes over the title of a workspace
+child, and with fatal UBSan nearly every title drag ends the run
+(`synth_ptr_resize_tiling` and `synth_touch_titlebar_drag` do).
+
 `ctlgen.gen_synth` makes sensible sequences, e.g. drags on title, border and
 corner targets, touch on tabs, tablet tap and drag, and gestures. `ctl_gen`
-draws half of its commands from it, and `ctl_samples` adds 33 synth
-samples. This happens only when the build has the patch: `--build *-input`,
+draws half of its commands from it, and `ctl_samples` adds 37 synth
+samples. The generator never picks the `totem` tool: its first
+proximity-in crashes sway (`wlr_tablet_tool_create` returns NULL for it
+and `sway_tablet_tool_configure` dereferences that). This happens only when the build has the patch: `--build *-input`,
 or a root whose `build.json` says `synth_input`, or `WLFZ_SWAY_SYNTH=1`
 (`=0` turns it off).
 
@@ -254,12 +264,15 @@ and `resize_floating` by pointer, touch and Super+drag, touch delivery to a
 `wl_touch` client, a touchscreen mapped to an output that is disabled
 mid-touch, a tablet tool and pad on a tablet-v2 client, gestures on a
 pointer-gestures client, switches, keyboard grouping, and devices removed or
-unplugged while they hold state. Outputs made with `create_output` accumulate for the life of the
+unplugged while they hold state.
+
+Outputs made with `create_output` accumulate for the life of the
 instance (HEADLESS-2, -3, ...), so `wl_output@1` and `zwlr_output_head_v1_1`
 may be a different output in later cases.
 
-Validation of all 152 seeds against plain sway master (`seeds/tools/validate.py
---target sway --build plain`):
+Validation of all 152 seeds (before the 7 `synth_*` seeds were added)
+against plain sway master (`seeds/tools/validate.py --target sway --build
+plain`):
 
 - **fresh** (new sway per seed), all seeds, then the 77 valid ones twice
   more: sway stayed alive after every seed. Valid seeds: 0 protocol errors,
