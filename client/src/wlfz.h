@@ -45,7 +45,7 @@ enum val_src {
 };
 
 enum fd_kind {
-	FD_SHM, FD_SHM_RO, FD_KEYMAP, FD_DEVNULL, FD_PIPE_R, FD_PIPE_W, FD_CLOSED,
+	FD_SHM, FD_SHM_RO, FD_UDMABUF, FD_KEYMAP, FD_DEVNULL, FD_PIPE_R, FD_PIPE_W, FD_CLOSED,
 	FD_LISTEN_SOCK, FD_PIPE_W_SLOW,
 };
 
@@ -105,6 +105,7 @@ struct program {
 };
 
 /* parse.c */
+const char *udmabuf_dev_path(void);
 int parse_program(const char *path, struct program *p);
 int parse_op_line(const char *line, int lineno, struct op *out, bool *empty,
 		  char *err, size_t errcap);

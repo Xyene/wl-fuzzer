@@ -108,6 +108,13 @@ Additions (all backwards compatible):
   alpha `ff`) or 8 hex digits (`AARRGGBB`). `quad` splits at `W/2` and `H/2`
   and defaults to red, green, blue, yellow (`ff0000`, `00ff00`, `0000ff`,
   `ffff00`); `checker` defaults to cell size `8` with `ffffff` and `000000`.
+- **`h:udmabuf:SIZE[:BYTE]`**: a real Linux DMA-BUF fd created from a
+  `memfd_create` buffer sealed with `F_SEAL_SHRINK` and exported via
+  `UDMABUF_CREATE` on `/dev/udmabuf` (or `$WLFZ_UDMABUF_DEV`). `SIZE` is
+  1..16 MiB (rounded up to the system page size for the ioctl) and
+  counted against the per-program 64 MiB shm budget; optional `BYTE` is
+  1-2 hex digits used to fill the first `SIZE` bytes. Program load fails
+  with a parse error (exit 2) if `/dev/udmabuf` cannot be opened read-write.
 - **`u:$keymap_size`**: the size in bytes, including the trailing NUL, of
   the `h:keymap` keymap, the xkbcommon evdev/pc105/us keymap.
 - **`h:listen_sock`**: a listening AF_UNIX socket on an autobound
@@ -547,8 +554,9 @@ run too.
 
 ## Known limitations
 
-- No dmabuf or other GPU fds. `h:` gives memfd, sealed memfd, keymap,
-  /dev/null, pipe ends, listening socket, or a missing fd.
+- No GPU-native GEM/GBM fds. `h:` gives memfd, sealed memfd, Linux
+  `udmabuf` DMA-BUF (`h:udmabuf:SIZE[:BYTE]`, requiring `/dev/udmabuf`),
+  keymap, /dev/null, pipe ends, listening socket, or a missing fd.
 - `$ev` is not supported for array args. As a number, it yields the array
   length.
 - Error attribution: `op_index` is the op during which the error was

@@ -3,11 +3,19 @@
 #define _GNU_SOURCE
 #include <ctype.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <math.h>
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include "wlfz.h"
+
+const char *udmabuf_dev_path(void)
+{
+	const char *p = getenv("WLFZ_UDMABUF_DEV");
+	return (p && *p) ? p : "/dev/udmabuf";
+}
 
 #define MAX_FILE_BYTES (16u << 20)
 
@@ -516,6 +524,32 @@ static int parse_arg(struct pstate *ps, const char *t, struct arg *a)
 			int64_t sz;
 			if (!parse_num(buf, 0, MAX_SHM_ONE, &sz))
 				return perr(ps, "bad shm size (0..16MiB)");
+			a->fd_size = (uint32_t)sz;
+			return 0;
+		}
+		if (!strncmp(v, "udmabuf:", 8)) {
+			const char *spec = v + 8;
+			char buf[64];
+			if (strlen(spec) >= sizeof buf)
+				return perr(ps, "bad udmabuf spec");
+			snprintf(buf, sizeof buf, "%s", spec);
+			char *c = strchr(buf, ':');
+			if (c) {
+				*c++ = '\0';
+				if (strlen(c) < 1 || strlen(c) > 2 || hexval(c[0]) < 0 ||
+				    (c[1] && hexval(c[1]) < 0))
+					return perr(ps, "bad udmabuf fill byte");
+				a->fd_byte = (uint8_t)strtoul(c, NULL, 16);
+			}
+			int64_t sz;
+			if (!parse_num(buf, 1, MAX_SHM_ONE, &sz))
+				return perr(ps, "bad udmabuf size (1..16MiB)");
+			const char *dev = udmabuf_dev_path();
+			int ufd = open(dev, O_RDWR | O_CLOEXEC);
+			if (ufd < 0)
+				return perr(ps, "h:udmabuf requires %s: %s", dev, strerror(errno));
+			close(ufd);
+			a->fdk = FD_UDMABUF;
 			a->fd_size = (uint32_t)sz;
 			return 0;
 		}
