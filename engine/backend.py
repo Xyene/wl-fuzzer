@@ -4,7 +4,9 @@ client, and classifies crashes.  Two implementations:
   InstanceBackend -> a harness.instance.Instance (from the target) + the
                      wlfz-client subprocess
   MockBackend     -> pure-Python, no compositor; coverage derived from ops; crashes on
-                   the planted P1/P2 patterns.  Used for unit tests + CI of the
+                   the planted P1/P2 patterns; hangs with a stack on
+                   WLFZ_MOCK_HANG<n>, and times the client out (no stack)
+                   on "wait N" with N > 1000.  Used for unit tests + CI of the
                    engine loop without any of the other components.
 
 All expose the same surface the worker uses:
@@ -45,6 +47,7 @@ class MockInstance:
     def start(self, timeout=10):
         self._status = None
         self._dead = False
+        self._hung = False
         self._map = bytearray(MAP_SIZE)
         self._ub_pending = []
         self._ub_seen = set()      # like libubsan: one report per location per boot
@@ -65,6 +68,8 @@ class MockInstance:
     def settle(self, timeout=2.0):
         if self._dead:
             return "dead"
+        if self._hung:
+            return "hang"
         return "ok"
 
     def status(self):
@@ -103,6 +108,24 @@ class MockInstance:
             elif flagged == "hang":
                 res["timeout"] = True
                 rc = 5
+            elif flagged and flagged.startswith("mockhang"):
+                # a hung compositor whose probe found it stuck in mock_spin<n>
+                n = flagged[len("mockhang"):]
+                frames = [("mock_spin%s" % n, "mock/spin.c:%s" % (n or 0)),
+                          ("mock_dispatch", "mock/main.c:20"), ("main", "mock/main.c:30")]
+                self._status = {
+                    "kind": "hang", "exit_code": None, "signal": 9,
+                    "summary": "no reply within settle timeout",
+                    "stack_sig": "|".join(f for f, _l in frames),
+                    "report": "", "log_tail": "",
+                    "hang": {"source": "mock", "samples": 3, "type": "loop", "cpu": 1.0,
+                             "frames": ["%s %s" % f for f in frames]},
+                    "hang_stacks": "".join("#%d  %s () at %s\n" % (i, f, l)
+                                           for i, (f, l) in enumerate(frames))}
+                self._hung = True
+                res["timeout"] = True
+                rc = 5
+                break
         if result_path:
             with open(result_path, "w") as f:
                 for r in results:
@@ -162,6 +185,9 @@ class MockInstance:
                         "loc": loc, "type": "mock overflow",
                         "summary": "UBSan: mock overflow", "stack_sig": "mock_ubsan|main",
                         "report": loc + ": runtime error: mock overflow"})
+            if "WLFZ_MOCK_HANG" in s:
+                import re as _re
+                flagged = "mockhang" + _re.search(r"WLFZ_MOCK_HANG(\d*)", s).group(1)
             if k == "wait" and len(parts) >= 2:
                 try:
                     if int(parts[1]) > 1000:
