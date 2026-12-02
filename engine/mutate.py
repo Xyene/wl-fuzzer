@@ -32,8 +32,9 @@ RAW_GARBAGE = ["00000000", "ffffffff", "deadbeef", "01000000ffffffff",
 class Ctl:
     """The `ctl` commands the mutator may insert for a target.
 
-    allow      regexes from the target's ctl policy; commands matching none
-               are never inserted
+    allow      regexes from the target's ctl policy, each matched against the
+               whole command (like the client's ^(RE)$); commands matching
+               none are never inserted
     samples    fixed commands to draw from
     gen        optional fn(rng) -> command
     gen_ratio  fraction of insertions drawn from gen instead of samples
@@ -657,7 +658,7 @@ class Mutator:
     def _ctl_ok(self, cmd):
         if not self.ctl.allow:
             return False
-        return any(p.match(cmd) for p in self.ctl.allow)
+        return any(p.fullmatch(cmd) for p in self.ctl.allow)
 
     # -- from-scratch generator --------------------------------------------
 

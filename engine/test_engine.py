@@ -159,6 +159,19 @@ for _ in range(500):
 check("ctl_policy", bad == 0)
 check("ctl_gen_used", saw_gen)
 
+# the policy matches whole commands, as the client's ^(RE)$ does: a command
+# that only starts with an allowed one is not inserted
+mut4 = Mutator(MODEL, Ctl(allow=["focus (left|right)", "kill"], samples=["focus left"]),
+               rng=random.Random(4))
+check("ctl_policy_whole", mut4._ctl_ok("focus left") and mut4._ctl_ok("kill")
+      and not mut4._ctl_ok("focus leftx") and not mut4._ctl_ok("kill; exec foot")
+      and not mut4._ctl_ok("xkill"))
+mut5 = Mutator(MODEL, Ctl(allow=["workspace [0-9]"], samples=["workspace 1", "workspace 12"],
+                          weight=20), rng=random.Random(5))
+check("ctl_policy_prefix_not_inserted",
+      not any(ln.kind == "ctl" and unquote(ln.fields[0]) == "workspace 12"
+              for _ in range(300) for ln in mut5.mutate(base).lines))
+
 # no ctl source: no ctl ops
 mut3 = Mutator(MODEL, None, rng=random.Random(3))
 check("no_ctl", not any(ln.kind == "ctl" for _ in range(300)
