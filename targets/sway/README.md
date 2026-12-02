@@ -219,6 +219,48 @@ samples. This happens only when the build has the patch: `--build *-input`,
 or a root whose `build.json` says `synth_input`, or `WLFZ_SWAY_SYNTH=1`
 (`=0` turns it off).
 
+## Config variants
+
+Without them every instance runs the same near-empty config, so code that
+only runs for a config option (gaps, smart borders, tabbed defaults,
+for_window rules, mouse bindings, a second seat, touch mapping, ...)
+is never reached. `engine/fuzz.py run --config-variants` boots each
+instance with a random set of config profiles from `variants.py`,
+appended to the config above:
+
+| profile | sets |
+|---|---|
+| `bindings` | `bindsym` keys and mouse buttons (`--release`, `--locked`, `--whole-window`, `--border`, `--exclude-titlebar`, `--to-code`, `--no-repeat`, `--inhibited`, `--input-device`, `Group2+`), `bindcode`, `bindswitch` lid and tablet |
+| `gestures` | `bindgesture` swipe/pinch/hold with fingers, directions, `--exact`, `--input-device` |
+| `mouse` | `floating_modifier` (normal/inverse/none), `focus_follows_mouse`, `mouse_warping`, `focus_wrapping`, `focus_on_window_activation`, `tiling_drag`, `tiling_drag_threshold` |
+| `layout` | `workspace_layout`, `default_orientation`, `smart_gaps`, `gaps`, `smart_borders`, `hide_edge_borders [--i3]`, `default_[floating_]border`, `titlebar_padding`, `titlebar_border_thickness`, `title_align`, `popup_during_fullscreen`, `show_marks`, `font`, floating size limits, urgency hint, `client.*` colors |
+| `rules` | `for_window`, `assign`, `no_focus` on the seeds' app_ids and titles (`wlfz.w0`..`w2`), with `app_id`, `title`, `floating`, `tiling`, `con_mark`, `shell`, `urgent`, `workspace` criteria; `workspace N output ...`, `workspace N gaps`, `workspace_auto_back_and_forth` |
+| `input` | `input type:touch map_to_output`/`calibration_matrix`, `type:tablet_tool map_to_output`/`map_to_region`/`map_from_region`/`tool_mode`, `type:pointer` accel, scroll factor, natural scroll, left-handed, `type:keyboard` repeat and xkb layout/options, per-device lines for the synth devices |
+| `seats` | `seat seat0 hide_cursor`, `seat * fallback`, grouping, cursor theme size, idle inhibit, shortcuts inhibitor, pointer constraints; a second seat `seat1` with synth devices attached |
+| `outputs` | mode, scale, transform, position, subpixel, scale filter for HEADLESS-1 and for outputs `create_output` makes later (HEADLESS-2, -3), `output *` adaptive sync, `max_render_time`, tearing, bit depth |
+
+A variant is `profile:seed` joined by `+`, e.g.
+`bindings:412+rules:77+outputs:9`; the seed picks which lines and values
+the profile uses. The config is a function of this string alone (for one
+wl-fuzzer revision). Each instance gets 1 to 4 profiles (25/30/25/20 %),
+drawn from the engine's `--rng-seed` with a per-worker rng of its own.
+`gestures` is drawn only where `GESTURE_CONFIG` is added
+(non-fatal UBSan or `WLFZ_SWAY_BINDGESTURE=1`).
+
+- Values are those of real configs and hardware: modes up to 2560x1600 at
+  rates the ctl allowlist has, the synth devices' identifiers, common
+  key combos. Most keys are ones `ctlgen.gen_synth` presses.
+- Every command a binding or rule runs is one the ctl policy allows (no
+  exec, reload, exit, mode). Profiles set disjoint options and repeat no
+  binding of `INPUT_CONFIG`/`GESTURE_CONFIG`, so all combinations are
+  valid. `tests/test_variants.py` checks all three.
+- A finding records its variant (`repro.json`: `variant` and
+  `target_spec.variant`; `run.sh`: `--variant V`; `variant.txt`: the
+  config lines). Every tool takes `--variant V` (`harness/repro.py`,
+  `seeds/tools/validate.py`, `repro_c/verify.py`, `fuzz.py run`), and
+  `fuzz.py minimize`/`triage` read it from `repro.json`. With
+  `--config-variants`, `worker*/variants.log` lists each boot's variant.
+
 ## Builds
 
 `build.sh VARIANT SWAY_SRC` installs to `build/inst-VARIANT/opt/sway`
@@ -286,6 +328,11 @@ shim still receives every callback.
   `xdg_popup_send_popup_done|xdg_popup_grab_end|xdg_pointer_grab_button`,
   type `loop`; `--engine` checks that two programs with that hang make one
   engine hang bucket.
+- `tests/test_variants.py`: config variants without a compositor
+  (determinism, ctl policy, disjoint options, no overwritten bindings).
+- `tests/test_variants_live.py [--build B | --root P]`: each profile and
+  random combinations pass `sway -C` and start with no new error,
+  warning or overwritten-binding line in the `-d` log.
 - `tests/selftest.py ubsan|classify|kinds|seeds|coverage|perf|repro [--build B]`:
   harness checks against real builds.
 - `tests/test_ubsan_live.py CRASHES_DIR`: non-fatal UBSan on the asan build,

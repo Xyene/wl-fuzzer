@@ -1,0 +1,180 @@
+#!/usr/bin/env python3
+"""Config variants (variants.py), without a compositor:
+
+- a variant string always gives the same config, pick() is seeded;
+- every command a binding or for_window rule runs passes the ctl policy
+  (ctl_policy.c's character and word denies, then ctl_allowlist.txt);
+- profiles set disjoint options, so every combination is valid, and no
+  binding repeats one in instance.py's INPUT_CONFIG / GESTURE_CONFIG
+  (sway warns about overwritten bindings);
+- bad variant strings are rejected.
+
+Live checks (sway -C and a real start) are in test_variants_live.py.
+"""
+import os
+import random
+import re
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))
+sys.path.insert(0, REPO)
+
+from targets.sway import variants as V  # noqa: E402
+from targets.sway import instance as I  # noqa: E402
+import targets  # noqa: E402
+
+FAIL = 0
+SEEDS = range(400)      # renders per profile: enough to draw every line
+
+
+def check(name, cond, detail=""):
+    global FAIL
+    print(("ok   " if cond else "FAIL ") + name + ("" if cond else "  " + str(detail)))
+    if not cond:
+        FAIL += 1
+
+
+DENY = ("exec", "exit", "reload", "bind", "include", "swaybg", "swaynag",
+        "for_window", "bar", " bg ", "background", "input ")
+ALLOW = [re.compile("^(%s)$" % p)
+         for p in targets.ctl_policy_regexes(targets.load("sway"))]
+
+
+def policy_ok(cmd):
+    """ctl_policy.c target_ctl_allowed in Python."""
+    if not cmd or len(cmd) > 1024 or any(ord(c) < 0x20 or ord(c) >= 0x7f or c in ";,"
+                                         for c in cmd):
+        return False
+    if any(w in cmd for w in DENY):
+        return False
+    return any(r.match(cmd) for r in ALLOW)
+
+
+BIND = ("bindsym", "bindcode", "bindswitch", "bindgesture")
+CONFLICT_FLAGS = {"--release", "--border", "--whole-window", "--exclude-titlebar",
+                  "--locked", "--inhibited", "--exact"}
+
+
+def split_binding(line):
+    """bind* line -> (key, command); key identifies the binding the way
+    sway's conflict check does (type, device, flags, combo)."""
+    toks = line.split()
+    kind, i, flags, dev = toks[0], 1, [], ""
+    while toks[i].startswith("--"):
+        if toks[i].startswith("--input-device="):
+            dev = toks[i].split("=", 1)[1]
+        elif toks[i] in CONFLICT_FLAGS:
+            flags.append(toks[i])
+        i += 1
+    combo = toks[i]
+    if kind in ("bindsym", "bindcode"):
+        combo = "+".join(sorted(combo.split("+")))
+    return (kind, dev, tuple(sorted(flags)), combo), " ".join(toks[i + 1:])
+
+
+def split_rule(line):
+    """for_window/assign/no_focus [criteria] rest -> (criteria, rest)."""
+    m = re.match(r"^\S+ (\[[^\]]*\])\s*(.*)$", line)
+    return (m.group(1), m.group(2)) if m else (None, None)
+
+
+def option_key(line):
+    t = line.split()
+    if t[0] in BIND:
+        return split_binding(line)[0]
+    if t[0] in ("for_window", "assign", "no_focus"):
+        return ("rule", line)
+    if t[0] == "seat" and t[2] == "attach":
+        return ("seat", t[1], "attach", t[3])
+    if t[0] in ("input", "seat", "output"):
+        return (t[0], t[1], t[2])
+    if t[0] in ("workspace", "gaps"):
+        return tuple(t[:3]) if t[0] == "workspace" else tuple(t[:2])
+    return (t[0],)
+
+
+def lines_of(text):
+    return [ln for ln in text.splitlines() if ln.strip() and not ln.startswith("#")]
+
+
+# ---- determinism -------------------------------------------------------
+v = "rules:5+mouse:3+bindings:9"
+check("canonical_order", V.canonical(v) == "bindings:9+mouse:3+rules:5", V.canonical(v))
+check("render_same", V.render(v) == V.render(V.canonical(v)) == V.render(v))
+check("render_seed_matters", V.render("layout:1") != V.render("layout:2"))
+check("render_default_seed", V.render("layout") == V.render("layout:0"))
+check("render_empty", V.render(None) == "" and V.render("") == "")
+a = [V.pick(random.Random(42), ubsan_halt=False) for _ in range(3)]
+check("pick_seeded", len(set(a)) == 1, a)
+r = random.Random(7)
+picks = [V.pick(r, ubsan_halt=True) for _ in range(2000)]
+check("pick_parses", all(V.canonical(p) == p for p in picks))
+check("pick_sizes_1_to_4", {len(V.parse(p)) for p in picks} == {1, 2, 3, 4})
+check("pick_no_gestures_when_ubsan_fatal",
+      os.environ.get("WLFZ_SWAY_BINDGESTURE") == "1" or
+      not any("gestures" in p for p in picks))
+seen = {n for p in picks for n, _ in V.parse(p)}
+check("pick_all_profiles", seen == set(V.PROFILES) - {"gestures"}, seen)
+r = random.Random(7)
+check("pick_gestures_when_nonfatal",
+      any("gestures" in V.pick(r, ubsan_halt=False) for _ in range(200)))
+
+# ---- bad strings -------------------------------------------------------
+for bad in ("nosuch", "mouse:x", "mouse+mouse:1"):
+    try:
+        V.parse(bad)
+        check("reject %r" % bad, False)
+    except ValueError:
+        check("reject %r" % bad, True)
+
+# ---- every profile line ------------------------------------------------
+per_profile = {}
+for name in V.PROFILES:
+    lines = set()
+    for s in SEEDS:
+        ls = lines_of(V.render("%s:%d" % (name, s)))
+        keys = [option_key(ln) for ln in ls]
+        if len(keys) != len(set(keys)):
+            check("%s:%d no repeated option" % (name, s), False, ls)
+        lines.update(ls)
+    per_profile[name] = lines
+    print("     %-9s %3d distinct lines" % (name, len(lines)))
+
+bad_cmds = []
+ncmds = 0
+for name, lines in per_profile.items():
+    for ln in lines:
+        t = ln.split()[0]
+        if t in BIND:
+            cmd = split_binding(ln)[1]
+        elif t == "for_window":
+            cmd = split_rule(ln)[1]
+        else:
+            continue
+        ncmds += 1
+        if not policy_ok(cmd):
+            bad_cmds.append((name, ln))
+check("commands_pass_ctl_policy (%d)" % ncmds, not bad_cmds, bad_cmds)
+check("rules_parse", all(split_rule(ln)[0] for ln in per_profile["rules"]
+                         if ln.split()[0] in ("for_window", "assign", "no_focus")))
+
+keysets = {n: {option_key(ln) for ln in ls} - {("rule", ln) for ln in ls}
+           for n, ls in per_profile.items()}
+names = list(keysets)
+for i, x in enumerate(names):
+    for y in names[i + 1:]:
+        both = keysets[x] & keysets[y]
+        check("disjoint %s/%s" % (x, y), not both, sorted(both)[:5])
+
+base = I.INPUT_CONFIG + I.GESTURE_CONFIG
+base_binds = {split_binding(ln)[0] for ln in lines_of(base) if ln.split()[0] in BIND}
+mine = {k for ks in keysets.values() for k in ks if k[0] in BIND}
+check("no_base_binding_overwritten", not (mine & base_binds), sorted(mine & base_binds))
+
+# output modes: the real ones the ctl allowlist has
+outs = [ln for ln in per_profile["outputs"] if " mode " in ln]
+check("output_modes_allowed", all(policy_ok(ln) for ln in outs), outs)
+
+print("\nFAILS:", FAIL)
+sys.exit(1 if FAIL else 0)

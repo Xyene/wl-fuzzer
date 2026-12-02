@@ -20,6 +20,7 @@ import struct
 
 from harness import classify
 from harness.instance import Instance
+from targets.sway import variants
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 BUILD_DIR = os.environ.get("WLFZ_SWAY_BUILDS", os.path.join(HERE, "build"))
@@ -137,7 +138,7 @@ class SwayInstance(Instance):
     env_strip = ("SWAYSOCK", "I3SOCK")
 
     def __init__(self, worker_id=0, build="asan", root=None, coverage=True,
-                 uninstrumented_pixman=False, plain_root=None, **kw):
+                 uninstrumented_pixman=False, plain_root=None, variant=None, **kw):
         if root is None:
             if build not in VARIANTS:
                 raise ValueError("unknown build %r" % build)
@@ -146,6 +147,8 @@ class SwayInstance(Instance):
         super().__init__(worker_id=worker_id, root=root, coverage=coverage, **kw)
         self.build = build
         self.synth_input = has_synth_input(root=root)
+        # config profiles appended to the config (variants.py)
+        self.variant = variants.canonical(variant) if variant else None
         # Use the plain build's (same version, no ASan/trace-pc) libpixman:
         # drops ~900 rendering-only edges from the map.
         self.uninstrumented_pixman = uninstrumented_pixman and self.sanitized
@@ -164,6 +167,7 @@ class SwayInstance(Instance):
                 bg = os.environ.get("WLFZ_SWAY_BINDGESTURE")
                 if bg == "1" or (bg != "0" and not self.ubsan_halt):
                     f.write(GESTURE_CONFIG)
+            f.write(variants.render(self.variant))
         env.update({
             "WLR_BACKENDS": "headless",
             "WLR_RENDERER": "pixman",

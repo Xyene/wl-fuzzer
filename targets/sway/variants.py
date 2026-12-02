@@ -1,0 +1,431 @@
+"""Per-instance config variants: realistic sway config fragments appended
+to the base config (instance.py), so that config-dependent code runs.
+
+A variant names one or more profiles, each with a seed that picks the
+profile's values:
+
+    mouse:4021+rules:77+outputs:9
+
+Profiles appear in PROFILES order, joined by "+"; a missing seed means 0.
+The text is a pure function of the variant string (for one wl-fuzzer
+revision), so a crash's recorded variant gives the same config on replay.
+
+Every profile sets its own options, disjoint from the other profiles and
+from the bindings in instance.py, so any combination is valid. Every
+command that a binding or rule runs is one the ctl policy allows
+(ctl_allowlist.txt): no exec, reload, exit or mode changes. Values are
+those of real configs and hardware: outputs up to 2560x1600 with
+refresh rates from the ctl allowlist, the synth devices' identifiers, and
+the app_ids/titles the seeds use (wlfz.w0, "wlfz w1", ...).
+"""
+
+import os
+import random
+
+SYNTH = "0:0:wlfz_synth_"
+PICK_WEIGHTS = ((1, 25), (2, 30), (3, 25), (4, 20))   # profiles per variant
+
+
+def _some(r, items, lo, hi=None):
+    """lo..hi distinct items of `items`, in their original order."""
+    hi = len(items) if hi is None else min(hi, len(items))
+    n = r.randint(min(lo, hi), hi)
+    keep = set(r.sample(range(len(items)), n))
+    return [x for i, x in enumerate(items) if i in keep]
+
+
+def _maybe(r, p, line):
+    return [line] if r.random() < p else []
+
+
+# -- profiles: fn(Random) -> list of config lines --------------------------
+
+def p_bindings(r):
+    """bindsym (keys and mouse buttons, with --release, --locked,
+    --whole-window, --border, --exclude-titlebar, --to-code, --no-repeat,
+    --inhibited, --input-device, Group), bindcode and bindswitch. Most
+    keys are ones ctlgen's synth keyboard presses (META, SHIFT, CTRL, ALT,
+    A, Q, F, X, 1, ENTER, SPACE, ESC, TAB, arrows, F1); a few are the
+    common vim-style ones that only virtual keyboards reach. The combos
+    in instance.py's INPUT_CONFIG are left alone."""
+    keys = [
+        "bindsym Mod4+1 workspace number 1",
+        "bindsym Mod4+Shift+1 move container to workspace number 1",
+        "bindsym Mod4+Control+1 move window to workspace number 2",
+        "bindsym Mod1+1 workspace number 2",
+        "bindsym Mod4+Tab workspace back_and_forth",
+        "bindsym Mod1+Tab focus next",
+        "bindsym Mod1+Shift+Tab focus prev",
+        "bindsym Mod4+Up focus up",
+        "bindsym Mod4+Down focus down",
+        "bindsym Mod4+Right focus right",
+        "bindsym Mod4+Shift+Left move left",
+        "bindsym Mod4+Shift+Up move up 30 px",
+        "bindsym Mod4+Shift+Down move down",
+        "bindsym Mod4+Control+Left workspace prev_on_output",
+        "bindsym Mod4+Control+Right workspace next_on_output",
+        "bindsym Mod4+Control+Shift+Right move workspace to output right",
+        "bindsym Mod4+Mod1+Right focus output right",
+        "bindsym Mod4+a focus parent",
+        "bindsym Mod4+Shift+a focus child",
+        "bindsym Mod4+q kill",
+        "bindsym Mod1+F4 kill",
+        "bindsym Mod4+space focus mode_toggle",
+        "bindsym Mod4+Shift+f fullscreen toggle global",
+        "bindsym Mod4+Shift+x sticky toggle",
+        "bindsym Mod4+Escape scratchpad show",
+        "bindsym Mod4+Shift+Escape move scratchpad",
+        "bindsym Mod4+Control+space move position center",
+        "bindsym Mod4+F1 layout stacking",
+        "bindsym Mod4+Shift+F1 layout tabbed",
+        "bindsym Mod4+Control+F1 layout toggle split",
+        "bindsym Mod1+Return layout toggle all",
+        "bindsym Mod1+Shift+Return splitv",
+        "bindsym Mod4+Control+Return splith",
+        "bindsym Mod1+q border toggle",
+        "bindsym Mod1+Shift+q border pixel 3",
+        "bindsym Mod1+x mark --toggle wlfz_m1",
+        "bindsym Mod1+Shift+x swap container with mark wlfz_m1",
+        "bindsym Mod1+a [con_mark=\"wlfz_m1\"] focus",
+        "bindsym Mod4+Control+Up resize grow height 20 px or 5 ppt",
+        "bindsym Mod4+Control+Down resize shrink height 20 px or 5 ppt",
+        "bindsym Mod4+Mod1+Up gaps inner current plus 5",
+        "bindsym Mod4+Mod1+Down gaps inner current minus 5",
+        "bindsym Mod4+Mod1+Left opacity minus 0.1",
+        "bindsym Mod4+Control+a [app_id=\"wlfz.w1\"] scratchpad show",
+        "bindsym Mod4+h focus left",
+        "bindsym Mod4+j focus down",
+        "bindsym Mod4+l focus right",
+        "bindsym Mod4+Shift+h move left",
+        "bindsym Mod4+2 workspace number 2",
+        "bindsym Mod4+Shift+2 move container to workspace number 2",
+        "bindsym Mod4+minus scratchpad show",
+        "bindsym Mod4+r resize set 640 480",
+    ]
+    flagged = [
+        "bindsym --release Mod4+Shift+q kill",
+        "bindsym --release Mod1+Escape nop wlfz_release_esc",
+        "bindsym --no-repeat Mod4+Shift+Tab workspace prev",
+        "bindsym --locked XF86AudioRaiseVolume nop wlfz_vol_up",
+        "bindsym --locked --release XF86AudioLowerVolume nop wlfz_vol_down",
+        "bindsym --inhibited Mod4+Control+Escape seat seat0 shortcuts_inhibitor deactivate",
+        "bindsym --to-code Mod4+Control+q kill",
+        "bindsym --to-code Mod4+Control+f fullscreen toggle",
+        "bindsym --input-device=%skbd_1 Mod4+Return nop wlfz_kbd2_return" % SYNTH,
+        "bindsym --input-device=%skbd_1 Mod1+f floating toggle" % SYNTH,
+        "bindsym --locked --input-device=%skbd_0 Mod4+Mod1+Escape nop wlfz_locked_dev" % SYNTH,
+        "bindsym Group2+Mod4+a layout tabbed",
+        "bindsym F1 nop wlfz_f1",
+        "bindsym Print nop wlfz_print",
+    ]
+    mouse = [
+        "bindsym button2 kill",
+        "bindsym --border button2 floating toggle",
+        "bindsym --whole-window button8 workspace back_and_forth",
+        "bindsym --whole-window button9 workspace next",
+        "bindsym --whole-window Mod4+button4 workspace prev",
+        "bindsym --whole-window Mod4+button5 workspace next",
+        "bindsym --whole-window Mod4+button6 focus left",
+        "bindsym --whole-window Mod4+button7 focus right",
+        "bindsym --whole-window --exclude-titlebar Mod1+button3 floating toggle",
+        "bindsym --border --exclude-titlebar Mod1+button2 sticky toggle",
+        "bindsym --release button3 nop wlfz_rmb_release",
+        "bindsym --whole-window Shift+button3 nop wlfz_shift_rmb",
+        "bindsym --whole-window --release Control+button2 kill",
+        "bindsym --whole-window BTN_SIDE focus mode_toggle",
+        "bindsym --whole-window Mod4+BTN_EXTRA move scratchpad",
+    ]
+    codes = [
+        "bindcode Mod4+10 workspace number 3",          # 1
+        "bindcode Mod4+Shift+10 move container to workspace number 3",
+        "bindcode Mod4+38 focus parent",                # a
+        "bindcode --release 66 nop wlfz_capslock",      # Caps_Lock
+        "bindcode Mod1+24 kill",                        # q
+        "bindcode --locked 121 nop wlfz_code_mute",     # XF86AudioMute
+        "bindcode --whole-window Mod4+274 floating toggle",  # BTN_MIDDLE
+    ]
+    switches = [
+        "bindswitch lid:toggle nop wlfz_lid_toggle",
+        "bindswitch --locked --reload tablet:on layout tabbed",
+        "bindswitch tablet:off layout default",
+    ]
+    out = (_some(r, keys, 8, 30) + _some(r, flagged, 2, 8) + _some(r, mouse, 2, 8) +
+           _some(r, codes, 1, 4) + _some(r, switches, 1))
+    return out
+
+
+def p_gestures(r):
+    """bindgesture swipe/pinch/hold with finger counts, directions,
+    --exact and --input-device (none of instance.py's GESTURE_CONFIG
+    keys)."""
+    g = [
+        "bindgesture swipe:right workspace prev",
+        "bindgesture swipe:left workspace next",
+        "bindgesture swipe:3:up focus up",
+        "bindgesture swipe:3:down focus down",
+        "bindgesture swipe:4:left move left",
+        "bindgesture swipe:4:right move right",
+        "bindgesture swipe:4:down scratchpad show",
+        "bindgesture swipe:5:up+right fullscreen toggle",
+        "bindgesture --exact swipe:3:up+left move workspace to output left",
+        "bindgesture pinch:inward+up move up",
+        "bindgesture pinch:inward+down move down",
+        "bindgesture pinch:outward fullscreen toggle",
+        "bindgesture pinch:4:inward floating toggle",
+        "bindgesture pinch:2:clockwise layout toggle split",
+        "bindgesture --exact pinch:2:inward+counterclockwise layout tabbed",
+        "bindgesture pinch:3:outward+up+right resize grow width 50 px",
+        "bindgesture hold nop wlfz_hold_any",
+        "bindgesture hold:1 focus mode_toggle",
+        "bindgesture hold:4 sticky toggle",
+        "bindgesture --input-device=%sptr_1 swipe:3:right workspace next_on_output" % SYNTH,
+        "bindgesture --input-device=%sptr_0 hold:2 nop wlfz_hold2_ptr0" % SYNTH,
+    ]
+    return _some(r, g, 4)
+
+
+def p_mouse(r):
+    """Mouse and focus behaviour."""
+    fm = r.choice(["Mod4 normal"] * 4 + ["Mod4 inverse"] * 2 + ["Mod1 normal", "Mod1 inverse",
+                                                                 "none"])
+    lines = ["floating_modifier " + fm,
+             "focus_follows_mouse " + r.choice(["yes", "yes", "no", "always"]),
+             "mouse_warping " + r.choice(["output", "container", "container", "none"]),
+             "focus_wrapping " + r.choice(["yes", "no", "force", "workspace"]),
+             "focus_on_window_activation " + r.choice(["smart", "urgent", "focus", "none"]),
+             "tiling_drag " + r.choice(["enable", "enable", "enable", "disable"]),
+             "tiling_drag_threshold " + r.choice(["0", "5", "9", "20", "50"])]
+    return [lines[0]] + _some(r, lines[1:], 3)
+
+
+def p_layout(r):
+    """Layout defaults, gaps, borders and title bars."""
+    border = lambda: r.choice(["none", "normal", "normal 1", "normal 3", "pixel 1",
+                               "pixel 2", "pixel 5"])  # noqa: E731
+    lines = [
+        "workspace_layout " + r.choice(["default", "default", "stacking", "tabbed"]),
+        "default_orientation " + r.choice(["horizontal", "vertical", "auto"]),
+        "smart_gaps " + r.choice(["on", "off", "inverse_outer"]),
+        "gaps inner %d" % r.choice([0, 4, 5, 8, 10, 20]),
+        "gaps outer %d" % r.choice([-4, 0, 2, 5, 10]),
+        "gaps %s %d" % (r.choice(["horizontal", "vertical", "top", "bottom", "left", "right"]),
+                        r.choice([0, 5, 15, 30])),
+        "smart_borders " + r.choice(["on", "off", "no_gaps"]),
+        "hide_edge_borders %s%s" % (r.choice(["", "--i3 "]),
+                                    r.choice(["none", "vertical", "horizontal", "both",
+                                              "smart", "smart_no_gaps"])),
+        "default_border " + border(),
+        "default_floating_border " + border(),
+        "titlebar_padding %s" % r.choice(["5 1", "1", "10 4", "2 2"]),
+        "titlebar_border_thickness %d" % r.choice([0, 1, 2]),
+        "title_align " + r.choice(["left", "center", "right"]),
+        "popup_during_fullscreen " + r.choice(["smart", "ignore", "leave_fullscreen"]),
+        "show_marks " + r.choice(["yes", "no"]),
+        "font pango:%s" % r.choice(["monospace 10", "sans 8", "DejaVu Sans Mono 12",
+                                    "serif bold 14"]),
+        "floating_minimum_size %s" % r.choice(["75 x 50", "200 x 150"]),
+        "floating_maximum_size %s" % r.choice(["1024 x 768", "0 x 0", "-1 x -1"]),
+        "force_display_urgency_hint %d ms" % r.choice([0, 500, 1000]),
+        "client.focused #4c7899 #285577 #ffffff #2e9ef4 #285577",
+        "client.focused_inactive #333333 #5f676a #ffffff #484e50 #5f676a",
+        "client.unfocused #333333 #222222 #888888 #292d2e #222222",
+        "client.urgent #2f343a #900000 #ffffff #900000 #900000",
+        "client.focused_tab_title #333333 #5f676a #ffffff",
+    ]
+    return _some(r, lines, 5)
+
+
+def p_rules(r):
+    """for_window, assign and no_focus rules on the seeds' app_ids and
+    titles (wlfz.w0 .. wlfz.w2, "wlfz w0" ..), workspace-to-output
+    assignments and workspace_auto_back_and_forth. The rules that move or
+    float windows target w1/w2 only, so that most seeds' main window
+    (w0) stays where they expect it."""
+    rules = [
+        'for_window [app_id="wlfz.w1"] floating enable',
+        'for_window [app_id="wlfz.w2"] move container to workspace number 2',
+        'for_window [app_id="wlfz.w2"] mark --add wlfz_w2',
+        'for_window [title="w1$"] border pixel 1',
+        'for_window [app_id=".*"] border pixel 2',
+        'for_window [app_id="^wlfz"] title_format %title (%app_id)',
+        'for_window [floating] border normal 2',
+        'for_window [floating] move position center',
+        'for_window [floating app_id="wlfz.w1"] resize set 400 300',
+        'for_window [tiling] inhibit_idle focus',
+        'for_window [con_mark="wlfz_m1"] opacity 0.8',
+        'for_window [shell="xdg_shell" title="wlfz w2"] sticky enable',
+        'for_window [app_id="wlfz.w1" title="wlfz w1"] mark --add wlfz_m1',
+        'for_window [urgent="latest"] focus',
+        'for_window [workspace="2"] layout tabbed',
+        'for_window [title="(?i)WLFZ W2"] move scratchpad',
+        'for_window [app_id="wlfz.renamed"] fullscreen enable',
+        'assign [app_id="wlfz.w2"] workspace 3',
+        'assign [title="wlfz w1"] number 4',
+        'assign [app_id="wlfz.b"] output HEADLESS-2',
+        'assign [app_id="wlfz.a"] workspace 2',
+        'no_focus [app_id="wlfz.w1"]',
+        'no_focus [title="wlfz w2"]',
+        "workspace 1 output HEADLESS-1",
+        "workspace 2 output HEADLESS-2 HEADLESS-1",
+        "workspace 3 output HEADLESS-3",
+        "workspace 2 gaps inner 12",
+        "workspace 3 gaps outer 6",
+        "workspace_auto_back_and_forth yes",
+    ]
+    return _some(r, rules, 4, 14)
+
+
+def p_input(r):
+    """input config for the synth devices' types and identifiers:
+    touchscreen and tablet mapping, pointer acceleration and scrolling,
+    keyboard layout and repeat. Touchpad lines are typical of real
+    configs (they apply to libinput devices only)."""
+    out = r.choice(["HEADLESS-1", "HEADLESS-1", "HEADLESS-2"])
+    tablet = r.choice(["map_to_output " + out,
+                       "map_to_region %s" % r.choice(["0 0 1280 800", "640 0 640 400",
+                                                      "0 0 1920 1080"])])
+    lines = [
+        "input type:touch map_to_output " + out,
+        "input type:touch calibration_matrix %s" % r.choice(
+            ["0 -1 1 1 0 0", "-1 0 1 0 -1 1", "1 0 0 0 1 0"]),
+        "input type:tablet_tool " + tablet,
+        "input type:tablet_tool map_from_region %s" % r.choice(
+            ["0.0x0.0 0.5x0.5", "0.1x0.1 0.9x0.9"]),
+        "input type:tablet_tool tool_mode %s %s" % (r.choice(["*", "pen", "eraser", "pencil"]),
+                                                    r.choice(["absolute", "relative"])),
+        "input type:pointer accel_profile " + r.choice(["flat", "adaptive"]),
+        "input type:pointer pointer_accel %s" % r.choice(["-0.5", "0", "0.3", "1"]),
+        "input type:pointer scroll_factor %s" % r.choice(["0.5", "1", "1.5", "2", "3"]),
+        "input type:pointer natural_scroll " + r.choice(["enabled", "disabled"]),
+        "input type:pointer left_handed " + r.choice(["enabled", "disabled"]),
+        "input type:pointer middle_emulation enabled",
+        "input type:touchpad tap enabled",
+        "input type:touchpad natural_scroll enabled",
+        "input type:touchpad dwt enabled",
+        "input type:touchpad click_method clickfinger",
+        "input type:keyboard repeat_delay %d" % r.choice([200, 250, 300, 600]),
+        "input type:keyboard repeat_rate %d" % r.choice([25, 40, 50]),
+        "input type:keyboard xkb_layout %s" % r.choice(["us", "us,de", "us,ru", "gb"]),
+        "input type:keyboard xkb_options %s" % r.choice(
+            ["caps:escape", "grp:alt_shift_toggle", "ctrl:nocaps", "compose:ralt"]),
+        "input type:keyboard xkb_numlock enabled",
+        "input %sptr_1 left_handed enabled" % SYNTH,
+        "input %sptr_1 map_to_output %s" % (SYNTH, out),
+        "input %stouch_1 map_to_output HEADLESS-2" % SYNTH,
+        "input %skbd_1 xkb_layout de" % SYNTH,
+    ]
+    return _some(r, lines, 4, 14)
+
+
+def p_seats(r):
+    """Seat config: cursor hiding, fallback, grouping, idle sources, and
+    a second seat with synth devices attached."""
+    seat1 = _some(r, ["kbd_1", "ptr_1", "touch_1", "tablet_0", "pad_0"], 1, 3)
+    lines = ["seat seat0 hide_cursor " + r.choice(["1000", "3000", "when-typing enable"]),
+             "seat * fallback true",
+             "seat seat0 keyboard_grouping " + r.choice(["none", "smart"]),
+             "seat seat0 xcursor_theme default %d" % r.choice([24, 32, 48]),
+             "seat seat0 idle_inhibit keyboard pointer",
+             "seat * shortcuts_inhibitor " + r.choice(["enable", "disable"]),
+             "seat seat0 pointer_constraint " + r.choice(["enable", "disable"])]
+    out = _some(r, lines, 2)
+    if r.random() < 0.8:
+        out += ["seat seat1 attach %s%s" % (SYNTH, d) for d in seat1]
+        out += _maybe(r, 0.5, "seat seat1 fallback false")
+        out += _maybe(r, 0.5, "seat seat1 hide_cursor %d" % r.choice([500, 2000]))
+    return out
+
+
+# real modes (ctl allowlist) up to 2560x1600, each with a rate its panel offers
+MODES = ["1280x800@60Hz", "1366x768@60Hz", "1920x1080@60Hz", "1920x1080@144Hz",
+         "1920x1200@60Hz", "2560x1440@165Hz", "2560x1600@120Hz", "1280x720@59.940Hz",
+         "1024x768@75Hz", "800x1280@60Hz"]
+
+
+def p_outputs(r):
+    """Output modes, scale, transform and position for HEADLESS-1 and for
+    outputs made later by create_output, plus output * settings."""
+    lines = [
+        "output HEADLESS-1 mode " + r.choice(MODES),
+        "output HEADLESS-1 scale %s" % r.choice(["1", "1.25", "1.5", "2"]),
+        "output HEADLESS-1 transform %s" % r.choice(["normal", "90", "180", "270",
+                                                     "flipped-90"]),
+        "output HEADLESS-1 position 0 0",
+        "output HEADLESS-1 scale_filter " + r.choice(["linear", "nearest", "smart"]),
+        "output HEADLESS-1 subpixel " + r.choice(["rgb", "bgr", "none"]),
+        "output HEADLESS-2 mode " + r.choice(MODES),
+        "output HEADLESS-2 position %s" % r.choice(["1920 0", "-1280 0", "0 1080", "2560 200"]),
+        "output HEADLESS-2 scale %s" % r.choice(["1", "1.5", "2"]),
+        "output HEADLESS-3 transform 90",
+        "output HEADLESS-3 disable",
+        "output * adaptive_sync " + r.choice(["on", "off"]),
+        "output * max_render_time %s" % r.choice(["off", "1", "4", "8"]),
+        "output * allow_tearing " + r.choice(["yes", "no"]),
+        "output * render_bit_depth " + r.choice(["8", "10"]),
+    ]
+    return _some(r, lines, 3, 10)
+
+
+PROFILES = {
+    "bindings": p_bindings,
+    "gestures": p_gestures,
+    "mouse": p_mouse,
+    "layout": p_layout,
+    "rules": p_rules,
+    "input": p_input,
+    "seats": p_seats,
+    "outputs": p_outputs,
+}
+
+
+def parse(variant):
+    """'a:1+b' -> [("a", 1), ("b", 0)] in PROFILES order; ValueError on an
+    unknown profile, a bad seed or a repeated profile."""
+    out = {}
+    for part in (variant or "").split("+"):
+        part = part.strip()
+        if not part:
+            continue
+        name, _, seed = part.partition(":")
+        if name not in PROFILES:
+            raise ValueError("unknown sway config profile %r (have: %s)"
+                             % (name, ", ".join(PROFILES)))
+        if name in out:
+            raise ValueError("profile %r given twice in %r" % (name, variant))
+        try:
+            out[name] = int(seed) if seed else 0
+        except ValueError:
+            raise ValueError("bad seed %r for profile %r" % (seed, name))
+    return [(n, out[n]) for n in PROFILES if n in out]
+
+
+def canonical(variant):
+    return "+".join("%s:%d" % ps for ps in parse(variant))
+
+
+def render(variant):
+    """Config text for a variant ("" for None/empty)."""
+    parts = parse(variant)
+    if not parts:
+        return ""
+    text = ["# wlfz config variant %s" % canonical(variant)]
+    for name, seed in parts:
+        r = random.Random("%s:%d" % (name, seed))
+        text.append("# profile %s:%d" % (name, seed))
+        text.extend(PROFILES[name](r))
+    return "\n".join(text) + "\n"
+
+
+def gestures_allowed(ubsan_halt):
+    """The same gate as instance.py's GESTURE_CONFIG: bindgesture makes
+    sway run gesture_to_string, a UBSan report on unfixed sway."""
+    bg = os.environ.get("WLFZ_SWAY_BINDGESTURE")
+    return bg == "1" or (bg != "0" and not ubsan_halt)
+
+
+def pick(rng, ubsan_halt=True):
+    """A random variant: 1-4 distinct profiles, each with a seed."""
+    names = [n for n in PROFILES if n != "gestures" or gestures_allowed(ubsan_halt)]
+    k = rng.choices([k for k, _ in PICK_WEIGHTS], weights=[w for _, w in PICK_WEIGHTS])[0]
+    chosen = set(rng.sample(names, min(k, len(names))))
+    return "+".join("%s:%d" % (n, rng.randrange(10000)) for n in PROFILES if n in chosen)
