@@ -21,7 +21,8 @@ import json
 import os
 import re
 
-_SERVER_NAME_RE = re.compile(r"^(?P<iface>[A-Za-z_][A-Za-z0-9_]*?)_(?P<k>\d+)$")
+# IFACE_K, or the per-client alias cN_IFACE_K
+_SERVER_NAME_RE = re.compile(r"^(?:c[0-3]_)?(?P<iface>[A-Za-z_][A-Za-z0-9_]*?)_(?P<k>\d+)$")
 
 
 def op_keys(prog, model):

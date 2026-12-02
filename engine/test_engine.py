@@ -66,6 +66,21 @@ l = Program.parse("req surf.commit\n").lines[0]
 rl = rename_line(l, {"surf": "xyz"})
 check("rename", rl.fields[0] == "xyz.commit")
 
+# server-created names: the client defines IFACE_K and the per-client alias
+# cN_IFACE_K, so pruning keeps their ops and reqstats knows their interface
+from mutate import prune_dangling
+from reqstats import op_keys
+prog = Program.parse(
+    "connect c0\n"
+    "req wl_surface_1.commit\n"
+    "req c0_wl_surface_0.commit\n"
+    "req nosuch_0.commit\n")
+check("prune_server_names", prune_dangling(prog, MODEL) == 1 and
+      [l.fields[0] for l in prog.lines if l.kind == "req"] ==
+      ["wl_surface_1.commit", "c0_wl_surface_0.commit"])
+check("reqstats_server_names", [k for _, k in op_keys(prog, MODEL) if k] ==
+      ["wl_surface.commit", "wl_surface.commit"])
+
 # ---- mutators: never crash, parseable output, type-correctness-ish ----
 rng = random.Random(42)
 # a made-up target's ctl commands; only the allowed ones may be inserted

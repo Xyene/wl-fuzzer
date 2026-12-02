@@ -708,7 +708,8 @@ class Mutator:
         return prog
 
 
-_SERVER_NAME_RE = re.compile(r"^(.*)_(\d+)$")
+# IFACE_K, or the per-client alias cN_IFACE_K
+_SERVER_NAME_RE = re.compile(r"^(?:c[0-3]_)?(.*)_(\d+)$")
 
 
 def names_used_strict(line):
