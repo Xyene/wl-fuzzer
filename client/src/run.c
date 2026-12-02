@@ -18,6 +18,7 @@
 #include <xkbcommon/xkbcommon.h>
 #include "target.h"
 #include "wlfz.h"
+#include "x11.h"
 
 extern const struct wl_interface wlfz_wl_callback_interface;
 extern const struct wl_interface wlfz_wl_registry_interface;
@@ -1841,6 +1842,29 @@ static int op_ctl(struct ctx *x, const struct op *op)
 	return 1;
 }
 
+static int op_x11(struct ctx *x, const struct op *op)
+{
+	const char *why = NULL;
+	int64_t end = now_ms() + ROUNDTRIP_TIMEOUT_MS;
+	if (end > x->deadline)
+		end = x->deadline;
+	switch (x11_exec((const char *)op->bytes, op->nbytes, end, &why)) {
+	case X11_OK:
+		return 0;
+	case X11_SKIPPED:
+		add_skip(x, why ? why : "x11_error");
+		return 1;
+	case X11_TIMEOUT:
+		if (now_ms() >= x->deadline) {
+			x->timed_out = true;
+			return 2;
+		}
+		add_skip(x, "x11_timeout");
+		return 1;
+	}
+	return 1;
+}
+
 static int op_wait(struct ctx *x, const struct op *op)
 {
 	int64_t rem = x->deadline - now_ms();
@@ -1855,6 +1879,7 @@ static int op_wait(struct ctx *x, const struct op *op)
 
 static const char *op_names[] = {
 	"connect", "disconnect", "bind", "req", "rawreq", "raw", "roundtrip", "dispatch", "ctl", "wait",
+	"x11",
 };
 
 /* ---- program driver ---- */
@@ -1915,6 +1940,12 @@ static void write_result(struct ctx *x, const struct program *p, FILE *out)
 		}
 	jb_raw(&b, "], \"target\": ");
 	jb_cstr(&b, target_name);
+	if (x11_used()) {
+		static char xj[32768];
+		x11_result_json(xj, sizeof xj);
+		jb_raw(&b, ", \"x11\": ");
+		jb_raw(&b, xj);
+	}
 	jb_raw(&b, "}\n");
 	if (out) {
 		fputs(b.s, out);
@@ -1940,6 +1971,7 @@ int run_program(const struct program *p, const struct run_opts *ro)
 	jb_init(&x->cdead);
 	jb_init(&x->ctlfail);
 	target_program_begin();
+	x11_program_begin();
 
 	/* async-signal-safe fallback if something blocks unexpectedly */
 	{
@@ -1981,6 +2013,7 @@ int run_program(const struct program *p, const struct run_opts *ro)
 		case OP_DISPATCH: r = op_dispatch(x, op); break;
 		case OP_CTL: r = op_ctl(x, op); break;
 		case OP_WAIT: r = op_wait(x, op); break;
+		case OP_X11: r = op_x11(x, op); break;
 		}
 		if (r != 1 && !x->connect_failed)
 			x->ops_executed++;
@@ -2008,6 +2041,8 @@ int run_program(const struct program *p, const struct run_opts *ro)
 	 * fresh connection still gets a sync reply, report timeout but exit 0 */
 	if (x->timed_out && compositor_alive(x, 1000, false) == 1)
 		x->responsive = true;
+	/* X connections: a bounded final sync, then hang up */
+	x11_program_end(now_ms() + (x->timed_out ? 100 : 500));
 	for (int ci = 0; ci < MAX_CLIENTS; ci++)
 		teardown_client(x, ci);
 	alarm(0);

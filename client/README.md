@@ -92,6 +92,7 @@ Additions (all backwards compatible):
 
 ```
 make -C client TARGET=sway        # build/wlfz-client (-O2 -g -Wall), sway target
+                                  # X11=1 (default if pkg-config finds xcb): x11 ops
 make -C client TARGET=sway asan   # build/wlfz-client-asan (ASan+UBSan, -O1)
 make -C client                    # TARGET=none: ctl ops are skipped
 harness/launch.py --target sway --build plain -- bash client/test.sh [--asan]
@@ -182,6 +183,59 @@ protocol sources ahead of the target's and the system's.
   reproducers can inline it). The transport gets a deadline of 2 s, or the
   end of the program budget.
 
+## X11 ops
+
+`x11 SUBCOMMAND ARGS...` makes the client an X11 client (libxcb) of the
+X server in `$WLFZ_DISPLAY` (never `$DISPLAY`, so that a program can not
+open windows on the desktop of whoever runs it), to fuzz the window
+manager a compositor runs for Xwayland (wlroots' XWM in sway). All of it
+is in `src/x11.c` (libc + libxcb only, inlined into C reproducers).
+
+```
+x11 connect X                     X = x0..x3; waits up to 1 s for a WM (WM_S0 owner)
+x11 disconnect X
+x11 sync X                        X round trip, wl_display.sync on a fresh Wayland
+                                  connection, X round trip; then records events
+x11 create X W PARENT X Y WIDTH HEIGHT [bw=N] [or] [io]
+                                  PARENT root|WINDOW; or = override-redirect,
+                                  io = InputOnly; a background pixel, and the
+                                  StructureNotify/PropertyChange/FocusChange mask
+x11 map W | unmap W | destroy W | focus W
+x11 configure W [x=N] [y=N] [w=N] [h=N] [bw=N] [stack=above|below|topif|bottomif|opposite] [sibling=W2]
+x11 reparent W PARENT X Y
+x11 prop W ATOM TYPE FORMAT [mode=replace|prepend|append] VALUE...
+                                  FORMAT 8: s:"bytes" (C escapes) or bytes as numbers;
+                                  16/32: numbers, a:ATOM, w:WINDOW (root, none, a name
+                                  or a number)
+x11 delprop W ATOM
+x11 msg X WINDOW TYPE [to=root|W] [mask=redirect|notify|none] [fmt=8|16|32] VALUE...
+                                  ClientMessage about WINDOW, by default to the root
+                                  with SubstructureRedirect|SubstructureNotify (EWMH)
+x11 selown X SELECTION W|none     SetSelectionOwner
+x11 convsel W SELECTION TARGET PROPERTY
+x11 getprop W ATOM                read a property into the result (x11.read)
+x11 getgeom W                     read the geometry into the result (x11.read)
+```
+
+Window ops use the connection that created the window. A destroyed
+window's name still resolves to its old XID. Atoms are interned by name.
+Requests are not checked: X errors (BadWindow, BadValue, ...) come back
+asynchronously and are counted. Events are only read by `sync` (and the
+implicit sync at the end of the program, after which the connections are
+closed), so the counts are deterministic.
+
+The result line gets an `"x11"` object when the program used x11 ops:
+`errors` (count), `events` (counts by name; `Error:BadWindow`,
+`ClientMessage:WM_PROTOCOLS:WM_DELETE_WINDOW`, ...), `connected`, `dead`
+(connections the server closed, e.g. a WM's `XKillClient`), `read`
+(`getprop`/`getgeom` values by `WINDOW.ATOM` / `WINDOW.geometry`, `.2`,
+`.3` for later reads) and `no_wm` (connections that saw no WM). Skip
+reasons: `x11_unsupported` (client built with `X11=0`), `x11_no_display`,
+`x11_connect_failed`, `x11_already_connected`, `x11_no_conn`,
+`x11_conn_dead`, `x11_unknown_name`, `x11_name_taken`, `x11_syntax`,
+`x11_limit` (4 connections, 256 windows, 64 KiB per property),
+`x11_x_error` (an atom could not be interned), `x11_timeout`.
+
 ## Exit codes / skip reasons
 
 - **Exit codes**:
@@ -202,7 +256,8 @@ protocol sources ahead of the target's and the system's.
   - fds: `closed_fd`, `fd_error`, `no_keymap`;
   - roundtrip: `rt_timeout`;
   - ctl: `ctl_denied` (policy), `ctl_timeout`, `ctl_error`, and reasons
-    a target adds (`ctl_unsupported` for the none target).
+    a target adds (`ctl_unsupported` for the none target);
+  - x11: `x11_*`, see "X11 ops".
 
 ## Examples (examples/*.wlfz, all checked by test.sh)
 

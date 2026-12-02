@@ -525,6 +525,24 @@ static int parse_op(struct pstate *ps, struct op *op, char **t, int n)
 		op->nbytes = l;
 		return 0;
 	}
+	if (!strcmp(k, "x11")) {
+		/* the sub-command is interpreted by x11.c: keep its tokens */
+		op->kind = OP_X11;
+		if (n < 2)
+			return perr(ps, "x11 SUBCOMMAND ARGS...");
+		size_t l = 0;
+		for (int i = 1; i < n; i++)
+			l += strlen(t[i]) + 1;
+		char *s = xcalloc(l + 1, 1);
+		for (int i = 1; i < n; i++) {
+			strcat(s, t[i]);
+			if (i + 1 < n)
+				strcat(s, " ");
+		}
+		op->bytes = (uint8_t *)s;
+		op->nbytes = strlen(s);
+		return 0;
+	}
 	if (!strcmp(k, "wait")) {
 		op->kind = OP_WAIT;
 		int64_t ms;

@@ -25,7 +25,7 @@ enum exit_code {
 
 enum op_kind {
 	OP_CONNECT, OP_DISCONNECT, OP_BIND, OP_REQ, OP_RAWREQ, OP_RAW,
-	OP_ROUNDTRIP, OP_DISPATCH, OP_CTL, OP_WAIT,
+	OP_ROUNDTRIP, OP_DISPATCH, OP_CTL, OP_WAIT, OP_X11,
 };
 
 /* token prefix */
@@ -78,7 +78,7 @@ struct op {
 	uint32_t opcode;        /* rawreq */
 	struct arg *args;
 	int nargs;
-	uint8_t *bytes;         /* raw hex / ctl command */
+	uint8_t *bytes;         /* raw hex / ctl command / x11 sub-command */
 	size_t nbytes;
 	int ms;                 /* wait */
 };
