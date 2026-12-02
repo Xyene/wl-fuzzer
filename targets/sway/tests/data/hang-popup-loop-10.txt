@@ -1,0 +1,360 @@
+0x00007fee78d87be7 in wl_argument_from_va_list (signature=<optimized out>, args=<optimized out>, count=<optimized out>, ap=0x7fee73ce2c20) at ../sway-src/subprojects/wayland/src/connection.c:705
+705		for (i = 0; i < count; i++) {
+@@wlfz-hang-sample 0
+
+Thread 3 (Thread 0x7fee72fff6c0 (LWP 991417) "sway"):
+#0  0x00007fee79dea5bf in __sanitizer::internal_usleep (useconds=...) at ../../../../src/libsanitizer/sanitizer_common/sanitizer_linux.cpp:519
+#1  0x00007fee79de2bca in __sanitizer::BackgroundThread (arg=...) at ../../../../src/libsanitizer/sanitizer_common/sanitizer_common_libcdep.cpp:37
+#2  0x00007fee76a5d8bb in ??? () at /lib/x86_64-linux-gnu/libc.so.6
+#3  0x00007fee76adb5b0 in clone () at /lib/x86_64-linux-gnu/libc.so.6
+
+Thread 2 (Thread 0x7fee727fe6c0 (LWP 991427) "[pango] fontcon"):
+#0  0x00007fee76ad96b9 in syscall () at /lib/x86_64-linux-gnu/libc.so.6
+#1  0x00007fee77310484 in g_cond_wait () at /lib/x86_64-linux-gnu/libglib-2.0.so.0
+#2  0x00007fee772a677b in ??? () at /lib/x86_64-linux-gnu/libglib-2.0.so.0
+#3  0x00007fee772a6c2b in g_async_queue_pop () at /lib/x86_64-linux-gnu/libglib-2.0.so.0
+#4  0x00007fee760862a7 in ??? () at /lib/x86_64-linux-gnu/libpangoft2-1.0.so.0
+#5  0x00007fee77310b83 in ??? () at /lib/x86_64-linux-gnu/libglib-2.0.so.0
+#6  0x00007fee79d351d6 in asan_thread_start (arg=...) at ../../../../src/libsanitizer/asan/asan_interceptors.cpp:234
+#7  0x00007fee76a5d8bb in ??? () at /lib/x86_64-linux-gnu/libc.so.6
+#8  0x00007fee76adb5b0 in clone () at /lib/x86_64-linux-gnu/libc.so.6
+
+Thread 1 (Thread 0x7fee75a67b80 (LWP 991413) "sway"):
+#0  0x00007fee78d87be7 in wl_argument_from_va_list (signature=..., args=..., count=..., ap=...) at ../sway-src/subprojects/wayland/src/connection.c:705
+#1  0x00007fee78d67315 in wl_resource_post_event (resource=..., opcode=...) at ../sway-src/subprojects/wayland/src/wayland-server.c:275
+#2  0x00007fee78326ff7 in xdg_popup_send_popup_done (resource_=...) at subprojects/wlroots/protocol/xdg-shell-protocol.h:2373
+#3  xdg_popup_grab_end (popup_grab=...) at ../sway-src/subprojects/wlroots/types/xdg_shell/wlr_xdg_popup.c:44
+#4  0x00007fee78327cd2 in xdg_pointer_grab_button (time=..., button=..., state=..., grab=...) at ../sway-src/subprojects/wlroots/types/xdg_shell/wlr_xdg_popup.c:78
+#5  xdg_pointer_grab_button (grab=..., time=..., button=..., state=...) at ../sway-src/subprojects/wlroots/types/xdg_shell/wlr_xdg_popup.c:71
+#6  0x00007fee783044b2 in wlr_seat_pointer_notify_button (wlr_seat=..., time=..., button=..., state=...) at ../sway-src/subprojects/wlroots/types/seat/wlr_seat_pointer.c:513
+#7  0x00005619a23af887 in seat_pointer_notify_button (seat=..., time_msec=..., button=..., state=...) at ../sway-src/sway/input/seat.c:1533
+#8  0x00005619a23c371d in handle_button (seat=..., time_msec=..., device=..., button=..., state=...) at ../sway-src/sway/input/seatop_down.c:151
+#9  0x00005619a23b0260 in seatop_button (seat=..., time_msec=..., device=..., button=..., state=...) at ../sway-src/sway/input/seat.c:1571
+#10 0x00007fee78d6d71b in wl_signal_emit_mutable (signal=..., data=...) at ../sway-src/subprojects/wayland/src/wayland-server.c:2576
+#11 0x00007fee78d6d71b in wl_signal_emit_mutable (signal=..., data=...) at ../sway-src/subprojects/wayland/src/wayland-server.c:2576
+#12 0x00007fee783e1278 in wlr_pointer_notify_button (pointer=..., event=...) at ../sway-src/subprojects/wlroots/types/wlr_pointer.c:81
+#13 0x00007fee783e15f4 in wlr_pointer_finish (pointer=...) at ../sway-src/subprojects/wlroots/types/wlr_pointer.c:49
+#14 0x00007fee7840b05c in virtual_pointer_destroy_resource (resource=...) at ../sway-src/subprojects/wlroots/types/wlr_virtual_pointer_v1.c:197
+#15 0x00007fee78d6fb17 in remove_and_destroy_resource (element=..., data=..., flags=...) at ../sway-src/subprojects/wayland/src/wayland-server.c:811
+#16 0x00007fee78d91f30 in for_each_helper (entries=..., func=..., data=...) at ../sway-src/subprojects/wayland/src/wayland-util.c:435
+#17 0x00007fee78d93501 in wl_map_for_each (map=..., func=..., data=...) at ../sway-src/subprojects/wayland/src/wayland-util.c:449
+#18 0x00007fee78d70192 in wl_client_destroy (client=...) at ../sway-src/subprojects/wayland/src/wayland-server.c:1029
+#19 0x00007fee78d714f8 in destroy_client_with_error (client=..., reason=...) at ../sway-src/subprojects/wayland/src/wayland-server.c:362
+#20 wl_client_connection_data (fd=..., mask=..., data=...) at ../sway-src/subprojects/wayland/src/wayland-server.c:514
+#21 0x00007fee78d7d75f in wl_event_loop_dispatch (loop=..., timeout=...) at ../sway-src/subprojects/wayland/src/event-loop.c:1059
+#22 0x00007fee78d709cc in wl_display_run (display=...) at ../sway-src/subprojects/wayland/src/wayland-server.c:1741
+#23 0x00005619a2338300 in server_run (server=...) at ../sway-src/sway/server.c:828
+#24 0x00005619a22f0a37 in main (argc=..., argv=...) at ../sway-src/sway/main.c:395
+[Inferior 1 (process 991413) detached]
+0x00007fee79cd44d5 in __sanitizer_cov_trace_pc () at cov_shim.c:140
+140	}
+@@wlfz-hang-sample 1
+
+
+
+Thread 1 (Thread 0x7fee75a67b80 (LWP 991413) "sway"):
+#0  0x00007fee79cd44d5 in __sanitizer_cov_trace_pc () at cov_shim.c:140
+#1  0x00007fee78d87bd8 in wl_argument_from_va_list (signature=..., args=..., count=..., ap=...) at ../sway-src/subprojects/wayland/src/connection.c:705
+#2  0x00007fee78d67315 in wl_resource_post_event (resource=..., opcode=...) at ../sway-src/subprojects/wayland/src/wayland-server.c:275
+#3  0x00007fee78326ff7 in xdg_popup_send_popup_done (resource_=...) at subprojects/wlroots/protocol/xdg-shell-protocol.h:2373
+#4  xdg_popup_grab_end (popup_grab=...) at ../sway-src/subprojects/wlroots/types/xdg_shell/wlr_xdg_popup.c:44
+#5  0x00007fee78327cd2 in xdg_pointer_grab_button (time=..., button=..., state=..., grab=...) at ../sway-src/subprojects/wlroots/types/xdg_shell/wlr_xdg_popup.c:78
+#6  xdg_pointer_grab_button (grab=..., time=..., button=..., state=...) at ../sway-src/subprojects/wlroots/types/xdg_shell/wlr_xdg_popup.c:71
+#7  0x00007fee783044b2 in wlr_seat_pointer_notify_button (wlr_seat=..., time=..., button=..., state=...) at ../sway-src/subprojects/wlroots/types/seat/wlr_seat_pointer.c:513
+#8  0x00005619a23af887 in seat_pointer_notify_button (seat=..., time_msec=..., button=..., state=...) at ../sway-src/sway/input/seat.c:1533
+#9  0x00005619a23c371d in handle_button (seat=..., time_msec=..., device=..., button=..., state=...) at ../sway-src/sway/input/seatop_down.c:151
+#10 0x00005619a23b0260 in seatop_button (seat=..., time_msec=..., device=..., button=..., state=...) at ../sway-src/sway/input/seat.c:1571
+#11 0x00007fee78d6d71b in wl_signal_emit_mutable (signal=..., data=...) at ../sway-src/subprojects/wayland/src/wayland-server.c:2576
+#12 0x00007fee78d6d71b in wl_signal_emit_mutable (signal=..., data=...) at ../sway-src/subprojects/wayland/src/wayland-server.c:2576
+#13 0x00007fee783e1278 in wlr_pointer_notify_button (pointer=..., event=...) at ../sway-src/subprojects/wlroots/types/wlr_pointer.c:81
+#14 0x00007fee783e15f4 in wlr_pointer_finish (pointer=...) at ../sway-src/subprojects/wlroots/types/wlr_pointer.c:49
+#15 0x00007fee7840b05c in virtual_pointer_destroy_resource (resource=...) at ../sway-src/subprojects/wlroots/types/wlr_virtual_pointer_v1.c:197
+#16 0x00007fee78d6fb17 in remove_and_destroy_resource (element=..., data=..., flags=...) at ../sway-src/subprojects/wayland/src/wayland-server.c:811
+#17 0x00007fee78d91f30 in for_each_helper (entries=..., func=..., data=...) at ../sway-src/subprojects/wayland/src/wayland-util.c:435
+#18 0x00007fee78d93501 in wl_map_for_each (map=..., func=..., data=...) at ../sway-src/subprojects/wayland/src/wayland-util.c:449
+#19 0x00007fee78d70192 in wl_client_destroy (client=...) at ../sway-src/subprojects/wayland/src/wayland-server.c:1029
+#20 0x00007fee78d714f8 in destroy_client_with_error (client=..., reason=...) at ../sway-src/subprojects/wayland/src/wayland-server.c:362
+#21 wl_client_connection_data (fd=..., mask=..., data=...) at ../sway-src/subprojects/wayland/src/wayland-server.c:514
+#22 0x00007fee78d7d75f in wl_event_loop_dispatch (loop=..., timeout=...) at ../sway-src/subprojects/wayland/src/event-loop.c:1059
+#23 0x00007fee78d709cc in wl_display_run (display=...) at ../sway-src/subprojects/wayland/src/wayland-server.c:1741
+#24 0x00005619a2338300 in server_run (server=...) at ../sway-src/sway/server.c:828
+#25 0x00005619a22f0a37 in main (argc=..., argv=...) at ../sway-src/sway/main.c:395
+[Inferior 1 (process 991413) detached]
+0x00007fee78327058 in xdg_popup_grab_end (popup_grab=...) at ../sway-src/subprojects/wlroots/types/xdg_shell/wlr_xdg_popup.c:43
+43		wl_list_for_each_safe(popup, tmp, &popup_grab->popups, grab_link) {
+@@wlfz-hang-sample 2
+
+
+
+Thread 1 (Thread 0x7fee75a67b80 (LWP 991413) "sway"):
+#0  0x00007fee78327058 in xdg_popup_grab_end (popup_grab=...) at ../sway-src/subprojects/wlroots/types/xdg_shell/wlr_xdg_popup.c:43
+#1  0x00007fee78327cd2 in xdg_pointer_grab_button (time=..., button=..., state=..., grab=...) at ../sway-src/subprojects/wlroots/types/xdg_shell/wlr_xdg_popup.c:78
+#2  xdg_pointer_grab_button (grab=..., time=..., button=..., state=...) at ../sway-src/subprojects/wlroots/types/xdg_shell/wlr_xdg_popup.c:71
+#3  0x00007fee783044b2 in wlr_seat_pointer_notify_button (wlr_seat=..., time=..., button=..., state=...) at ../sway-src/subprojects/wlroots/types/seat/wlr_seat_pointer.c:513
+#4  0x00005619a23af887 in seat_pointer_notify_button (seat=..., time_msec=..., button=..., state=...) at ../sway-src/sway/input/seat.c:1533
+#5  0x00005619a23c371d in handle_button (seat=..., time_msec=..., device=..., button=..., state=...) at ../sway-src/sway/input/seatop_down.c:151
+#6  0x00005619a23b0260 in seatop_button (seat=..., time_msec=..., device=..., button=..., state=...) at ../sway-src/sway/input/seat.c:1571
+#7  0x00007fee78d6d71b in wl_signal_emit_mutable (signal=..., data=...) at ../sway-src/subprojects/wayland/src/wayland-server.c:2576
+#8  0x00007fee78d6d71b in wl_signal_emit_mutable (signal=..., data=...) at ../sway-src/subprojects/wayland/src/wayland-server.c:2576
+#9  0x00007fee783e1278 in wlr_pointer_notify_button (pointer=..., event=...) at ../sway-src/subprojects/wlroots/types/wlr_pointer.c:81
+#10 0x00007fee783e15f4 in wlr_pointer_finish (pointer=...) at ../sway-src/subprojects/wlroots/types/wlr_pointer.c:49
+#11 0x00007fee7840b05c in virtual_pointer_destroy_resource (resource=...) at ../sway-src/subprojects/wlroots/types/wlr_virtual_pointer_v1.c:197
+#12 0x00007fee78d6fb17 in remove_and_destroy_resource (element=..., data=..., flags=...) at ../sway-src/subprojects/wayland/src/wayland-server.c:811
+#13 0x00007fee78d91f30 in for_each_helper (entries=..., func=..., data=...) at ../sway-src/subprojects/wayland/src/wayland-util.c:435
+#14 0x00007fee78d93501 in wl_map_for_each (map=..., func=..., data=...) at ../sway-src/subprojects/wayland/src/wayland-util.c:449
+#15 0x00007fee78d70192 in wl_client_destroy (client=...) at ../sway-src/subprojects/wayland/src/wayland-server.c:1029
+#16 0x00007fee78d714f8 in destroy_client_with_error (client=..., reason=...) at ../sway-src/subprojects/wayland/src/wayland-server.c:362
+#17 wl_client_connection_data (fd=..., mask=..., data=...) at ../sway-src/subprojects/wayland/src/wayland-server.c:514
+#18 0x00007fee78d7d75f in wl_event_loop_dispatch (loop=..., timeout=...) at ../sway-src/subprojects/wayland/src/event-loop.c:1059
+#19 0x00007fee78d709cc in wl_display_run (display=...) at ../sway-src/subprojects/wayland/src/wayland-server.c:1741
+#20 0x00005619a2338300 in server_run (server=...) at ../sway-src/sway/server.c:828
+#21 0x00005619a22f0a37 in main (argc=..., argv=...) at ../sway-src/sway/main.c:395
+[Inferior 1 (process 991413) detached]
+0x00007fee78d8432e in get_next_argument (signature=..., details=...) at ../sway-src/subprojects/wayland/src/connection.c:641
+641	{
+@@wlfz-hang-sample 3
+
+
+
+Thread 1 (Thread 0x7fee75a67b80 (LWP 991413) "sway"):
+#0  0x00007fee78d8432e in get_next_argument (signature=..., details=...) at ../sway-src/subprojects/wayland/src/connection.c:641
+#1  0x00007fee78d87ac1 in wl_argument_from_va_list (signature=..., args=..., count=..., ap=...) at ../sway-src/subprojects/wayland/src/connection.c:706
+#2  0x00007fee78d67315 in wl_resource_post_event (resource=..., opcode=...) at ../sway-src/subprojects/wayland/src/wayland-server.c:275
+#3  0x00007fee78326ff7 in xdg_popup_send_popup_done (resource_=...) at subprojects/wlroots/protocol/xdg-shell-protocol.h:2373
+#4  xdg_popup_grab_end (popup_grab=...) at ../sway-src/subprojects/wlroots/types/xdg_shell/wlr_xdg_popup.c:44
+#5  0x00007fee78327cd2 in xdg_pointer_grab_button (time=..., button=..., state=..., grab=...) at ../sway-src/subprojects/wlroots/types/xdg_shell/wlr_xdg_popup.c:78
+#6  xdg_pointer_grab_button (grab=..., time=..., button=..., state=...) at ../sway-src/subprojects/wlroots/types/xdg_shell/wlr_xdg_popup.c:71
+#7  0x00007fee783044b2 in wlr_seat_pointer_notify_button (wlr_seat=..., time=..., button=..., state=...) at ../sway-src/subprojects/wlroots/types/seat/wlr_seat_pointer.c:513
+#8  0x00005619a23af887 in seat_pointer_notify_button (seat=..., time_msec=..., button=..., state=...) at ../sway-src/sway/input/seat.c:1533
+#9  0x00005619a23c371d in handle_button (seat=..., time_msec=..., device=..., button=..., state=...) at ../sway-src/sway/input/seatop_down.c:151
+#10 0x00005619a23b0260 in seatop_button (seat=..., time_msec=..., device=..., button=..., state=...) at ../sway-src/sway/input/seat.c:1571
+#11 0x00007fee78d6d71b in wl_signal_emit_mutable (signal=..., data=...) at ../sway-src/subprojects/wayland/src/wayland-server.c:2576
+#12 0x00007fee78d6d71b in wl_signal_emit_mutable (signal=..., data=...) at ../sway-src/subprojects/wayland/src/wayland-server.c:2576
+#13 0x00007fee783e1278 in wlr_pointer_notify_button (pointer=..., event=...) at ../sway-src/subprojects/wlroots/types/wlr_pointer.c:81
+#14 0x00007fee783e15f4 in wlr_pointer_finish (pointer=...) at ../sway-src/subprojects/wlroots/types/wlr_pointer.c:49
+#15 0x00007fee7840b05c in virtual_pointer_destroy_resource (resource=...) at ../sway-src/subprojects/wlroots/types/wlr_virtual_pointer_v1.c:197
+#16 0x00007fee78d6fb17 in remove_and_destroy_resource (element=..., data=..., flags=...) at ../sway-src/subprojects/wayland/src/wayland-server.c:811
+#17 0x00007fee78d91f30 in for_each_helper (entries=..., func=..., data=...) at ../sway-src/subprojects/wayland/src/wayland-util.c:435
+#18 0x00007fee78d93501 in wl_map_for_each (map=..., func=..., data=...) at ../sway-src/subprojects/wayland/src/wayland-util.c:449
+#19 0x00007fee78d70192 in wl_client_destroy (client=...) at ../sway-src/subprojects/wayland/src/wayland-server.c:1029
+#20 0x00007fee78d714f8 in destroy_client_with_error (client=..., reason=...) at ../sway-src/subprojects/wayland/src/wayland-server.c:362
+#21 wl_client_connection_data (fd=..., mask=..., data=...) at ../sway-src/subprojects/wayland/src/wayland-server.c:514
+#22 0x00007fee78d7d75f in wl_event_loop_dispatch (loop=..., timeout=...) at ../sway-src/subprojects/wayland/src/event-loop.c:1059
+#23 0x00007fee78d709cc in wl_display_run (display=...) at ../sway-src/subprojects/wayland/src/wayland-server.c:1741
+#24 0x00005619a2338300 in server_run (server=...) at ../sway-src/sway/server.c:828
+#25 0x00005619a22f0a37 in main (argc=..., argv=...) at ../sway-src/sway/main.c:395
+[Inferior 1 (process 991413) detached]
+0x00007fee79cd43c2 in __sanitizer_cov_trace_pc () at cov_shim.c:117
+117		volatile uint8_t *m = cov_map;
+@@wlfz-hang-sample 4
+
+
+
+Thread 1 (Thread 0x7fee75a67b80 (LWP 991413) "sway"):
+#0  0x00007fee79cd43c2 in __sanitizer_cov_trace_pc () at cov_shim.c:117
+#1  0x00007fee78d87bd8 in wl_argument_from_va_list (signature=..., args=..., count=..., ap=...) at ../sway-src/subprojects/wayland/src/connection.c:705
+#2  0x00007fee78d67315 in wl_resource_post_event (resource=..., opcode=...) at ../sway-src/subprojects/wayland/src/wayland-server.c:275
+#3  0x00007fee78326ff7 in xdg_popup_send_popup_done (resource_=...) at subprojects/wlroots/protocol/xdg-shell-protocol.h:2373
+#4  xdg_popup_grab_end (popup_grab=...) at ../sway-src/subprojects/wlroots/types/xdg_shell/wlr_xdg_popup.c:44
+#5  0x00007fee78327cd2 in xdg_pointer_grab_button (time=..., button=..., state=..., grab=...) at ../sway-src/subprojects/wlroots/types/xdg_shell/wlr_xdg_popup.c:78
+#6  xdg_pointer_grab_button (grab=..., time=..., button=..., state=...) at ../sway-src/subprojects/wlroots/types/xdg_shell/wlr_xdg_popup.c:71
+#7  0x00007fee783044b2 in wlr_seat_pointer_notify_button (wlr_seat=..., time=..., button=..., state=...) at ../sway-src/subprojects/wlroots/types/seat/wlr_seat_pointer.c:513
+#8  0x00005619a23af887 in seat_pointer_notify_button (seat=..., time_msec=..., button=..., state=...) at ../sway-src/sway/input/seat.c:1533
+#9  0x00005619a23c371d in handle_button (seat=..., time_msec=..., device=..., button=..., state=...) at ../sway-src/sway/input/seatop_down.c:151
+#10 0x00005619a23b0260 in seatop_button (seat=..., time_msec=..., device=..., button=..., state=...) at ../sway-src/sway/input/seat.c:1571
+#11 0x00007fee78d6d71b in wl_signal_emit_mutable (signal=..., data=...) at ../sway-src/subprojects/wayland/src/wayland-server.c:2576
+#12 0x00007fee78d6d71b in wl_signal_emit_mutable (signal=..., data=...) at ../sway-src/subprojects/wayland/src/wayland-server.c:2576
+#13 0x00007fee783e1278 in wlr_pointer_notify_button (pointer=..., event=...) at ../sway-src/subprojects/wlroots/types/wlr_pointer.c:81
+#14 0x00007fee783e15f4 in wlr_pointer_finish (pointer=...) at ../sway-src/subprojects/wlroots/types/wlr_pointer.c:49
+#15 0x00007fee7840b05c in virtual_pointer_destroy_resource (resource=...) at ../sway-src/subprojects/wlroots/types/wlr_virtual_pointer_v1.c:197
+#16 0x00007fee78d6fb17 in remove_and_destroy_resource (element=..., data=..., flags=...) at ../sway-src/subprojects/wayland/src/wayland-server.c:811
+#17 0x00007fee78d91f30 in for_each_helper (entries=..., func=..., data=...) at ../sway-src/subprojects/wayland/src/wayland-util.c:435
+#18 0x00007fee78d93501 in wl_map_for_each (map=..., func=..., data=...) at ../sway-src/subprojects/wayland/src/wayland-util.c:449
+#19 0x00007fee78d70192 in wl_client_destroy (client=...) at ../sway-src/subprojects/wayland/src/wayland-server.c:1029
+#20 0x00007fee78d714f8 in destroy_client_with_error (client=..., reason=...) at ../sway-src/subprojects/wayland/src/wayland-server.c:362
+#21 wl_client_connection_data (fd=..., mask=..., data=...) at ../sway-src/subprojects/wayland/src/wayland-server.c:514
+#22 0x00007fee78d7d75f in wl_event_loop_dispatch (loop=..., timeout=...) at ../sway-src/subprojects/wayland/src/event-loop.c:1059
+#23 0x00007fee78d709cc in wl_display_run (display=...) at ../sway-src/subprojects/wayland/src/wayland-server.c:1741
+#24 0x00005619a2338300 in server_run (server=...) at ../sway-src/sway/server.c:828
+#25 0x00005619a22f0a37 in main (argc=..., argv=...) at ../sway-src/sway/main.c:395
+[Inferior 1 (process 991413) detached]
+0x00007fee79cd44d6 in __sanitizer_cov_trace_pc () at cov_shim.c:140
+140	}
+@@wlfz-hang-sample 5
+
+
+
+Thread 1 (Thread 0x7fee75a67b80 (LWP 991413) "sway"):
+#0  0x00007fee79cd44d6 in __sanitizer_cov_trace_pc () at cov_shim.c:140
+#1  0x00007fee78d87ab5 in wl_argument_from_va_list (signature=..., args=..., count=..., ap=...) at ../sway-src/subprojects/wayland/src/connection.c:706
+#2  0x00007fee78d67315 in wl_resource_post_event (resource=..., opcode=...) at ../sway-src/subprojects/wayland/src/wayland-server.c:275
+#3  0x00007fee78326ff7 in xdg_popup_send_popup_done (resource_=...) at subprojects/wlroots/protocol/xdg-shell-protocol.h:2373
+#4  xdg_popup_grab_end (popup_grab=...) at ../sway-src/subprojects/wlroots/types/xdg_shell/wlr_xdg_popup.c:44
+#5  0x00007fee78327cd2 in xdg_pointer_grab_button (time=..., button=..., state=..., grab=...) at ../sway-src/subprojects/wlroots/types/xdg_shell/wlr_xdg_popup.c:78
+#6  xdg_pointer_grab_button (grab=..., time=..., button=..., state=...) at ../sway-src/subprojects/wlroots/types/xdg_shell/wlr_xdg_popup.c:71
+#7  0x00007fee783044b2 in wlr_seat_pointer_notify_button (wlr_seat=..., time=..., button=..., state=...) at ../sway-src/subprojects/wlroots/types/seat/wlr_seat_pointer.c:513
+#8  0x00005619a23af887 in seat_pointer_notify_button (seat=..., time_msec=..., button=..., state=...) at ../sway-src/sway/input/seat.c:1533
+#9  0x00005619a23c371d in handle_button (seat=..., time_msec=..., device=..., button=..., state=...) at ../sway-src/sway/input/seatop_down.c:151
+#10 0x00005619a23b0260 in seatop_button (seat=..., time_msec=..., device=..., button=..., state=...) at ../sway-src/sway/input/seat.c:1571
+#11 0x00007fee78d6d71b in wl_signal_emit_mutable (signal=..., data=...) at ../sway-src/subprojects/wayland/src/wayland-server.c:2576
+#12 0x00007fee78d6d71b in wl_signal_emit_mutable (signal=..., data=...) at ../sway-src/subprojects/wayland/src/wayland-server.c:2576
+#13 0x00007fee783e1278 in wlr_pointer_notify_button (pointer=..., event=...) at ../sway-src/subprojects/wlroots/types/wlr_pointer.c:81
+#14 0x00007fee783e15f4 in wlr_pointer_finish (pointer=...) at ../sway-src/subprojects/wlroots/types/wlr_pointer.c:49
+#15 0x00007fee7840b05c in virtual_pointer_destroy_resource (resource=...) at ../sway-src/subprojects/wlroots/types/wlr_virtual_pointer_v1.c:197
+#16 0x00007fee78d6fb17 in remove_and_destroy_resource (element=..., data=..., flags=...) at ../sway-src/subprojects/wayland/src/wayland-server.c:811
+#17 0x00007fee78d91f30 in for_each_helper (entries=..., func=..., data=...) at ../sway-src/subprojects/wayland/src/wayland-util.c:435
+#18 0x00007fee78d93501 in wl_map_for_each (map=..., func=..., data=...) at ../sway-src/subprojects/wayland/src/wayland-util.c:449
+#19 0x00007fee78d70192 in wl_client_destroy (client=...) at ../sway-src/subprojects/wayland/src/wayland-server.c:1029
+#20 0x00007fee78d714f8 in destroy_client_with_error (client=..., reason=...) at ../sway-src/subprojects/wayland/src/wayland-server.c:362
+#21 wl_client_connection_data (fd=..., mask=..., data=...) at ../sway-src/subprojects/wayland/src/wayland-server.c:514
+#22 0x00007fee78d7d75f in wl_event_loop_dispatch (loop=..., timeout=...) at ../sway-src/subprojects/wayland/src/event-loop.c:1059
+#23 0x00007fee78d709cc in wl_display_run (display=...) at ../sway-src/subprojects/wayland/src/wayland-server.c:1741
+#24 0x00005619a2338300 in server_run (server=...) at ../sway-src/sway/server.c:828
+#25 0x00005619a22f0a37 in main (argc=..., argv=...) at ../sway-src/sway/main.c:395
+[Inferior 1 (process 991413) detached]
+0x00007fee78d8432a in get_next_argument (signature=..., details=...) at ../sway-src/subprojects/wayland/src/connection.c:642
+642		details->nullable = 0;
+@@wlfz-hang-sample 6
+
+
+
+Thread 1 (Thread 0x7fee75a67b80 (LWP 991413) "sway"):
+#0  0x00007fee78d8432a in get_next_argument (signature=..., details=...) at ../sway-src/subprojects/wayland/src/connection.c:642
+#1  0x00007fee78d87ac1 in wl_argument_from_va_list (signature=..., args=..., count=..., ap=...) at ../sway-src/subprojects/wayland/src/connection.c:706
+#2  0x00007fee78d67315 in wl_resource_post_event (resource=..., opcode=...) at ../sway-src/subprojects/wayland/src/wayland-server.c:275
+#3  0x00007fee78326ff7 in xdg_popup_send_popup_done (resource_=...) at subprojects/wlroots/protocol/xdg-shell-protocol.h:2373
+#4  xdg_popup_grab_end (popup_grab=...) at ../sway-src/subprojects/wlroots/types/xdg_shell/wlr_xdg_popup.c:44
+#5  0x00007fee78327cd2 in xdg_pointer_grab_button (time=..., button=..., state=..., grab=...) at ../sway-src/subprojects/wlroots/types/xdg_shell/wlr_xdg_popup.c:78
+#6  xdg_pointer_grab_button (grab=..., time=..., button=..., state=...) at ../sway-src/subprojects/wlroots/types/xdg_shell/wlr_xdg_popup.c:71
+#7  0x00007fee783044b2 in wlr_seat_pointer_notify_button (wlr_seat=..., time=..., button=..., state=...) at ../sway-src/subprojects/wlroots/types/seat/wlr_seat_pointer.c:513
+#8  0x00005619a23af887 in seat_pointer_notify_button (seat=..., time_msec=..., button=..., state=...) at ../sway-src/sway/input/seat.c:1533
+#9  0x00005619a23c371d in handle_button (seat=..., time_msec=..., device=..., button=..., state=...) at ../sway-src/sway/input/seatop_down.c:151
+#10 0x00005619a23b0260 in seatop_button (seat=..., time_msec=..., device=..., button=..., state=...) at ../sway-src/sway/input/seat.c:1571
+#11 0x00007fee78d6d71b in wl_signal_emit_mutable (signal=..., data=...) at ../sway-src/subprojects/wayland/src/wayland-server.c:2576
+#12 0x00007fee78d6d71b in wl_signal_emit_mutable (signal=..., data=...) at ../sway-src/subprojects/wayland/src/wayland-server.c:2576
+#13 0x00007fee783e1278 in wlr_pointer_notify_button (pointer=..., event=...) at ../sway-src/subprojects/wlroots/types/wlr_pointer.c:81
+#14 0x00007fee783e15f4 in wlr_pointer_finish (pointer=...) at ../sway-src/subprojects/wlroots/types/wlr_pointer.c:49
+#15 0x00007fee7840b05c in virtual_pointer_destroy_resource (resource=...) at ../sway-src/subprojects/wlroots/types/wlr_virtual_pointer_v1.c:197
+#16 0x00007fee78d6fb17 in remove_and_destroy_resource (element=..., data=..., flags=...) at ../sway-src/subprojects/wayland/src/wayland-server.c:811
+#17 0x00007fee78d91f30 in for_each_helper (entries=..., func=..., data=...) at ../sway-src/subprojects/wayland/src/wayland-util.c:435
+#18 0x00007fee78d93501 in wl_map_for_each (map=..., func=..., data=...) at ../sway-src/subprojects/wayland/src/wayland-util.c:449
+#19 0x00007fee78d70192 in wl_client_destroy (client=...) at ../sway-src/subprojects/wayland/src/wayland-server.c:1029
+#20 0x00007fee78d714f8 in destroy_client_with_error (client=..., reason=...) at ../sway-src/subprojects/wayland/src/wayland-server.c:362
+#21 wl_client_connection_data (fd=..., mask=..., data=...) at ../sway-src/subprojects/wayland/src/wayland-server.c:514
+#22 0x00007fee78d7d75f in wl_event_loop_dispatch (loop=..., timeout=...) at ../sway-src/subprojects/wayland/src/event-loop.c:1059
+#23 0x00007fee78d709cc in wl_display_run (display=...) at ../sway-src/subprojects/wayland/src/wayland-server.c:1741
+#24 0x00005619a2338300 in server_run (server=...) at ../sway-src/sway/server.c:828
+#25 0x00005619a22f0a37 in main (argc=..., argv=...) at ../sway-src/sway/main.c:395
+[Inferior 1 (process 991413) detached]
+0x00007fee76a5f2c1 in pthread_getspecific () from /lib/x86_64-linux-gnu/libc.so.6
+@@wlfz-hang-sample 7
+
+
+
+Thread 1 (Thread 0x7fee75a67b80 (LWP 991413) "sway"):
+#0  0x00007fee76a5f2c1 in pthread_getspecific () at /lib/x86_64-linux-gnu/libc.so.6
+#1  0x00007fee79dde7fd in __asan::GetCurrentThread () at ../../../../src/libsanitizer/asan/asan_thread.cpp:423
+#2  0x00007fee79db0d1b in ___interceptor___tls_get_addr (arg=...) at ../../../../src/libsanitizer/sanitizer_common/sanitizer_common_interceptors.inc:5425
+#3  ___interceptor___tls_get_addr (arg=...) at ../../../../src/libsanitizer/sanitizer_common/sanitizer_common_interceptors.inc:5420
+#4  0x00007fee79d2171d in __asan::GetTLSFakeStack () at ../../../../src/libsanitizer/asan/asan_fake_stack.cpp:194
+#5  __asan::GetFakeStackFast () at ../../../../src/libsanitizer/asan/asan_fake_stack.cpp:211
+#6  __asan::OnMalloc (class_id=..., size=...) at ../../../../src/libsanitizer/asan/asan_fake_stack.cpp:225
+#7  __asan_stack_malloc_0 (size=...) at ../../../../src/libsanitizer/asan/asan_fake_stack.cpp:273
+#8  0x00007fee78d66471 in handle_array (resource=..., opcode=..., args=..., send_func=...) at ../sway-src/subprojects/wayland/src/wayland-server.c:232
+#9  0x00007fee78d6711a in wl_resource_post_event_array (resource=..., opcode=..., args=...) at ../sway-src/subprojects/wayland/src/wayland-server.c:264
+#10 0x00007fee78d67323 in wl_resource_post_event (resource=..., opcode=...) at ../sway-src/subprojects/wayland/src/wayland-server.c:279
+#11 0x00007fee78326ff7 in xdg_popup_send_popup_done (resource_=...) at subprojects/wlroots/protocol/xdg-shell-protocol.h:2373
+#12 xdg_popup_grab_end (popup_grab=...) at ../sway-src/subprojects/wlroots/types/xdg_shell/wlr_xdg_popup.c:44
+#13 0x00007fee78327cd2 in xdg_pointer_grab_button (time=..., button=..., state=..., grab=...) at ../sway-src/subprojects/wlroots/types/xdg_shell/wlr_xdg_popup.c:78
+#14 xdg_pointer_grab_button (grab=..., time=..., button=..., state=...) at ../sway-src/subprojects/wlroots/types/xdg_shell/wlr_xdg_popup.c:71
+#15 0x00007fee783044b2 in wlr_seat_pointer_notify_button (wlr_seat=..., time=..., button=..., state=...) at ../sway-src/subprojects/wlroots/types/seat/wlr_seat_pointer.c:513
+#16 0x00005619a23af887 in seat_pointer_notify_button (seat=..., time_msec=..., button=..., state=...) at ../sway-src/sway/input/seat.c:1533
+#17 0x00005619a23c371d in handle_button (seat=..., time_msec=..., device=..., button=..., state=...) at ../sway-src/sway/input/seatop_down.c:151
+#18 0x00005619a23b0260 in seatop_button (seat=..., time_msec=..., device=..., button=..., state=...) at ../sway-src/sway/input/seat.c:1571
+#19 0x00007fee78d6d71b in wl_signal_emit_mutable (signal=..., data=...) at ../sway-src/subprojects/wayland/src/wayland-server.c:2576
+#20 0x00007fee78d6d71b in wl_signal_emit_mutable (signal=..., data=...) at ../sway-src/subprojects/wayland/src/wayland-server.c:2576
+#21 0x00007fee783e1278 in wlr_pointer_notify_button (pointer=..., event=...) at ../sway-src/subprojects/wlroots/types/wlr_pointer.c:81
+#22 0x00007fee783e15f4 in wlr_pointer_finish (pointer=...) at ../sway-src/subprojects/wlroots/types/wlr_pointer.c:49
+#23 0x00007fee7840b05c in virtual_pointer_destroy_resource (resource=...) at ../sway-src/subprojects/wlroots/types/wlr_virtual_pointer_v1.c:197
+#24 0x00007fee78d6fb17 in remove_and_destroy_resource (element=..., data=..., flags=...) at ../sway-src/subprojects/wayland/src/wayland-server.c:811
+#25 0x00007fee78d91f30 in for_each_helper (entries=..., func=..., data=...) at ../sway-src/subprojects/wayland/src/wayland-util.c:435
+#26 0x00007fee78d93501 in wl_map_for_each (map=..., func=..., data=...) at ../sway-src/subprojects/wayland/src/wayland-util.c:449
+#27 0x00007fee78d70192 in wl_client_destroy (client=...) at ../sway-src/subprojects/wayland/src/wayland-server.c:1029
+#28 0x00007fee78d714f8 in destroy_client_with_error (client=..., reason=...) at ../sway-src/subprojects/wayland/src/wayland-server.c:362
+#29 wl_client_connection_data (fd=..., mask=..., data=...) at ../sway-src/subprojects/wayland/src/wayland-server.c:514
+#30 0x00007fee78d7d75f in wl_event_loop_dispatch (loop=..., timeout=...) at ../sway-src/subprojects/wayland/src/event-loop.c:1059
+#31 0x00007fee78d709cc in wl_display_run (display=...) at ../sway-src/subprojects/wayland/src/wayland-server.c:1741
+#32 0x00005619a2338300 in server_run (server=...) at ../sway-src/sway/server.c:828
+#33 0x00005619a22f0a37 in main (argc=..., argv=...) at ../sway-src/sway/main.c:395
+[Inferior 1 (process 991413) detached]
+0x00007fee79e0388e in __sanitizer::DTLS_on_tls_get_addr (arg_void=..., res=..., static_tls_begin=..., static_tls_end=...) at ../../../../src/libsanitizer/sanitizer_common/sanitizer_tls_get_addr.cpp:151
+@@wlfz-hang-sample 8
+
+
+
+Thread 1 (Thread 0x7fee75a67b80 (LWP 991413) "sway"):
+#0  0x00007fee79e0388e in __sanitizer::DTLS_on_tls_get_addr (arg_void=..., res=..., static_tls_begin=..., static_tls_end=...) at ../../../../src/libsanitizer/sanitizer_common/sanitizer_tls_get_addr.cpp:151
+#1  0x00007fee79db0d33 in ___interceptor___tls_get_addr (arg=...) at ../../../../src/libsanitizer/sanitizer_common/sanitizer_common_interceptors.inc:5426
+#2  ___interceptor___tls_get_addr (arg=...) at ../../../../src/libsanitizer/sanitizer_common/sanitizer_common_interceptors.inc:5420
+#3  0x00007fee79d22add in __asan::GetTLSFakeStack () at ../../../../src/libsanitizer/asan/asan_fake_stack.cpp:194
+#4  __asan::GetFakeStackFast () at ../../../../src/libsanitizer/asan/asan_fake_stack.cpp:211
+#5  __asan::OnMalloc (class_id=..., size=...) at ../../../../src/libsanitizer/asan/asan_fake_stack.cpp:225
+#6  __asan_stack_malloc_3 (size=...) at ../../../../src/libsanitizer/asan/asan_fake_stack.cpp:276
+#7  0x00007fee78d67369 in wl_resource_post_event (resource=..., opcode=...) at ../sway-src/subprojects/wayland/src/wayland-server.c:269
+#8  0x00007fee78326ff7 in xdg_popup_send_popup_done (resource_=...) at subprojects/wlroots/protocol/xdg-shell-protocol.h:2373
+#9  xdg_popup_grab_end (popup_grab=...) at ../sway-src/subprojects/wlroots/types/xdg_shell/wlr_xdg_popup.c:44
+#10 0x00007fee78327cd2 in xdg_pointer_grab_button (time=..., button=..., state=..., grab=...) at ../sway-src/subprojects/wlroots/types/xdg_shell/wlr_xdg_popup.c:78
+#11 xdg_pointer_grab_button (grab=..., time=..., button=..., state=...) at ../sway-src/subprojects/wlroots/types/xdg_shell/wlr_xdg_popup.c:71
+#12 0x00007fee783044b2 in wlr_seat_pointer_notify_button (wlr_seat=..., time=..., button=..., state=...) at ../sway-src/subprojects/wlroots/types/seat/wlr_seat_pointer.c:513
+#13 0x00005619a23af887 in seat_pointer_notify_button (seat=..., time_msec=..., button=..., state=...) at ../sway-src/sway/input/seat.c:1533
+#14 0x00005619a23c371d in handle_button (seat=..., time_msec=..., device=..., button=..., state=...) at ../sway-src/sway/input/seatop_down.c:151
+#15 0x00005619a23b0260 in seatop_button (seat=..., time_msec=..., device=..., button=..., state=...) at ../sway-src/sway/input/seat.c:1571
+#16 0x00007fee78d6d71b in wl_signal_emit_mutable (signal=..., data=...) at ../sway-src/subprojects/wayland/src/wayland-server.c:2576
+#17 0x00007fee78d6d71b in wl_signal_emit_mutable (signal=..., data=...) at ../sway-src/subprojects/wayland/src/wayland-server.c:2576
+#18 0x00007fee783e1278 in wlr_pointer_notify_button (pointer=..., event=...) at ../sway-src/subprojects/wlroots/types/wlr_pointer.c:81
+#19 0x00007fee783e15f4 in wlr_pointer_finish (pointer=...) at ../sway-src/subprojects/wlroots/types/wlr_pointer.c:49
+#20 0x00007fee7840b05c in virtual_pointer_destroy_resource (resource=...) at ../sway-src/subprojects/wlroots/types/wlr_virtual_pointer_v1.c:197
+#21 0x00007fee78d6fb17 in remove_and_destroy_resource (element=..., data=..., flags=...) at ../sway-src/subprojects/wayland/src/wayland-server.c:811
+#22 0x00007fee78d91f30 in for_each_helper (entries=..., func=..., data=...) at ../sway-src/subprojects/wayland/src/wayland-util.c:435
+#23 0x00007fee78d93501 in wl_map_for_each (map=..., func=..., data=...) at ../sway-src/subprojects/wayland/src/wayland-util.c:449
+#24 0x00007fee78d70192 in wl_client_destroy (client=...) at ../sway-src/subprojects/wayland/src/wayland-server.c:1029
+#25 0x00007fee78d714f8 in destroy_client_with_error (client=..., reason=...) at ../sway-src/subprojects/wayland/src/wayland-server.c:362
+#26 wl_client_connection_data (fd=..., mask=..., data=...) at ../sway-src/subprojects/wayland/src/wayland-server.c:514
+#27 0x00007fee78d7d75f in wl_event_loop_dispatch (loop=..., timeout=...) at ../sway-src/subprojects/wayland/src/event-loop.c:1059
+#28 0x00007fee78d709cc in wl_display_run (display=...) at ../sway-src/subprojects/wayland/src/wayland-server.c:1741
+#29 0x00005619a2338300 in server_run (server=...) at ../sway-src/sway/server.c:828
+#30 0x00005619a22f0a37 in main (argc=..., argv=...) at ../sway-src/sway/main.c:395
+[Inferior 1 (process 991413) detached]
+0x00007fee78d87ac1 in wl_argument_from_va_list (signature=..., args=..., count=..., ap=...) at ../sway-src/subprojects/wayland/src/connection.c:706
+706			sig_iter = get_next_argument(sig_iter, &arg);
+@@wlfz-hang-sample 9
+
+
+
+Thread 1 (Thread 0x7fee75a67b80 (LWP 991413) "sway"):
+#0  0x00007fee78d87ac1 in wl_argument_from_va_list (signature=..., args=..., count=..., ap=...) at ../sway-src/subprojects/wayland/src/connection.c:706
+#1  0x00007fee78d67315 in wl_resource_post_event (resource=..., opcode=...) at ../sway-src/subprojects/wayland/src/wayland-server.c:275
+#2  0x00007fee78326ff7 in xdg_popup_send_popup_done (resource_=...) at subprojects/wlroots/protocol/xdg-shell-protocol.h:2373
+#3  xdg_popup_grab_end (popup_grab=...) at ../sway-src/subprojects/wlroots/types/xdg_shell/wlr_xdg_popup.c:44
+#4  0x00007fee78327cd2 in xdg_pointer_grab_button (time=..., button=..., state=..., grab=...) at ../sway-src/subprojects/wlroots/types/xdg_shell/wlr_xdg_popup.c:78
+#5  xdg_pointer_grab_button (grab=..., time=..., button=..., state=...) at ../sway-src/subprojects/wlroots/types/xdg_shell/wlr_xdg_popup.c:71
+#6  0x00007fee783044b2 in wlr_seat_pointer_notify_button (wlr_seat=..., time=..., button=..., state=...) at ../sway-src/subprojects/wlroots/types/seat/wlr_seat_pointer.c:513
+#7  0x00005619a23af887 in seat_pointer_notify_button (seat=..., time_msec=..., button=..., state=...) at ../sway-src/sway/input/seat.c:1533
+#8  0x00005619a23c371d in handle_button (seat=..., time_msec=..., device=..., button=..., state=...) at ../sway-src/sway/input/seatop_down.c:151
+#9  0x00005619a23b0260 in seatop_button (seat=..., time_msec=..., device=..., button=..., state=...) at ../sway-src/sway/input/seat.c:1571
+#10 0x00007fee78d6d71b in wl_signal_emit_mutable (signal=..., data=...) at ../sway-src/subprojects/wayland/src/wayland-server.c:2576
+#11 0x00007fee78d6d71b in wl_signal_emit_mutable (signal=..., data=...) at ../sway-src/subprojects/wayland/src/wayland-server.c:2576
+#12 0x00007fee783e1278 in wlr_pointer_notify_button (pointer=..., event=...) at ../sway-src/subprojects/wlroots/types/wlr_pointer.c:81
+#13 0x00007fee783e15f4 in wlr_pointer_finish (pointer=...) at ../sway-src/subprojects/wlroots/types/wlr_pointer.c:49
+#14 0x00007fee7840b05c in virtual_pointer_destroy_resource (resource=...) at ../sway-src/subprojects/wlroots/types/wlr_virtual_pointer_v1.c:197
+#15 0x00007fee78d6fb17 in remove_and_destroy_resource (element=..., data=..., flags=...) at ../sway-src/subprojects/wayland/src/wayland-server.c:811
+#16 0x00007fee78d91f30 in for_each_helper (entries=..., func=..., data=...) at ../sway-src/subprojects/wayland/src/wayland-util.c:435
+#17 0x00007fee78d93501 in wl_map_for_each (map=..., func=..., data=...) at ../sway-src/subprojects/wayland/src/wayland-util.c:449
+#18 0x00007fee78d70192 in wl_client_destroy (client=...) at ../sway-src/subprojects/wayland/src/wayland-server.c:1029
+#19 0x00007fee78d714f8 in destroy_client_with_error (client=..., reason=...) at ../sway-src/subprojects/wayland/src/wayland-server.c:362
+#20 wl_client_connection_data (fd=..., mask=..., data=...) at ../sway-src/subprojects/wayland/src/wayland-server.c:514
+#21 0x00007fee78d7d75f in wl_event_loop_dispatch (loop=..., timeout=...) at ../sway-src/subprojects/wayland/src/event-loop.c:1059
+#22 0x00007fee78d709cc in wl_display_run (display=...) at ../sway-src/subprojects/wayland/src/wayland-server.c:1741
+#23 0x00005619a2338300 in server_run (server=...) at ../sway-src/sway/server.c:828
+#24 0x00005619a22f0a37 in main (argc=..., argv=...) at ../sway-src/sway/main.c:395
+[Inferior 1 (process 991413) detached]
