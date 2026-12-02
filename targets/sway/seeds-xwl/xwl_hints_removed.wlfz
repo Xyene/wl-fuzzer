@@ -1,0 +1,26 @@
+# wlfz v1
+# xwl/hints_removed: WM_HINTS (with and without UrgencyHint) deleted from mapped windows, then set again; sway before #9406 dereferences the missing hints
+x11 connect x0
+x11 create x0 w0 root 0 0 640 480
+x11 prop w0 _NET_WM_NAME UTF8_STRING 8 s:"wlfz-hints"
+x11 prop w0 WM_HINTS WM_HINTS 32 3 1 1 0 0 0 0 0 0
+x11 map w0
+x11 create x0 w1 root 0 0 640 480
+x11 prop w1 _NET_WM_NAME UTF8_STRING 8 s:"wlfz-hints-focus"
+x11 map w1
+x11 sync x0
+wait 50
+x11 sync x0
+x11 prop w0 WM_HINTS WM_HINTS 32 259 1 1 0 0 0 0 0 0
+x11 sync x0
+ctl "[urgent=latest title=^wlfz-hints$] mark --add h1"
+x11 delprop w0 WM_HINTS
+x11 sync x0
+ctl "[urgent=latest] mark --add h2"
+x11 delprop w1 WM_HINTS
+x11 sync x0
+x11 prop w0 WM_HINTS WM_HINTS 32 1 1 0 0 0 0 0 0 0
+x11 sync x0
+x11 destroy w1
+x11 destroy w0
+x11 sync x0

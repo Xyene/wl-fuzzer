@@ -1,0 +1,33 @@
+# wlfz v1
+# xwl/fullscreen_state: _NET_WM_STATE fullscreen requested by client message (add, then remove) and as a property before map
+x11 connect x0
+x11 create x0 w0 root 0 0 640 480
+x11 prop w0 _NET_WM_NAME UTF8_STRING 8 s:"wlfz-fs"
+x11 map w0
+x11 sync x0
+wait 50
+x11 sync x0
+x11 msg x0 w0 _NET_WM_STATE 1 a:_NET_WM_STATE_FULLSCREEN 0 1 0
+x11 sync x0
+wait 50
+x11 sync x0
+x11 getprop w0 _NET_WM_STATE
+x11 getgeom w0
+x11 msg x0 w0 _NET_WM_STATE 0 a:_NET_WM_STATE_FULLSCREEN 0 1 0
+x11 sync x0
+wait 50
+x11 sync x0
+x11 getprop w0 _NET_WM_STATE
+x11 create x0 w1 root 0 0 320 240
+x11 prop w1 _NET_WM_NAME UTF8_STRING 8 s:"wlfz-fs-premap"
+x11 prop w1 _NET_WM_STATE ATOM 32 a:_NET_WM_STATE_FULLSCREEN
+x11 map w1
+x11 sync x0
+wait 50
+x11 sync x0
+x11 getgeom w1
+x11 msg x0 w1 _NET_WM_STATE 2 a:_NET_WM_STATE_FULLSCREEN 0 1 0
+x11 sync x0
+x11 destroy w1
+x11 destroy w0
+x11 sync x0

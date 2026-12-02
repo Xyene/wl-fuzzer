@@ -1,0 +1,23 @@
+# wlfz v1
+# xwl/min_size_hint: WM_NORMAL_HINTS min = max = 400x300 (sway floats it), then a resize below the minimum and a looser hint
+x11 connect x0
+x11 create x0 w0 root 0 0 400 300
+x11 prop w0 _NET_WM_NAME UTF8_STRING 8 s:"wlfz-minsize"
+x11 prop w0 WM_NORMAL_HINTS WM_SIZE_HINTS 32 48 0 0 0 0 400 300 400 300 0 0 0 0 0 0 0 0 0
+x11 map w0
+x11 sync x0
+wait 50
+x11 sync x0
+ctl "[title=^wlfz-minsize$ floating] mark --add s1"
+x11 getgeom w0
+ctl "[title=^wlfz-minsize$] resize set 100 100"
+x11 sync x0
+wait 50
+x11 sync x0
+x11 getgeom w0
+x11 prop w0 WM_NORMAL_HINTS WM_SIZE_HINTS 32 16 0 0 0 0 200 150 0 0 0 0 0 0 0 0 0 0 0
+x11 sync x0
+ctl "[title=^wlfz-minsize$] resize set 640 480"
+x11 sync x0
+x11 destroy w0
+x11 sync x0

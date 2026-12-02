@@ -1,0 +1,39 @@
+# wlfz v1
+# xwl/close_request: _NET_CLOSE_WINDOW from a pager-like client for a window with WM_DELETE_WINDOW (gets the message) and one without (its client is killed), then sway's own `kill` for a window with WM_DELETE_WINDOW
+x11 connect x0
+x11 create x0 w0 root 0 0 640 480
+x11 prop w0 _NET_WM_NAME UTF8_STRING 8 s:"wlfz-close-polite"
+x11 prop w0 WM_PROTOCOLS ATOM 32 a:WM_DELETE_WINDOW
+x11 map w0
+x11 connect x1
+x11 create x1 k0 root 0 0 640 480
+x11 prop k0 _NET_WM_NAME UTF8_STRING 8 s:"wlfz-close-kill"
+x11 map k0
+x11 sync x0
+x11 sync x1
+wait 50
+x11 sync x0
+x11 msg x0 w0 _NET_CLOSE_WINDOW 0 2 0 0 0
+x11 sync x0
+wait 20
+x11 sync x0
+ctl "[title=^wlfz-close-polite$] mark --add c1"
+x11 msg x0 k0 _NET_CLOSE_WINDOW 0 2 0 0 0
+x11 sync x0
+wait 20
+x11 sync x0
+x11 sync x1
+x11 create x0 w2 root 0 0 640 480
+x11 prop w2 _NET_WM_NAME UTF8_STRING 8 s:"wlfz-close-ctl"
+x11 prop w2 WM_PROTOCOLS ATOM 32 a:WM_DELETE_WINDOW
+x11 map w2
+x11 sync x0
+wait 50
+x11 sync x0
+ctl "[title=^wlfz-close-ctl$] kill"
+x11 sync x0
+wait 20
+x11 sync x0
+x11 destroy w2
+x11 destroy w0
+x11 sync x0

@@ -1,0 +1,26 @@
+# wlfz v1
+# xwl/urgency_hint: WM_HINTS UrgencyHint on an unfocused window, cleared by a new WM_HINTS, set again
+x11 connect x0
+x11 create x0 w0 root 0 0 640 480
+x11 prop w0 _NET_WM_NAME UTF8_STRING 8 s:"wlfz-urgent"
+x11 prop w0 WM_HINTS WM_HINTS 32 3 1 1 0 0 0 0 0 0
+x11 map w0
+x11 create x0 w1 root 0 0 640 480
+x11 prop w1 _NET_WM_NAME UTF8_STRING 8 s:"wlfz-focus"
+x11 map w1
+x11 sync x0
+wait 50
+x11 sync x0
+ctl "[title=^wlfz-focus$] focus"
+x11 prop w0 WM_HINTS WM_HINTS 32 259 1 1 0 0 0 0 0 0
+x11 sync x0
+ctl "[urgent=latest title=^wlfz-urgent$] mark --add u1"
+x11 prop w0 WM_HINTS WM_HINTS 32 3 1 1 0 0 0 0 0 0
+x11 sync x0
+ctl "[urgent=latest] mark --add u2"
+x11 prop w0 WM_HINTS WM_HINTS 32 259 1 1 0 0 0 0 0 0
+x11 sync x0
+ctl "[urgent=latest title=^wlfz-urgent$] mark --add u3"
+x11 destroy w1
+x11 destroy w0
+x11 sync x0

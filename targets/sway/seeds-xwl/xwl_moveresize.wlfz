@@ -1,0 +1,28 @@
+# wlfz v1
+# xwl/moveresize: _NET_WM_MOVERESIZE move and bottom-right resize on a floating dialog, a cancel, then the window unmapped and destroyed mid-operation
+x11 connect x0
+x11 create x0 w0 root 0 0 300 200
+x11 prop w0 _NET_WM_NAME UTF8_STRING 8 s:"wlfz-mr"
+x11 prop w0 _NET_WM_WINDOW_TYPE ATOM 32 a:_NET_WM_WINDOW_TYPE_DIALOG
+x11 map w0
+x11 sync x0
+wait 50
+x11 sync x0
+ctl "[title=^wlfz-mr$ floating] mark --add m1"
+x11 msg x0 w0 _NET_WM_MOVERESIZE 100 100 8 1 1
+x11 sync x0
+x11 msg x0 w0 _NET_WM_MOVERESIZE 400 300 4 1 1
+x11 sync x0
+x11 msg x0 w0 _NET_WM_MOVERESIZE 0 0 11 0 1
+x11 sync x0
+x11 msg x0 w0 _NET_WM_MOVERESIZE 100 100 8 1 1
+x11 sync x0
+x11 unmap w0
+x11 sync x0
+x11 map w0
+x11 sync x0
+wait 50
+x11 sync x0
+ctl "[title=^wlfz-mr$] mark --add m2"
+x11 destroy w0
+x11 sync x0
