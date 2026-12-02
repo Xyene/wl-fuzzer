@@ -2,7 +2,7 @@
 # Build sway (with its wlroots, libwayland, libxkbcommon, libdrm and pixman
 # subprojects) for fuzzing:
 #
-#   targets/sway/build.sh asan|planted|plain SWAY_SRC
+#   targets/sway/build.sh VARIANT SWAY_SRC
 #
 # SWAY_SRC is a sway checkout with its subprojects set up (meson
 # subprojects download). Each variant installs to
@@ -15,17 +15,40 @@
 #   planted  asan, plus planted.patch: two known crashes, for checking that
 #            the pipeline finds and classifies crashes
 #   plain    no sanitizers, no coverage: a normal build for triage
+#
+#   asan-input, plain-input, planted-input
+#            the same, plus synth-input.patch: the fuzz-only `synth` IPC
+#            command that creates and drives synthetic input devices
+#            (keyboard, pointer, touch, tablet tool + pad, switches). Programs
+#            that use `synth` replay only on an -input build.
+#
+# Every install records what it was built from in
+# opt/sway/share/wlfz/build.json (variant, source, patches + sha256).
 set -euo pipefail
-V=${1:?usage: build.sh asan|planted|plain SWAY_SRC}
-SRC=$(cd "${2:?usage: build.sh asan|planted|plain SWAY_SRC}" && pwd)
+USAGE="usage: build.sh asan|planted|plain[-input] SWAY_SRC"
+V=${1:?$USAGE}
+SRC=$(cd "${2:?$USAGE}" && pwd)
 HERE=$(cd "$(dirname "$0")" && pwd)
 REPO=$(cd "$HERE/../.." && pwd)
 OUT=${WLFZ_SWAY_BUILDS:-$HERE/build}
-case $V in asan|planted|plain) ;; *) echo "usage: $0 asan|planted|plain SWAY_SRC"; exit 2 ;; esac
+case $V in asan|planted|plain|asan-input|planted-input|plain-input) ;; *) echo "$USAGE"; exit 2 ;; esac
+BASE=${V%-input}
 mkdir -p "$OUT"
 B=$OUT/build-$V
 I=$OUT/inst-$V
 export ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=print_stacktrace=1
+ORIG_SRC=$SRC
+
+PATCHES=()
+[ $BASE = planted ] && PATCHES+=("$HERE/planted.patch")
+[ $V != $BASE ] && PATCHES+=("$HERE/synth-input.patch")
+
+patch_stamp() {
+  local p
+  for p in "${PATCHES[@]}"; do
+    echo "$(basename "$p") $(sha256sum < "$p" | cut -d' ' -f1)"
+  done
+}
 
 if [ $V = planted ]; then
   # a patched copy of the source tree
@@ -37,6 +60,26 @@ if [ $V = planted ]; then
     touch "$P/.planted"
   fi
   SRC=$P
+elif [ ${#PATCHES[@]} -gt 0 ]; then
+  # a patched copy named sway-src (crash classification keys on
+  # "../sway-src/"), redone whenever a patch changes
+  P=$OUT/src-$V/sway-src
+  if [ "$(cat "$P/.wlfz-patches" 2>/dev/null)" != "$(patch_stamp)" ]; then
+    rm -rf "$OUT/src-$V"
+    mkdir -p "$OUT/src-$V"
+    cp -a "$SRC" "$P"
+    # relative subproject symlinks would dangle in the copy
+    for l in "$SRC"/subprojects/*; do
+      if [ -L "$l" ] && [ "$(readlink "$l" | cut -c1)" != / ]; then
+        ln -sfn "$(readlink -f "$l")" "$P/subprojects/$(basename "$l")"
+      fi
+    done
+    for p in "${PATCHES[@]}"; do
+      patch -s -d "$P" -p1 < "$p"
+    done
+    patch_stamp > "$P/.wlfz-patches"
+  fi
+  SRC=$P
 fi
 
 COMMON=(--prefix=/opt/sway --buildtype=debugoptimized
@@ -44,7 +87,7 @@ COMMON=(--prefix=/opt/sway --buildtype=debugoptimized
   -Dwlroots:werror=false -Dwayland:werror=false
   -Dwayland:tests=false -Dwayland:documentation=false)
 
-if [ $V = plain ]; then
+if [ $BASE = plain ]; then
   [ -f "$B/build.ninja" ] || meson setup "$B" "$SRC" "${COMMON[@]}"
 else
   make -s -C "$REPO/coverage"
@@ -61,6 +104,20 @@ fi
 nice ninja -C "$B"
 rm -rf "$I.new"
 DESTDIR=$I.new meson install -C "$B" --no-rebuild >/dev/null
+
+# build metadata, read by targets/sway/instance.py
+REV=$(git -C "$ORIG_SRC" rev-parse HEAD 2>/dev/null || cat "$ORIG_SRC/.rev" 2>/dev/null || echo unknown)
+mkdir -p "$I.new/opt/sway/share/wlfz"
+python3 - "$I.new/opt/sway/share/wlfz/build.json" "$V" "$ORIG_SRC" "$REV" "$(patch_stamp)" <<'EOF'
+import json, sys, time
+out, variant, src, rev, stamp = sys.argv[1:]
+patches = [dict(zip(("name", "sha256"), l.split())) for l in stamp.splitlines() if l]
+json.dump({"variant": variant, "sway_src": src, "sway_rev": rev, "patches": patches,
+           "synth_input": any(p["name"] == "synth-input.patch" for p in patches),
+           "built": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())},
+          open(out, "w"), indent=1, sort_keys=True)
+EOF
+
 # swap in place of the old tree only once the new one is complete
 rm -rf "$I.old"; [ -d "$I" ] && mv "$I" "$I.old"; mv "$I.new" "$I"; rm -rf "$I.old"
 echo "BUILD-OK $V -> $I/opt/sway"
