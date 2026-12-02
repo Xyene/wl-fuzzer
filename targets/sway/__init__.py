@@ -57,6 +57,8 @@ SYNTH_SAMPLES = [
     "synth tablet pen button BTN_STYLUS press", "synth pad button 0 press",
     "synth pad ring 0 90", "synth lid toggle", "synth tabletmode toggle",
     "synth remove touch", "synth unplug ptr", "synth reset",
+    "seat seat1 attach 0:0:wlfz_synth_tablet_0", "seat seat0 attach 0:0:wlfz_synth_tablet_0",
+    "seat seat1 attach 0:0:wlfz_synth_touch_0", "seat seat1 attach 0:0:wlfz_synth_kbd_0",
 ]
 
 

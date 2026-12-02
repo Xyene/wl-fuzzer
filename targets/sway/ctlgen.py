@@ -217,8 +217,13 @@ def _f(r, lo, hi, nd=2):
     return ("%.*f" % (nd, v)).rstrip("0").rstrip(".") or "0"
 
 
+# identifiers of the synth devices, for seat commands
+SYNTH_IDS = ["0:0:wlfz_synth_%s_%d" % (k, n) for k in ("kbd", "ptr", "touch") for n in (0, 1)] + \
+    ["0:0:wlfz_synth_%s_0" % k for k in ("tablet", "pad", "lid", "tabletmode")]
+
+
 def gen_synth(r: random.Random) -> str:
-    t = r.randrange(32)
+    t = r.randrange(33)
     touch = "synth " + r.choice(["touch"] * 5 + ["touch2"]) + " "
     ptr = "synth " + r.choice(["ptr"] * 5 + ["ptr2"]) + " "
     kbd = "synth " + r.choice(["kbd"] * 4 + ["kbd2"]) + " "
@@ -299,6 +304,9 @@ def gen_synth(r: random.Random) -> str:
     if t == 30:
         return r.choice(["floating_modifier " + r.choice(["Mod4", "Mod1", "none"]) + r.choice(["", " normal", " inverse"]),
                          "tiling_drag " + r.choice(["enable", "disable"])])
+    if t == 32:
+        # move a device between seats (seat config persists across programs)
+        return "seat %s attach %s" % (r.choice(["seat1", "seat1", "seat0"]), r.choice(SYNTH_IDS))
     # t == 31: resize / move via decorations, the routes that start seatops
     pre = r.choice([touch + "drag ", ptr + "drag BTN_LEFT ", ptr + "drag BTN_LEFT ", tool + "drag "])
     return pre + r.choice([
