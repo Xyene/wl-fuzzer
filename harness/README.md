@@ -16,6 +16,8 @@ validator, the client self-fuzzer) takes the same arguments:
 --root PREFIX        an installed compositor prefix, instead of --build
 --compositor CMD     run CMD with the generic launcher (CommandInstance)
 --client PATH        wlfz-client (default client/build/wlfz-client)
+--variant V          an instance variant the target knows (sway: config
+                     profiles); passed to the target's Instance(variant=V)
 ```
 
 ## Instance API (`instance.py`)
@@ -166,7 +168,10 @@ A target is `targets/<name>/` with:
    `wl_display.sync` round trip), and `rules` (`classify.Rules`); plus
    optionally `CTL_POLICY`, `ctl_samples()` and `ctl_gen(rng)` for the
    mutator, and `CTL_ENV` (the variable the ctl transport reads, for C
-   reproducers).
+   reproducers). For `fuzz.py run --config-variants`, also
+   `instance_variant(rng, ubsan_halt)`, which returns a random variant
+   string that `Instance(variant=V)` boots, and optionally
+   `variant_text(V)`; V alone must determine what the variant changes.
 
 A compositor that needs no setup and no ctl can be fuzzed without a target
 package: `--target none --compositor "CMD ARGS"` boots it with

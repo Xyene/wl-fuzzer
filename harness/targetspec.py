@@ -8,6 +8,10 @@
     --compositor CMD     run CMD as the compositor with the generic
                          launcher (harness.instance.CommandInstance)
     --client PATH        wlfz-client (default client/build/wlfz-client)
+    --variant V          an instance variant the target knows (sway: config
+                         profiles, see targets/sway/README.md); the engine's
+                         --config-variants picks one per instance and
+                         records it here
 
 A TargetSpec round-trips through JSON so that spawned workers and written
 run.sh scripts rebuild the same compositor.
@@ -30,14 +34,16 @@ DEFAULT_CLIENT = os.path.join(REPO, "client", "build", "wlfz-client")
 
 
 class TargetSpec:
-    FIELDS = ("target", "build", "root", "compositor", "client")
+    FIELDS = ("target", "build", "root", "compositor", "client", "variant")
 
-    def __init__(self, target=None, build=None, root=None, compositor=None, client=None):
+    def __init__(self, target=None, build=None, root=None, compositor=None, client=None,
+                 variant=None):
         self.target = target or os.environ.get("WLFZ_TARGET") or "none"
         self.build = build
         self.root = root
         self.compositor = compositor
         self.client = client or DEFAULT_CLIENT
+        self.variant = variant or None
 
     @staticmethod
     def add_args(ap, build_default=None):
@@ -48,6 +54,8 @@ class TargetSpec:
         ap.add_argument("--compositor", default=None,
                         help="command line of a compositor to run with the generic launcher")
         ap.add_argument("--client", default=None, help="wlfz-client binary")
+        ap.add_argument("--variant", default=None,
+                        help="instance variant known to the target (e.g. sway config profiles)")
 
     @classmethod
     def from_args(cls, a):
@@ -72,7 +80,7 @@ class TargetSpec:
     def cli_args(self):
         """Arguments that recreate this spec on another tool's command line."""
         out = ["--target", self.target]
-        for k in ("build", "root", "compositor"):
+        for k in ("build", "root", "compositor", "variant"):
             v = getattr(self, k)
             if v:
                 out += ["--" + k, v]
@@ -89,8 +97,16 @@ class TargetSpec:
                 return f[len("target-"):]
         return None
 
+    def with_variant(self, variant):
+        """A copy of this spec with another instance variant."""
+        d = {k: getattr(self, k) for k in self.FIELDS}
+        d["variant"] = variant
+        return TargetSpec(**d)
+
     def instance(self, worker_id=0, coverage=True, **kw):
         if self.compositor:
+            if self.variant:
+                raise SystemExit("--variant needs a target launcher, not --compositor")
             return CommandInstance(shlex.split(self.compositor), worker_id=worker_id,
                                    coverage=coverage, **kw)
         Inst = getattr(self.module(), "Instance", None)
@@ -100,4 +116,6 @@ class TargetSpec:
             kw["build"] = self.build
         if self.root:
             kw["root"] = self.root
+        if self.variant:
+            kw["variant"] = self.variant
         return Inst(worker_id=worker_id, coverage=coverage, **kw)
