@@ -9,6 +9,8 @@ $WLFZ_SWAY_BUILDS/inst-VARIANT/opt/sway (default targets/sway/build/):
     asan-input / planted-input / plain-input
              the same plus synth-input.patch (the `synth` command: synthetic
              keyboard, pointer, touch, tablet and switch devices)
+    *-xwl    any of the above built with Xwayland forced on; instances run
+             Xwayland (see xwl.py; planted-xwl adds planted-xwl.patch)
 A build name may also be given as root=PATH (an installed prefix).
 """
 
@@ -21,13 +23,16 @@ import struct
 from harness import classify
 from harness.instance import Instance
 from targets.sway import variants
+from targets.sway import xwl
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 BUILD_DIR = os.environ.get("WLFZ_SWAY_BUILDS", os.path.join(HERE, "build"))
-VARIANTS = ("asan", "planted", "plain", "asan-input", "planted-input", "plain-input")
-SANITIZED = {"asan", "planted", "asan-input", "planted-input"}
+_BASE_VARIANTS = ("asan", "planted", "plain", "asan-input", "planted-input", "plain-input")
+VARIANTS = _BASE_VARIANTS + tuple(v + "-xwl" for v in _BASE_VARIANTS)
+SANITIZED = {v + x for v in ("asan", "planted", "asan-input", "planted-input")
+             for x in ("", "-xwl")}
 
-CONFIG = """xwayland disable
+CONFIG = """xwayland {xwayland}
 swaybg_command -
 output HEADLESS-1 resolution 1280x800
 """
@@ -94,10 +99,26 @@ def has_synth_input(build=None, root=None):
     if root is None:
         if not build:
             return False
-        if build.endswith("-input"):
+        if build.endswith("-input") or build.endswith("-input-xwl"):
             return True
         root = build_root(build)
     return bool(build_info(root).get("synth_input"))
+
+
+def has_xwayland(build=None, root=None):
+    """Whether instances run Xwayland: a *-xwl build (build.json says
+    "xwayland"), or WLFZ_SWAY_XWAYLAND=1 for any build that has it
+    compiled in; WLFZ_SWAY_XWAYLAND=0 turns it off."""
+    v = os.environ.get("WLFZ_SWAY_XWAYLAND")
+    if v in ("0", "1"):
+        return v == "1"
+    if root is None:
+        if not build:
+            return False
+        if build.endswith("-xwl"):
+            return True
+        root = build_root(build)
+    return bool(build_info(root).get("xwayland"))
 
 
 def ipc_request(sock_path, msg_type, payload=b"", timeout=2.0):
@@ -149,11 +170,14 @@ class SwayInstance(Instance):
         self.synth_input = has_synth_input(root=root)
         # config profiles appended to the config (variants.py)
         self.variant = variants.canonical(variant) if variant else None
+        self.xwayland = has_xwayland(build=build if root == build_root(build) else None,
+                                     root=root)
+        self._xwl_status = None
         # Use the plain build's (same version, no ASan/trace-pc) libpixman:
         # drops ~900 rendering-only edges from the map.
         self.uninstrumented_pixman = uninstrumented_pixman and self.sanitized
         self.plain_root = plain_root or build_root(
-            "plain-input" if build.endswith("-input") else "plain")
+            "plain-input" if has_synth_input(build=build) else "plain")
 
     def argv(self):
         return [os.path.join(self.root, "bin/sway"), "-c", os.path.join(self.dir, "config")] + \
@@ -161,7 +185,7 @@ class SwayInstance(Instance):
 
     def setup(self, env):
         with open(os.path.join(self.dir, "config"), "w") as f:
-            f.write(CONFIG)
+            f.write(CONFIG.format(xwayland="force" if self.xwayland else "disable"))
             if self.synth_input:
                 f.write(INPUT_CONFIG)
                 bg = os.environ.get("WLFZ_SWAY_BINDGESTURE")
@@ -173,6 +197,9 @@ class SwayInstance(Instance):
             "WLR_RENDERER": "pixman",
             "WLR_LIBINPUT_NO_DEVICES": "1",
         })
+        if self.xwayland:
+            env["WLR_XWAYLAND"] = xwl.write_wrapper(self.dir)
+            env["WLFZ_XWL_DIR"] = self.dir
 
     def lib_path(self):
         p = [os.path.join(self.root, "lib/x86_64-linux-gnu"), os.path.join(self.root, "lib")]
@@ -192,8 +219,31 @@ class SwayInstance(Instance):
             elif n.startswith("sway-ipc.") and n.endswith(".sock"):
                 sock = os.path.join(run_dir, n)
         if wl and sock and ipc_request(sock, IPC_GET_VERSION, timeout=0.5) is not None:
-            return {"WAYLAND_DISPLAY": wl, "XDG_RUNTIME_DIR": run_dir, "SWAYSOCK": sock}
+            env = {"WAYLAND_DISPLAY": wl, "XDG_RUNTIME_DIR": run_dir, "SWAYSOCK": sock}
+            if self.xwayland:
+                x = xwl.ready_env(self.proc.pid)
+                if x is None:
+                    return None
+                env.update(x)
+            return env
         return None
+
+    def settle(self, timeout=2.0):
+        """As the base class; with Xwayland, also "dead" when sway lives
+        but its Xwayland exited (status() then says kind "xwayland")."""
+        r = super().settle(timeout)
+        if r == "ok" and self.xwayland and self.dir:
+            if self._xwl_status is None:
+                self._xwl_status = xwl.classify_death(self.dir)
+            if self._xwl_status:
+                return "dead"
+        return r
+
+    def status(self):
+        st = super().status()
+        if st is None and self._xwl_status is not None:
+            return self._xwl_status
+        return st
 
     def probe(self, timeout):
         return ipc_request(self._env.get("SWAYSOCK", ""), IPC_GET_VERSION,
