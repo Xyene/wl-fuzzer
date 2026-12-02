@@ -244,7 +244,6 @@ def summarize(d):
 
     vac = {"timeout": 0, "skips": 0, "boot": 0, "ctl_failed": 0}
     skips = {}
-    ctlfail = {}
     for r in rows:
         if r.get("boot_error"):
             vac["boot"] += 1
@@ -271,13 +270,11 @@ def summarize(d):
                 vac["skips"] += 1
                 for k, v in bad.items():
                     skips[k] = skips.get(k, 0) + v
+            # op indices of ctl commands that failed (e.g. a synth target
+            # missing in this state); counted per program
             if res.get("ctl_failed"):
                 vac["ctl_failed"] += 1
-            for f in res.get("ctl_failed") or []:
-                k = re.sub(r"@[a-z]+(:[0-9]+)?(:[a-z:]+)?|-?\d+", "_", str(f))[:90]
-                ctlfail[k] = ctlfail.get(k, 0) + 1
-    out = {"programs": len(rows), "vacuous": vac, "skips": skips, "buckets": sorted(b.values(), key=lambda e: (e["kind"], -e["n"])),
-           "ctl_failed_top": sorted(ctlfail.items(), key=lambda kv: -kv[1])[:60]}
+    out = {"programs": len(rows), "vacuous": vac, "skips": skips, "buckets": sorted(b.values(), key=lambda e: (e["kind"], -e["n"]))}
     with open(os.path.join(d, "buckets.json"), "w") as f:
         json.dump(out, f, indent=1)
     for e in out["buckets"]:
