@@ -6,11 +6,19 @@ buggy or hostile, X client sends to that window manager: windows of every
 kind and their lifecycles, the ICCCM/EWMH properties wlroots' XWM reads,
 EWMH client messages, configure requests, focus and selections.
 
+With input=True (fuzz.py --x11-input) it also does what X clients do with
+input: event masks with key and pointer events, SetInputFocus with each
+revert mode, keyboard and pointer grabs (also on the root, as dmenu does),
+pointer warps, and override-redirect windows without a window type that
+take the focus and grab the keyboard. With input=False it draws exactly
+the random numbers it drew before input existed, so existing seeds and
+campaigns generate the same programs.
+
 Values are those an X client can put on the wire: sizes and positions stay
 within X11's CARD16/INT16, and the generator prefers ordinary values (a
 640x480 window, min size 200x100) over edge ones (0, 65535, min > max).
 
-    g = X11Gen(weight=6)
+    g = X11Gen(weight=6, input=False)
     g.mutate(prog, rng)           # one change to a Program, in place
     g.snippet(rng, st) -> [Line]  # a coherent sequence
 """
@@ -39,6 +47,13 @@ POS = [0, 10, 100, 300, -50, 1000, 1279, -32768, 32767]
 SELECTIONS = ["CLIPBOARD", "PRIMARY", "XdndSelection"]
 TARGETS = ["UTF8_STRING", "TEXT", "STRING", "TARGETS", "text/plain", "text/uri-list",
            "INCR", "MULTIPLE", "TIMESTAMP"]
+
+# event masks real clients select: a menu, a toolkit window, a game
+EV_MASKS = ["key,focus", "key,button,focus,structure,property",
+            "key,button,motion,enter,focus,structure,property,exposure",
+            "button,motion,enter,structure", "structure,property,focus"]
+PTR_MASKS = ["button", "button,motion", "button,motion,enter"]
+WARP = [0, 1, 10, 100, 199, 300]
 
 _CONNECT_RE = re.compile(r"^x[0-3]$")
 
@@ -111,8 +126,9 @@ def X(*fields):
 
 
 class X11Gen:
-    def __init__(self, weight=6):
+    def __init__(self, weight=6, input=False):
         self.weight = weight
+        self.input = input
 
     # ---- properties -------------------------------------------------------
 
@@ -286,6 +302,13 @@ class X11Gen:
             flags.append("or")
         elif kind == "io":
             flags.append("io")
+        # input: a menu like dmenu's, which has no window type (so the
+        # compositor focuses it on map) and takes the keyboard
+        grabber = False
+        if self.input:
+            if rng.random() < 0.4:
+                flags.append("ev=" + rng.choice(EV_MASKS))
+            grabber = kind in ("popup", "normal") and rng.random() < 0.35
         out.append(X("create", conn, name, parent, _pos(rng) if kind == "popup" else 0,
                      _pos(rng) if kind == "popup" else 0, _size(rng), _size(rng), *flags))
         st.windows.append((name, conn, parent == "root"))
@@ -295,15 +318,42 @@ class X11Gen:
             if tops:
                 out.append(X("prop", name, "WM_TRANSIENT_FOR", "WINDOW", 32,
                              "w:" + rng.choice(tops)))
-        elif kind == "popup":
+        elif kind == "popup" and not (grabber and rng.random() < 0.6):
             out.append(X("prop", name, "_NET_WM_WINDOW_TYPE", "ATOM", 32,
                          "a:_NET_WM_WINDOW_TYPE_" + rng.choice(
                              ["POPUP_MENU", "TOOLTIP", "DROPDOWN_MENU", "COMBO", "DND"])))
         for _ in range(rng.choice([0, 1, 1, 2, 3])):
             out.append(self.prop_line(rng, name, st))
         out.append(X("map", name))
+        if grabber:
+            # a managed window is viewable only once the WM mapped it
+            out.append(X("sync", conn))
+            out.append(X("focus", name, "revert=" + rng.choice(["parent", "pointer", "none"])))
+            out.append(X("grab", conn, rng.choice([name, name, "root"]), "kbd",
+                         *(["owner"] if rng.random() < 0.5 else [])))
         out.append(X("sync", conn))
         return out
+
+    def input_line(self, rng, conn, w, st):
+        """One input op of an X client (input=True only)."""
+        kind = rng.choice(["grab_kbd", "grab_kbd", "grab_ptr", "ungrab", "focus", "focus",
+                           "select", "warp"])
+        where = w if rng.random() < 0.75 else "root"
+        if kind == "grab_kbd":
+            return X("grab", conn, where, "kbd", *(["owner"] if rng.random() < 0.5 else []))
+        if kind == "grab_ptr":
+            extra = ["owner"] if rng.random() < 0.5 else []
+            if rng.random() < 0.3:
+                extra.append("confine=" + rng.choice([w, "root"]))
+            extra.append("ev=" + rng.choice(PTR_MASKS))
+            return X("grab", conn, where, "ptr", *extra)
+        if kind == "ungrab":
+            return X("ungrab", conn, rng.choice(["kbd", "ptr"]))
+        if kind == "focus":
+            return X("focus", w, "revert=" + rng.choice(["parent", "pointer", "none"]))
+        if kind == "select":
+            return X("select", conn, where, rng.choice(EV_MASKS))
+        return X("warp", conn, where, rng.choice(WARP), rng.choice(WARP))
 
     def single(self, rng, st):
         wins = st.live()
@@ -311,6 +361,11 @@ class X11Gen:
             return self.window_snippet(rng, st)
         w = rng.choice(wins)
         conn = next(c for n, c, _t in st.windows if n == w)
+        if self.input and rng.random() < 0.25:
+            out = [self.input_line(rng, conn, w, st)]
+            if rng.random() < 0.6:
+                out.append(X("sync", conn))
+            return out
         r = rng.random()
         if r < 0.35:
             out = [self.prop_line(rng, w, st)]
@@ -384,6 +439,8 @@ class X11Gen:
             prog.lines[i] = self.msg_line(rng, f[1], f[2], st)
         elif f and f[0] == "configure" and len(f) >= 2:
             prog.lines[i] = self.configure_line(rng, f[1], st)
+        elif self.input and f and f[0] == "warp" and len(f) == 5:
+            l.set_field(rng.choice([3, 4]), str(rng.choice(WARP + POS)))
         elif f and f[0] == "create" and len(f) >= 8:
             k = rng.choice([4, 5, 6, 7])
             l.set_field(k, str(_pos(rng) if k < 6 else _size(rng)))
