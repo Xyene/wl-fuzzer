@@ -30,5 +30,10 @@ bool x11_used(void);
 /* the "x11" result object as JSON text into buf (NUL-terminated, cut at
  * size); call before x11_program_end's state is reset by the next begin */
 void x11_result_json(char *buf, size_t size);
+/* the index of the op being run, for the event log (`x11 log`); the
+ * final sync uses the op count */
+void x11_set_op(int op_index);
+/* print logged events to stderr, like the client's --trace */
+void x11_set_trace(bool on);
 
 #endif
