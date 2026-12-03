@@ -178,7 +178,7 @@ def run_one(root, client, progs, wid, settle=2.0, ctimeout=10.0):
                 for d in r.get("protocol_errors") or []:
                     res["proto"].append("%s: %s" % (d.get("interface"), str(d.get("message"))[:200]))
                 e["result"] = {k: r.get(k) for k in ("ops_executed", "ops_total", "parse_error",
-                                                      "timeout", "ctl_failed") if k in r}
+                                                      "timeout", "ctl_failed", "x11") if k in r}
                 sk = r.get("skipped") or []
                 hist = {}
                 for item in sk:

@@ -312,6 +312,12 @@ Off by default. It is on for `*-xwl` builds (`build.json` has
   pointer `warp`, and override-redirect menus without a window type that
   take the focus and grab the keyboard. Keys and clicks come from the
   `synth` ctl commands of `-input` builds.
+- `sweeps/gen_sweep.py --x11` adds X states (an override-redirect window
+  holding the keyboard over a layout or on an empty workspace, a menu, a
+  managed X window, a locked session over a grabbing window) and X
+  sequences (activate, lock, map while locked, unmap, ungrab, pointer
+  grab, click, warp, destroy while grabbed). x0 logs its events (`x11 log`), so
+  results show which X window got which key.
 
 `tests/test_xwl_live.py seeds|kill|planted` checks the seeds (each has a
 positive check: `[criteria] mark` ctl commands that must match or fail,
