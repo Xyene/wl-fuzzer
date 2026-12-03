@@ -11,6 +11,11 @@ an X11-enabled wlfz-client, and /usr/bin/Xwayland):
   test_xwl_live.py kill    [--build B | --root P]
       SIGSEGV to Xwayland: status kind "xwayland" (not a sway crash), and
       the next boot works
+  test_xwl_live.py input   [--build B | --root P]
+      the input ops: event masks, select, focus, keyboard and pointer
+      grabs (statuses in the result), warp, ungrab, and the event log of
+      `x11 log` (with synth keys on -input builds: KeyPress in the log);
+      the same program without `log` has no log in its result
   test_xwl_live.py planted --build planted[-input]-xwl
       the planted X1 bug (an X window titled WLFZ_PLANTED_X1): kind asan,
       stack_sig starting with wlfz_planted_x1, and the near miss is clean
@@ -297,10 +302,93 @@ def cmd_planted(a):
     return 1 if errs else 0
 
 
+INPUT = """# wlfz v1
+{synth_add}x11 connect x0
+{log}x11 select x0 root property
+x11 create x0 w0 root 0 0 640 480 ev=key,button,focus,structure,property
+x11 prop w0 WM_NAME STRING 8 s:"wlfz-input"
+x11 map w0
+x11 sync x0
+wait 50
+x11 sync x0
+x11 create x0 p0 root 100 100 200 150 or ev=key,button,enter,focus,structure
+x11 map p0
+x11 sync x0
+x11 focus p0 revert=parent
+x11 grab x0 p0 kbd
+x11 grab x0 root ptr owner ev=button,motion
+x11 warp x0 p0 10 10
+x11 sync x0
+{keys}x11 ungrab x0 ptr
+x11 ungrab x0 kbd
+x11 unmap p0
+x11 sync x0
+x11 grab x0 p0 kbd
+x11 sync x0
+"""
+
+
+def cmd_input(a):
+    from targets.sway.instance import has_synth_input
+    spec = spec_of(a)
+    synth = has_synth_input(build=a.build, root=a.root)
+    out = tempfile.mkdtemp(prefix="xwl-input-")
+    errs = []
+    results = {}
+    for name, log in (("log", "x11 log x0\n"), ("nolog", "")):
+        p = os.path.join(out, name + ".wlfz")
+        with open(p, "w") as f:
+            f.write(INPUT.format(
+                log=log, synth_add='ctl "synth add kbd"\n' if synth else "",
+                keys='ctl "synth kbd tap KEY_A"\nx11 sync x0\n' if synth else ""))
+        inst = spec.instance(worker_id=93, coverage=False)
+        inst.start(timeout=30)
+        try:
+            env = dict(os.environ)
+            env.update(inst.env())
+            rc, r = run_client(env, spec.client, p, out)
+            if inst.settle(timeout=3.0) != "ok" or inst.status():
+                errs.append("%s: compositor not ok: %s" % (name, inst.status()))
+        finally:
+            inst.stop()
+        results[name] = r
+        if rc != 0 or r["skipped"] or r["ops_executed"] != r["ops_total"]:
+            errs.append("%s: rc %d, %d of %d ops, skipped %s" % (
+                name, rc, r["ops_executed"], r["ops_total"], r["skipped"]))
+        x = r.get("x11") or {}
+        reads = x.get("read", {})
+        for k, v in (("p0.grab_kbd", "success"), ("root.grab_ptr", "success"),
+                     ("p0.grab_kbd.2", "not_viewable")):
+            if reads.get(k) != v:
+                errs.append("%s: read %s = %r, want %r" % (name, k, reads.get(k), v))
+        if x.get("errors"):
+            errs.append("%s: X errors %s" % (name, x.get("events")))
+    log = results["log"].get("x11", {}).get("log")
+    print("log:\n  " + "\n  ".join(log or []))
+    want = [r"^\d+ x0 MapNotify w0 or=0$", r"^\d+ x0 MapNotify p0 or=1$",
+            r"^\d+ x0 ConfigureNotify w0 ", r"^\d+ x0 FocusIn p0 ",
+            r"^\d+ x0 PropertyNotify root _NET_ACTIVE_WINDOW new$",
+            r"^\d+ x0 UnmapNotify p0$"]
+    if synth:
+        want += [r"^\d+ x0 KeyPress p0 key=38 state=0$", r"^\d+ x0 KeyRelease p0 key=38 "]
+    for w in want:
+        if not any(re.search(w, l) for l in log or []):
+            errs.append("log: no line matching %s" % w)
+    total = results["log"]["ops_total"]
+    if any(int(l.split()[0]) > total for l in log or []):
+        errs.append("log: op index past ops_total")
+    if "log" in (results["nolog"].get("x11") or {}):
+        errs.append("nolog: result has a log")
+    for e in errs:
+        print("FAIL " + e)
+    print("input%s: %s" % (" (with synth keys)" if synth else "", "ok" if not errs else "FAIL"))
+    return 1 if errs else 0
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("what", choices=("seeds", "kill", "planted"))
+    ap.add_argument("what", choices=("seeds", "kill", "planted", "input"))
     ap.add_argument("--build", default=None)
     ap.add_argument("--root", default=None)
     ap.add_argument("--client", default=os.path.join(REPO, "client", "build", "wlfz-client"))
@@ -309,7 +397,8 @@ def main():
     a = ap.parse_args()
     if not a.build and not a.root:
         a.build = "asan-xwl"
-    sys.exit({"seeds": cmd_seeds, "kill": cmd_kill, "planted": cmd_planted}[a.what](a))
+    sys.exit({"seeds": cmd_seeds, "kill": cmd_kill, "planted": cmd_planted,
+              "input": cmd_input}[a.what](a))
 
 
 if __name__ == "__main__":
