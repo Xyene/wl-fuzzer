@@ -490,12 +490,19 @@ the planted X1 bug.
 
 | build | what |
 |---|---|
-| `asan` | sway + wlroots, libwayland, libxkbcommon, libdrm, pixman: `-fsanitize=address,undefined -fno-omit-frame-pointer -fsanitize-coverage=trace-pc`, every DSO links `libcov_shim.so` |
+| `asan` | sway + wlroots, libwayland, libxkbcommon, libdrm, pixman: `-fsanitize=address,undefined,float-cast-overflow -fno-omit-frame-pointer -fsanitize-coverage=trace-pc`, every DSO links `libcov_shim.so` |
 | `planted` | same + `planted.patch` (only `sway/desktop/xdg_shell.c`) |
 | `plain` | no coverage, no sanitizers, for triage |
 | `asan-input`, `planted-input`, `plain-input` | the same + `synth-input.patch` (see synth above) |
 | `*-ndebug` (`asan-ndebug`, `asan-input-ndebug`, ...) | the same with `-Db_ndebug=true` (and `-Dwlroots:tests=false`) for sway and every subproject, as distributions ship sway; see [Release builds](#release-builds-ndebug) |
 | `*-xwl` (`asan-xwl`, `asan-input-xwl`, `planted-xwl`, ...) | the same with `-Dwlroots:xwayland=enabled` (sway follows wlroots); `planted*-xwl` adds `planted-xwl.patch`; instances run Xwayland |
+
+`WLFZ_SWAY_FLOAT_SAN` is the `-fsanitize=` list of UBSan's float checks
+for the sanitized builds: `float-cast-overflow` by default (GCC's
+`-fsanitize=undefined` leaves it out, so a NaN converted to int went
+unreported), empty for none. `float-divide-by-zero` is noisy: sway and
+wlroots divide floats by zero on purpose in several places. A build dir
+set up with other float checks is set up again.
 
 Patched variants build from a copy of the source, `build/src-VARIANT/sway-src`,
 which is redone when a patch's sha256 changes. Every install records its

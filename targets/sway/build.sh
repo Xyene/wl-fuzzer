@@ -53,6 +53,11 @@ mkdir -p "$OUT"
 B=$OUT/build-$V
 I=$OUT/inst-$V
 export ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=print_stacktrace=1
+# UBSan's float checks for the sanitized variants, a -fsanitize= list
+# (empty: none). float-divide-by-zero is left out: sway and wlroots divide
+# floats by zero on purpose (an unused gap for a lone child, scales of an
+# empty box), and it reports several such sites in a few hundred programs
+FLOAT_SAN=${WLFZ_SWAY_FLOAT_SAN-float-cast-overflow}
 ORIG_SRC=$SRC
 
 PATCHES=()
@@ -115,13 +120,24 @@ else
   make -s -C "$REPO/coverage"
   COV=$REPO/coverage/build
   SAN="-fno-omit-frame-pointer"
+  # GCC's -fsanitize=undefined leaves out float-cast-overflow: a NaN or
+  # out-of-range double converted to int is UB that it doesn't report
+  if [ -n "$FLOAT_SAN" ]; then SAN="$SAN -fsanitize=$FLOAT_SAN"; fi
   LINK="-L$COV -Wl,-rpath,$COV -Wl,--no-as-needed -lcov_shim -Wl,--as-needed"
+  # a build dir set up with other float checks (none, before they were
+  # added) is set up again
+  if [ -f "$B/build.ninja" ] && [ "$(cat "$B/.wlfz-float-san" 2>/dev/null)" != "$FLOAT_SAN" ]; then
+    rm -rf "$B"
+  fi
   # -Dpixman:c_args does not take effect: pixman is instrumented too; the
   # harness can swap in the plain build's libpixman (uninstrumented_pixman)
-  [ -f "$B/build.ninja" ] || meson setup "$B" "$SRC" "${COMMON[@]}" \
-    -Db_sanitize=address,undefined -Db_lundef=false \
-    "-Dc_args=$SAN -fsanitize-coverage=trace-pc" "-Dc_link_args=$LINK" \
-    "-Dpixman:c_args=$SAN"
+  if [ ! -f "$B/build.ninja" ]; then
+    meson setup "$B" "$SRC" "${COMMON[@]}" \
+      -Db_sanitize=address,undefined -Db_lundef=false \
+      "-Dc_args=$SAN -fsanitize-coverage=trace-pc" "-Dc_link_args=$LINK" \
+      "-Dpixman:c_args=$SAN"
+    echo "$FLOAT_SAN" > "$B/.wlfz-float-san"
+  fi
 fi
 nice ninja -C "$B"
 rm -rf "$I.new"
@@ -130,14 +146,16 @@ DESTDIR=$I.new meson install -C "$B" --no-rebuild >/dev/null
 # build metadata, read by targets/sway/instance.py
 REV=$(git -C "$ORIG_SRC" rev-parse HEAD 2>/dev/null || cat "$ORIG_SRC/.rev" 2>/dev/null || echo unknown)
 mkdir -p "$I.new/opt/sway/share/wlfz"
+if [ $BASE = plain ]; then FLOAT_SAN=; fi
 python3 - "$I.new/opt/sway/share/wlfz/build.json" "$V" "$ORIG_SRC" "$REV" "$(patch_stamp)" "$XWL" \
-    "$NDEBUG" <<'EOF'
+    "$NDEBUG" "$FLOAT_SAN" <<'EOF'
 import json, sys, time
-out, variant, src, rev, stamp, xwl, ndebug = sys.argv[1:]
+out, variant, src, rev, stamp, xwl, ndebug, float_san = sys.argv[1:]
 patches = [dict(zip(("name", "sha256"), l.split())) for l in stamp.splitlines() if l]
 json.dump({"variant": variant, "sway_src": src, "sway_rev": rev, "patches": patches,
            "synth_input": any(p["name"] == "synth-input.patch" for p in patches),
            "xwayland": xwl == "1", "ndebug": ndebug == "1",
+           "float_sanitize": [f for f in float_san.split(",") if f],
            "built": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())},
           open(out, "w"), indent=1, sort_keys=True)
 EOF
