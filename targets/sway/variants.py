@@ -13,7 +13,9 @@ revision), so a crash's recorded variant gives the same config on replay.
 Every profile sets its own options, disjoint from the other profiles and
 from the bindings in instance.py, so any combination is valid. Every
 command that a binding or rule runs is one the ctl policy allows
-(ctl_allowlist.txt): no exec, reload, exit or mode changes. Values are
+(ctl_allowlist.txt): no exec, reload or exit; only the "modes" profile's
+bindings change mode, and each of its modes binds Escape to `mode
+default`. Values are
 those of real configs and hardware: outputs up to 2560x1600 with
 refresh rates from the ctl allowlist, the synth devices' identifiers, and
 the app_ids/titles the seeds use (wlfz.w0, "wlfz w1", ...).
@@ -366,6 +368,82 @@ def p_outputs(r):
     return _some(r, lines, 3, 10)
 
 
+def p_bar(r):
+    """A bar (one-line `bar ID SUBCOMMAND` form, as sway expands a
+    `bar ID { }` block) with the settings real configs have. sway starts
+    swaybar_command for it; /bin/true stands in for a bar that exits at
+    once, so no bar client runs. Runtime `bar ID mode|hidden_state`
+    commands (ctlgen_cov) and IPC GET_BAR_CONFIG then reach its config."""
+    b = "bar " + r.choice(["bar-0", "wlfz-top"]) + " "
+    lines = [
+        b + "swaybar_command /bin/true",
+        b + "position " + r.choice(["top", "bottom"]),
+        b + "mode " + r.choice(["dock", "hide", "invisible", "overlay"]),
+        b + "hidden_state " + r.choice(["hide", "show"]),
+        b + "modifier " + r.choice(["Mod4", "Mod1", "none"]),
+        b + "height %d" % r.choice([0, 20, 24, 30]),
+        b + "gaps %s" % r.choice(["4", "4 8", "0 0 4 0"]),
+        b + "output " + r.choice(["HEADLESS-1", "*"]),
+        b + "font pango:" + r.choice(["monospace 10", "DejaVu Sans Mono 9"]),
+        b + "pango_markup " + r.choice(["enabled", "disabled"]),
+        b + "workspace_buttons " + r.choice(["yes", "no"]),
+        b + "workspace_min_width %d" % r.choice([0, 30, 50]),
+        b + "strip_workspace_numbers " + r.choice(["yes", "no"]),
+        b + "strip_workspace_name " + r.choice(["yes", "no"]),
+        b + "wrap_scroll " + r.choice(["yes", "no"]),
+        b + "binding_mode_indicator " + r.choice(["yes", "no"]),
+        b + "separator_symbol |",
+        b + "status_padding %d" % r.choice([0, 1, 4]),
+        b + "status_edge_padding %d" % r.choice([0, 3, 6]),
+        b + "bindsym button4 workspace prev_on_output",
+        b + "bindsym --release button5 workspace next_on_output",
+        b + "bindcode 275 nop wlfz_bar_side",
+        b + "colors background #222222",
+        b + "colors statusline #ffffff",
+        b + "colors separator #666666",
+        b + "colors focused_background #000000",
+        b + "colors focused_workspace #4c7899 #285577 #ffffff",
+        b + "colors active_workspace #333333 #5f676a #ffffff",
+        b + "colors inactive_workspace #333333 #222222 #888888",
+        b + "colors urgent_workspace #2f343a #900000 #ffffff",
+        b + "colors binding_mode #2f343a #900000 #ffffff",
+    ]
+    return lines[:1] + _some(r, lines[1:], 4, 16)
+
+
+def p_modes(r):
+    """Binding modes `resize` and `nav` (one-line `mode NAME bindsym ...`
+    form, as sway expands a `mode NAME { }` block), each with a way back
+    to the default mode; runtime `mode` commands (ctlgen_cov) switch to
+    them. Keys are ones the synth keyboard presses."""
+    m = "mode " + r.choice(["resize", "--pango_markup resize"]) + " "
+    resize = [
+        m + "bindsym Left resize shrink width 10 px",
+        m + "bindsym Right resize grow width 10 px",
+        m + "bindsym Up resize shrink height 10 px",
+        m + "bindsym Down resize grow height 10 px",
+        m + "bindsym Shift+Left resize shrink width 50 px",
+        m + "bindsym a nop wlfz_mode_a",
+        m + "bindcode 24 kill",
+        m + "bindsym --release q nop wlfz_mode_q",
+        m + "bindsym button3 floating toggle",
+        m + "bindsym Return mode default",
+    ]
+    nav = [
+        "mode nav bindsym Left focus left",
+        "mode nav bindsym Right focus right",
+        "mode nav bindsym f fullscreen toggle",
+        "mode nav bindsym x move scratchpad",
+        "mode nav bindsym Tab focus next",
+        "mode nav bindsym 1 workspace number 1",
+        "mode nav bindsym Shift+1 move container to workspace number 1",
+    ]
+    out = [m + "bindsym Escape mode default"] + _some(r, resize, 2, 6)
+    if r.random() < 0.7:
+        out += ["mode nav bindsym Escape mode default"] + _some(r, nav, 2, 5)
+    return out
+
+
 PROFILES = {
     "bindings": p_bindings,
     "gestures": p_gestures,
@@ -375,6 +453,8 @@ PROFILES = {
     "input": p_input,
     "seats": p_seats,
     "outputs": p_outputs,
+    "bar": p_bar,
+    "modes": p_modes,
 }
 
 
