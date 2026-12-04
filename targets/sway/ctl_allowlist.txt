@@ -62,6 +62,8 @@ show_marks (yes|no)
 popup_during_fullscreen (smart|ignore|leave_fullscreen)
 # ---- outputs (headless backend) ----
 create_output
+# hot-unplug: destroys the output (`-` is the focused output, and sway refuses `*`)
+output (-|HEADLESS-[0-9]{1,2}) unplug
 output (\*|HEADLESS-[0-9]{1,2}) (enable|disable|toggle|dpms (on|off|toggle)|power (on|off|toggle))
 output (\*|HEADLESS-[0-9]{1,2}) transform (normal|90|180|270|flipped|flipped-90|flipped-180|flipped-270)( (clockwise|anticlockwise))?
 output (\*|HEADLESS-[0-9]{1,2}) scale (0\.5|0\.75|[1-3](\.(0|25|5|75))?|4(\.0)?)

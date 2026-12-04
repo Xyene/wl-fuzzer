@@ -93,7 +93,7 @@ def ctl_samples():
         "resize set width 400 px", "resize grow width 50 px",
         "kill", "sticky enable", "sticky disable",
         "mark m1", "unmark", "focus mode_toggle",
-        "create_output", "scratchpad show", "move scratchpad",
+        "create_output", "output - unplug", "scratchpad show", "move scratchpad",
         "gaps inner all set 5", "title_format %title",
         "nop test", "workspace prev", "workspace next",
     ]

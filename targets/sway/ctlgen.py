@@ -78,9 +78,26 @@ def _units(r):
     return r.choice(["", " px", " ppt"])
 
 
+# Output hot-unplug: `output NAME unplug` destroys the wlr_output, as the
+# DRM backend does when a cable is pulled, and `create_output` plugs one
+# back in, so both the destroy and the create paths run. Headless output
+# names count up and are never reused (HEADLESS-2 unplugged, the next
+# create_output makes HEADLESS-3 or later), so half the unplugs name the
+# focused output (`-`, which `focus output` picks) instead of a number.
+UNPLUG_OUTS = OUTS + ["HEADLESS-4", "HEADLESS-5", "HEADLESS-6"]
+
+
+def gen_unplug(r: random.Random) -> str:
+    if r.random() < 0.35:
+        return "create_output"
+    if r.random() < 0.5:
+        return "output - unplug"
+    return "output %s unplug" % r.choice(UNPLUG_OUTS)
+
+
 def gen(r: random.Random) -> str:
     c = _crit(r) if r.random() < 0.35 else ""
-    t = r.randrange(40)
+    t = r.randrange(41)
     if t == 0:
         return c + "focus " + r.choice(DIRS + ["parent", "child", "next", "prev", "next sibling", "prev sibling", "floating", "tiling", "mode_toggle"])
     if t == 1:
@@ -162,6 +179,8 @@ def gen(r: random.Random) -> str:
             r.choice(["-1", "0", "1", "50", "9999"]), r.choice(["-1", "0", "1", "50", "9999"]))
     if t == 26:
         return "create_output"
+    if t == 40:
+        return gen_unplug(r)
     o = "output " + r.choice(["*"] + OUTS) + " "
     if t == 27:
         return o + r.choice(["enable", "disable", "toggle", "dpms on", "dpms off", "dpms toggle", "power on", "power off", "power toggle"])
