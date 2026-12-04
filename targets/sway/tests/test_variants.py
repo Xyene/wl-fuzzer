@@ -35,20 +35,37 @@ def check(name, cond, detail=""):
         FAIL += 1
 
 
-DENY = ("exec", "exit", "bind", "include", "swaybg", "swaynag",
-        "for_window", "bar", " bg ", "background", "input ")
+DENY = ("exec", "exit", "include", "swaybg", "swaybar", "status_command",
+        "swaynag", "for_window", "xkb_file")
+CHAIN_MAX = 3
 ALLOW = [re.compile("^(%s)$" % p)
          for p in targets.ctl_policy_regexes(targets.load("sway"))]
 
 
+def split_commands(cmd):
+    """sway's command list: split at ',' and ';' outside double quotes;
+    [] when the quotes are unbalanced."""
+    parts, cur, quoted = [], "", False
+    for ch in cmd:
+        if ch == '"':
+            quoted = not quoted
+        if ch in ",;" and not quoted:
+            parts.append(cur)
+            cur = ""
+        else:
+            cur += ch
+    return [] if quoted else parts + [cur]
+
+
 def policy_ok(cmd):
     """ctl_policy.c target_ctl_allowed in Python."""
-    if not cmd or len(cmd) > 1024 or any(ord(c) < 0x20 or ord(c) >= 0x7f or c in ";,"
-                                         for c in cmd):
+    if not cmd or len(cmd) > 1024 or any(ord(c) < 0x20 or ord(c) >= 0x7f for c in cmd):
         return False
     if any(w in cmd for w in DENY):
         return False
-    return any(r.match(cmd) for r in ALLOW)
+    parts = split_commands(cmd)
+    return 0 < len(parts) <= CHAIN_MAX and all(any(r.match(c.strip(" ")) for r in ALLOW)
+                                           for c in parts)
 
 
 BIND = ("bindsym", "bindcode", "bindswitch", "bindgesture")

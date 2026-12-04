@@ -29,6 +29,21 @@ RAW_GARBAGE = ["00000000", "ffffffff", "deadbeef", "01000000ffffffff",
                "0000000008000000", "41414141", "", "00", "ff" * 16]
 
 
+def split_commands(cmd):
+    """a sway/i3 command list: split at ',' and ';' outside double quotes;
+    [] when the quotes are unbalanced."""
+    parts, cur, quoted = [], "", False
+    for ch in cmd:
+        if ch == '"':
+            quoted = not quoted
+        if ch in ",;" and not quoted:
+            parts.append(cur)
+            cur = ""
+        else:
+            cur += ch
+    return [] if quoted else parts + [cur]
+
+
 class Ctl:
     """The `ctl` commands the mutator may insert for a target.
 
@@ -39,10 +54,15 @@ class Ctl:
     gen        optional fn(rng) -> command
     gen_ratio  fraction of insertions drawn from gen instead of samples
     weight     mutator weight of m_ctl
+    chain_max  commands per command list: above 1, a command may join up to
+               chain_max commands with ',' or ';' (sway, i3), each of which
+               must match on its own, without the spaces around it
     """
 
-    def __init__(self, allow=(), samples=(), gen=None, gen_ratio=0.0, weight=4):
+    def __init__(self, allow=(), samples=(), gen=None, gen_ratio=0.0, weight=4,
+                 chain_max=1):
         self.allow = [re.compile(p) for p in allow]
+        self.chain_max = chain_max
         self.samples = list(samples)
         self.gen = gen
         self.gen_ratio = gen_ratio if gen else 0.0
@@ -684,7 +704,10 @@ class Mutator:
     def _ctl_ok(self, cmd):
         if not self.ctl.allow:
             return False
-        return any(p.fullmatch(cmd) for p in self.ctl.allow)
+        parts = split_commands(cmd) if self.ctl.chain_max > 1 else [cmd]
+        if not parts or len(parts) > self.ctl.chain_max:
+            return False
+        return all(any(p.fullmatch(c.strip(" ")) for p in self.ctl.allow) for c in parts)
 
     # -- from-scratch generator --------------------------------------------
 

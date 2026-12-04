@@ -1,9 +1,16 @@
 /* sway ctl policy: an allowlist of IPC commands (ctl_allowlist.txt), one
  * POSIX ERE per line, each implicitly anchored as ^(RE)$. Lines starting
  * with '#' and blank lines are ignored.
- * Defence in depth, applied before the regexes: commands containing
- * ';' ',' or any control/non-ASCII byte (sway command chaining / parser
- * confusion), or a denied keyword, are always rejected. */
+ * A command may be a sway command list of up to CHAIN_MAX commands
+ * joined by ',' (the next command keeps the criteria) or ';' (criteria
+ * reset) outside double quotes (which must be balanced), as sway
+ * splits them, the way users
+ * write them in bindings and swaymsg calls; each
+ * command of the list, without the spaces around it, must match on its
+ * own.
+ * Defence in depth, applied before the regexes: commands containing any
+ * control/non-ASCII byte (parser confusion), or a denied keyword, are
+ * always rejected. */
 #define _GNU_SOURCE
 #include <regex.h>
 #include <stdio.h>
@@ -15,15 +22,19 @@
 const char *const target_name = "sway";
 const char *const target_policy_file = "ctl_allowlist.txt";
 
+#define CHAIN_MAX 3
+
 static regex_t *res;
 static int nres;
 static bool loaded;
 
-/* "reload" is not denied: it re-reads the instance's own config file,
- * and the allowlist only has it as the whole command. */
+/* bind*, bar, input and output background commands are not denied:
+ * the allowlist has them only with fixed keys, bars, devices, solid
+ * colours and allowlisted bound commands (ctl_allowlist.txt).
+ * "reload" is not denied: it re-reads the instance's own config file. */
 static const char *const deny_words[] = {
-	"exec", "exit", "bind", "include", "swaybg", "swaynag",
-	"for_window", "bar", " bg ", "background", "input ",
+	"exec", "exit", "include", "swaybg", "swaybar", "status_command",
+	"swaynag", "for_window", "xkb_file",
 };
 
 int target_init(const char *path)
@@ -63,6 +74,23 @@ int target_init(const char *path)
 	return 0;
 }
 
+static bool one_allowed(const char *cmd, size_t len)
+{
+	char buf[1025];
+	while (len && cmd[0] == ' ')
+		cmd++, len--;
+	while (len && cmd[len - 1] == ' ')
+		len--;
+	if (!len)
+		return false;
+	memcpy(buf, cmd, len);
+	buf[len] = '\0';
+	for (int i = 0; i < nres; i++)
+		if (regexec(&res[i], buf, 0, NULL, 0) == 0)
+			return true;
+	return false;
+}
+
 bool target_ctl_allowed(const char *cmd, size_t len, const char **why)
 {
 	*why = "ctl_denied";
@@ -70,7 +98,7 @@ bool target_ctl_allowed(const char *cmd, size_t len, const char **why)
 		return false;
 	for (size_t i = 0; i < len; i++) {
 		unsigned char c = (unsigned char)cmd[i];
-		if (c < 0x20 || c >= 0x7f || c == ';' || c == ',')
+		if (c < 0x20 || c >= 0x7f)
 			return false;
 	}
 	if (strlen(cmd) != len)
@@ -78,10 +106,20 @@ bool target_ctl_allowed(const char *cmd, size_t len, const char **why)
 	for (size_t i = 0; i < sizeof deny_words / sizeof deny_words[0]; i++)
 		if (strstr(cmd, deny_words[i]))
 			return false;
-	for (int i = 0; i < nres; i++)
-		if (regexec(&res[i], cmd, 0, NULL, 0) == 0) {
-			*why = NULL;
-			return true;
-		}
-	return false;
+	size_t start = 0;
+	int n = 0;
+	bool quoted = false;
+	for (size_t i = 0; i <= len; i++) {
+		if (i < len && cmd[i] == '"')
+			quoted = !quoted;
+		if (i < len && (quoted || (cmd[i] != ',' && cmd[i] != ';')))
+			continue;
+		if (++n > CHAIN_MAX || !one_allowed(cmd + start, i - start))
+			return false;
+		start = i + 1;
+	}
+	if (quoted)
+		return false;
+	*why = NULL;
+	return true;
 }

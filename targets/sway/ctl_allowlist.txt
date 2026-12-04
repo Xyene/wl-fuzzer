@@ -1,10 +1,14 @@
 # sway ctl allowlist: one POSIX ERE per line, matched against the WHOLE
-# command (the client wraps each as ^(RE)$). Before matching, the client
-# rejects anything containing ';' ',' control/non-ASCII bytes, or the words
-# exec exit bind include swaybg swaynag for_window bar " bg " background
-# "input " (see ctl_policy.c). Never allowed by policy: exec, exec_always,
-# exit, bind*, include, swaybg_command, swaynag_command. `reload` re-reads
-# the instance's own config file (with its variant), as Mod+Shift+c does.
+# command (the client wraps each as ^(RE)$). A command list of up to 3
+# commands joined by ',' or ';' (outside double quotes, as sway splits
+# them) passes when each of its commands does.
+# Before matching, the client rejects anything containing control/non-ASCII
+# bytes or the words exec exit include swaybg swaybar status_command
+# swaynag for_window xkb_file (see ctl_policy.c). Never allowed by policy:
+# exec, exec_always, exit, include, swaybg_command, swaybar_command,
+# swaynag_command, for_window. bind* only bind allowlisted commands to
+# fixed keys. `reload` re-reads the instance's own config file (with its
+# variant), as Mod+Shift+c does.
 # Hardware values are limited to what real devices report:
 # output modes and refresh rates from the lists below (up to 7680x4320,
 # 540 Hz), scales 0.5-4 in steps of 0.25, and synth values in the ranges
@@ -116,3 +120,38 @@ synth tablet (pen|eraser|brush|pencil|airbrush|mouse|lens|totem) drag (-?[0-9]{1
 synth pad (button [0-3] (press|release)|ring 0 (-1|([0-9]{1,2}|[12][0-9]{2}|3[0-5][0-9])(\.[0-9]{1,3})?)|strip 0 (-1|(0(\.[0-9]{1,3})?|1(\.0{1,3})?))|mode [01])
 synth (lid|tabletmode) (on|off|toggle)
 seat (seat0|seat1) attach 0:0:wlfz_synth_((kbd|ptr|touch)_[01]|(tablet|pad|lid|tabletmode)_0)
+# ---- ctlgen_cov.py: input, bar, mode, bindings, output colour, settings ----
+# input: the synth devices by identifier or type; layouts keep "us" first
+input (\*|type:(keyboard|pointer|touchpad|touch|tablet_tool|tablet_pad|switch)|0:0:wlfz_synth_((kbd|ptr|touch)_[01]|(tablet|pad|lid|tabletmode)_0)) xkb_switch_layout (next|prev|[0-3])
+input (type:keyboard|0:0:wlfz_synth_kbd_[01]) (xkb_layout (us|"us,(de|ru|fr|gb|ua)")|xkb_variant (intl|",(nodeadkeys|oss)?")|xkb_options (grp:alt_shift_toggle|caps:escape|ctrl:nocaps|compose:ralt|"caps:escape,compose:ralt"|grp:rctrl_toggle)|xkb_model pc105|xkb_rules evdev|repeat_delay (200|250|300|500|600)|repeat_rate (0|25|30|40|50))
+input (type:(touch|tablet_tool|pointer)|0:0:wlfz_synth_((touch|ptr)_[01]|tablet_0)) (map_to_output (HEADLESS-[0-9]{1,2}|\*)|map_to_region (0 0 1280 800|640 0 640 400|0 0 1920 1080|1280 0 1280 800))
+input (type:tablet_tool|0:0:wlfz_synth_tablet_0) (map_from_region (0\.0x0\.0 1\.0x1\.0|0\.0x0\.0 0\.5x0\.5|0\.1x0\.1 0\.9x0\.9)|tool_mode (pen|eraser|brush|pencil|airbrush|mouse|lens) (absolute|relative))
+input (type:touch|0:0:wlfz_synth_touch_0) calibration_matrix (1 0 0 0 1 0|0 -1 1 1 0 0|-1 0 1 0 -1 1|0 1 0 -1 0 1)
+input (type:(pointer|touchpad)|0:0:wlfz_synth_ptr_[01]) (scroll_factor (0\.5|1|1\.5|2|3)|accel_profile (flat|adaptive)|pointer_accel (-0\.5|0|0\.3|1)|(natural_scroll|left_handed|middle_emulation) (enabled|disabled)|scroll_method (two_finger|edge|on_button_down|none)|scroll_button (BTN_MIDDLE|BTN_SIDE|disable)|rotation_angle (0|90|180|270))
+input type:touchpad ((tap|drag|drag_lock|dwt|dwtp) (enabled|disabled)|tap_button_map (lrm|lmr)|click_method (none|button_areas|clickfinger)|events (enabled|disabled|disabled_on_external_mouse))
+input 0:0:wlfz_synth_(ptr|touch)_1 events (enabled|disabled|toggle)
+# bar: runtime visibility of the bars the "bar" config profile defines
+# (`bar mode VALUE [ID]`; `bar ID mode VALUE` creates a bar for a new ID)
+bar (mode (dock|hide|invisible|overlay|toggle)|hidden_state (hide|show|toggle))( (bar-0|wlfz-top))?
+# mode: the modes of the "modes" config profile
+mode (resize|nav|default|"(resize|nav|default)")
+# runtime bindings: fixed keys, only allowlisted commands
+bindsym( --(release|locked|no-repeat|to-code|inhibited|no-warn)){0,2} (Mod4\+Control\+k|Mod4\+Shift\+F2|Mod1\+F3|Mod4\+Mod1\+a|Mod4\+y|Mod4\+Control\+period) (nop wlfz_rt[0-2]|focus (left|parent)|floating toggle|layout (tabbed|toggle split)|kill|workspace back_and_forth|mode default)
+bindcode( --(release|locked|no-repeat|inhibited|no-warn)){0,2} (Mod4\+Control\+45|Mod4\+Shift\+47|Mod1\+69|118|Mod4\+29) (nop wlfz_rt[0-2]|focus (left|parent)|floating toggle|layout (tabbed|toggle split)|kill|workspace back_and_forth|mode default)
+unbindsym( --to-code| --release)? (Mod4\+Control\+k|Mod4\+Shift\+F2|Mod1\+F3|Mod4\+Mod1\+a|Mod4\+y|Mod4\+Control\+period)
+unbindcode (Mod4\+Control\+45|Mod4\+Shift\+47|Mod1\+69|118|Mod4\+29)
+bindswitch( --(locked|no-warn))? (lid|tablet):(on|off|toggle) nop wlfz_rt[0-2]
+# output: solid colour backgrounds (swaybg_command is "-": nothing runs),
+# colour profile and HDR settings, the subpixel and position forms
+output (\*|HEADLESS-[0-9]{1,2}) (bg|background) #[0-9a-f]{6} solid_color
+output (\*|HEADLESS-[0-9]{1,2}) (color_profile srgb|hdr (on|off|toggle))
+# settings
+font pango:[A-Za-z ]{1,24} ([89]|1[0-4])
+client\.(focused|focused_inactive|unfocused|urgent|focused_tab_title|placeholder)( #[0-9a-f]{6}){3,5}
+title_format [A-Za-z0-9_%() .-]{1,40}
+titlebar_padding ([1-9]|10) [1-4]
+titlebar_border_thickness [0-9]
+mouse_warping (output|container|none)
+workspace_auto_back_and_forth (yes|no)
+workspace( --no-auto-back-and-forth)? (number )?[0-9]:?[a-z]{0,8}
+seat (\*|seat0|-) idle_(inhibit|wake) (keyboard|pointer|touch|tablet_pad|tablet_tool|switch)( (keyboard|pointer|touch|tablet_pad|tablet_tool|switch)){0,5}
