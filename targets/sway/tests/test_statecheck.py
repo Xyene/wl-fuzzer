@@ -254,6 +254,65 @@ check("invalid_json_off", run(s, enabled=S.names("-invalid_utf8")) == [],
       run(s, enabled=S.names("-invalid_utf8")))
 
 
+# geometry: a workspace 1000x800 at 0,0 and a horizontal split in it
+def gws(tiling=(), floating=()):
+    w = ws(10, "1", "HEADLESS-1", tiling=tiling, floating=floating)
+    w["rect"] = {"x": 0, "y": 0, "width": 1000, "height": 800}
+    w["layout"] = "splith"
+    return w
+
+
+def gcon(i, rect, pct, **kw):
+    c = con(i, rect=rect, **kw)
+    c["percent"] = pct
+    return c
+
+
+s = snap([gws([gcon(20, (0, 0, 500, 800), 0.5), gcon(21, (500, 0, 500, 800), 0.5)])])
+check("geom_clean", run(s) == [], run(s))
+# swaywm/sway#7076: NaN fractions spread on arrange; rects are INT_MIN
+INT_MIN = -2147483648
+v76 = snap([gws([gcon(20, (0, 25, INT_MIN, 775), float("nan")),
+                 gcon(21, (INT_MIN, 25, INT_MIN, 775), float("nan"))])])
+v76["invalid_json"] = ["percent"]
+check("geom_7076", run(v76) == ["ipc:invalid_json(percent)"], run(v76))
+s = snap([gws([gcon(20, (0, 0, 1000, 800), 1.0)])])
+s["tree"]["nodes"][1]["nodes"][0]["nodes"][0]["rect"]["x"] = 1 << 30
+check("rect_range", run(s) == ["tree:rect_range(con)"], run(s))
+s["tree"]["nodes"][1]["nodes"][0]["nodes"][0]["rect"]["x"] = (1 << 30) - 1
+check("rect_range_below", run(s) == [], run(s))
+s = snap([gws(floating=[gcon(23, (0, 0, 100, 100), None, floating=True)])])
+# a floating window as big as its client asks (floating_maximum_size -1 x -1)
+s["tree"]["nodes"][1]["nodes"][0]["floating_nodes"][0]["rect"]["width"] = 1 << 30
+check("rect_range_floating_size", run(s) == [], run(s))
+s["tree"]["nodes"][1]["nodes"][0]["floating_nodes"][0]["rect"]["x"] = INT_MIN
+check("rect_range_floating_int_min", run(s) == ["tree:rect_range(floating_con)"], run(s))
+big = gcon(21, (0, 0, 1500, 800), 1.5)
+s = snap([gws([gcon(20, (0, 0, 1000, 800), 1.0, kids=[big], view=False)])])
+check("percent_range", run(s) == ["tree:percent_range(splith)"], run(s))
+fs = gcon(22, (0, 0, 1000, 800), 1.0, fs=1)
+s = snap([gws([gcon(20, (0, 0, 1000, 800), 1.0, kids=[big], view=False), fs])])
+check("percent_range_behind_fullscreen", run(s) == [], run(s))
+# a hidden scratchpad container that is global fullscreen: arrange_root
+# lays out only it
+s = snap([gws([gcon(20, (0, 0, 1000, 800), 1.0, kids=[big], view=False)])],
+         scratch=[con(30, floating=True, fs=2)])
+check("percent_range_global_fullscreen", run(s) == [], run(s))
+s = snap([gws([gcon(20, (0, 0, 1000, 800), 1.0, kids=[big], view=False)])])
+s["tree"]["nodes"][1]["power"] = False
+check("percent_range_powered_off", run(s) == [], run(s))
+neg = gcon(21, (0, 0, 1000, -20), -0.03)
+s = snap([gws([gcon(20, (0, 0, 1000, 800), 1.0, kids=[neg], view=False)])])
+check("percent_range_negative_size", run(s) == [], run(s))
+s = snap([gws(floating=[gcon(23, (0, 0, 2000, 900), 2.25, floating=True)])])
+check("percent_range_floating", run(s) == [], run(s))
+s = snap([gws([gcon(20, (0, 0, 600, 800), 0.6), gcon(21, (400, 0, 600, 800), 0.6)])])
+check("percent_sum", run(s) == ["tree:percent_sum"], run(s))
+w = s["tree"]["nodes"][1]["nodes"][0]
+w["nodes"].append(gcon(22, (0, 0, 1000, 800), 1.0, fs=1))
+w["focus"].append(22)
+check("percent_sum_behind_fullscreen", run(s) == [], run(s))
+
 # selection
 check("names_default", S.names("default") == S.DEFAULT)
 check("names_none", S.names("none") == frozenset())

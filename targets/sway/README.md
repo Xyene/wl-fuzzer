@@ -727,6 +727,21 @@ Each check holds on a correct sway in any state a program can leave:
   every sibling, whose rects become INT_MIN). A reply that doesn't parse
   at all is `ipc:invalid_json(syntax)`, and bytes that aren't UTF-8 (a
   client's title passed through) `ipc:invalid_utf8`.
+- Geometry is checked only where sway lays it out. `rect_range`: no
+  `rect` coordinate or size reaches 2^30 (real outputs and the fuzzer's
+  commands stay below 10^6), and none is INT_MIN (a NaN or an
+  overflowing double converted to int), the only check inside a
+  floating container, which may be as large as its client asks
+  (`floating_maximum_size -1 x -1`); a node with a non-finite `percent`
+  is `invalid_json` instead. `percent_range` and `percent_sum`: `percent` is
+  (width / parent width) * (height / parent height) of the pending
+  sizes, so a laid-out tiled container is within [0, 1] and a split's
+  children add up to at most 1. Not for floating or fullscreen
+  containers (they may be larger than their workspace), not for tiling
+  behind a fullscreen container (`arrange_workspace` skips it) or on a
+  powered-off output (`arrange_output` skips it), not while any
+  container is global fullscreen, even a hidden scratchpad one
+  (`arrange_root` then lays out only that one), and not for a size <= 0.
 
 Not checked: a tiled container with a negative size. Tabs or stacks
 nested in too little space give one, and sway clamps the view
