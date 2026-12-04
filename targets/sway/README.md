@@ -42,7 +42,7 @@ WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1`.
 `ctl "CMD"` is an IPC `RUN_COMMAND`, one connection per program, 2 s reply
 timeout; a reply with `"success": false` is listed in `ctl_failed`. The
 policy rejects commands containing `;`, `,`, control or non-ASCII bytes, or
-any of exec, exit, reload, bind, include, swaybg, swaynag, for_window, bar,
+any of exec, exit, bind, include, swaybg, swaynag, for_window, bar,
 ` bg `, background, `input `; then the command must match one of the
 regexes in `ctl_allowlist.txt` (each wrapped as `^(RE)$`). These cover:
 
@@ -53,6 +53,8 @@ regexes in `ctl_allowlist.txt` (each wrapped as `^(RE)$`). These cover:
   mode/resolution, limited to real values (see "Realistic hardware values");
 - create_output, output hot-unplug (`output NAME|- unplug`, which destroys
   the output as a pulled cable does) and seat cursor commands;
+- `reload`, which re-reads the instance's own config file, variant
+  included;
 - a `[criteria]` prefix.
 
 `create_output` is capped at 4 per program (`skip:ctl_limit`): outputs
@@ -431,7 +433,7 @@ shim still receives every callback.
 - `tests/test_variants.py`: config variants without a compositor
   (determinism, ctl policy, disjoint options, no overwritten bindings).
 - `tests/test_ctlgen.py`: every generated ctl command and sample passes
-  the ctl policy, and the generator reaches output unplug.
+  the ctl policy, and the generator reaches output unplug and `reload`.
 - `tests/test_variants_live.py [--build B | --root P]`: each profile and
   random combinations pass `sway -C` and start with no new error,
   warning or overwritten-binding line in the `-d` log.

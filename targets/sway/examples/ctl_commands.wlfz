@@ -40,7 +40,7 @@ ctl "exec foot"
 ctl "focus left; exec foot"
 ctl "output HEADLESS-1 scale 5"
 ctl "output HEADLESS-1 mode 1280x800@999Hz"
-ctl "reload"
+ctl "include /etc/sway/config"
 ctl "bindsym Mod4+x exit"
 # a command sway rejects shows up in ctl_failed
 ctl "swap container with mark nosuchmark"

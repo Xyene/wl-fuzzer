@@ -97,7 +97,7 @@ def gen_unplug(r: random.Random) -> str:
 
 def gen(r: random.Random) -> str:
     c = _crit(r) if r.random() < 0.35 else ""
-    t = r.randrange(41)
+    t = r.randrange(42)
     if t == 0:
         return c + "focus " + r.choice(DIRS + ["parent", "child", "next", "prev", "next sibling", "prev sibling", "floating", "tiling", "mode_toggle"])
     if t == 1:
@@ -181,6 +181,10 @@ def gen(r: random.Random) -> str:
         return "create_output"
     if t == 40:
         return gen_unplug(r)
+    if t == 41:
+        # re-reads the instance's config (Mod+Shift+c): bindings, seats,
+        # inputs and outputs are torn down and rebuilt with state live
+        return "reload"
     o = "output " + r.choice(["*"] + OUTS) + " "
     if t == 27:
         return o + r.choice(["enable", "disable", "toggle", "dpms on", "dpms off", "dpms toggle", "power on", "power off", "power toggle"])
