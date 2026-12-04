@@ -12,6 +12,7 @@
 #define MAX_LIVE_OBJS 2048
 #define MAX_SHM_ONE (16u << 20)
 #define MAX_SHM_TOTAL (64u << 20)
+#define MAX_SEND_BYTES (1 << 20)  /* sendsize: per send fd */
 #define PROGRAM_TIMEOUT_MS 5000
 #define ROUNDTRIP_TIMEOUT_MS 2000
 #define MAX_TOKEN_BYTES 65536
@@ -25,7 +26,7 @@ enum exit_code {
 
 enum op_kind {
 	OP_CONNECT, OP_DISCONNECT, OP_BIND, OP_REQ, OP_RAWREQ, OP_RAW,
-	OP_ROUNDTRIP, OP_DISPATCH, OP_CTL, OP_WAIT, OP_X11,
+	OP_ROUNDTRIP, OP_DISPATCH, OP_CTL, OP_WAIT, OP_X11, OP_NAME, OP_SENDSIZE,
 };
 
 /* token prefix */
@@ -74,13 +75,14 @@ struct op {
 	int k;                  /* bind @K */
 	uint32_t ver;           /* bind */
 	bool bang;              /* bind! */
+	bool sec;               /* connect cN sec */
 	char *reqname;          /* req */
 	uint32_t opcode;        /* rawreq */
 	struct arg *args;
 	int nargs;
 	uint8_t *bytes;         /* raw hex / ctl command / x11 sub-command */
 	size_t nbytes;
-	int ms;                 /* wait */
+	int ms;                 /* wait; sendsize BYTES */
 };
 
 struct program {

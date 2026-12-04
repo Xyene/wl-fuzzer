@@ -78,6 +78,27 @@ Additions (all backwards compatible):
   the `h:keymap` keymap, the xkbcommon evdev/pc105/us keymap.
 - **`h:listen_sock`**: a listening AF_UNIX socket on an autobound
   abstract address, for `wp_security_context_manager_v1.create_listener`.
+- **`connect cN sec`**: connect to the last `h:listen_sock` instead of
+  the compositor's socket, as a sandboxed client of a security context
+  does (only after the context's `commit` does the compositor accept on
+  it). `skip:sec_no_listener` if the program made none, `skip:sec_refused`
+  if the connection fails; the globals come with a 300 ms sync.
+- **`name NAME o:$ev:OBJ.EVENT.IDX`**: also name the object in that event
+  arg NAME (e.g. the `wl_data_offer` of `wl_data_device.enter`, or the
+  tool of `zwp_tablet_seat_v2.tool_added`), so later ops can use it
+  without knowing its server-assigned alias. `skip:unresolved` if the
+  event hasn't arrived or its object is gone.
+- **`sendsize cN BYTES`** (0 to 1 MiB): from now on, the `send` events
+  of client N's data sources (`wl_data_source`, primary selection, wlr and
+  ext data control) get BYTES of text written into their fd, without
+  blocking while the client syncs and dispatches, before it is closed (0,
+  the default: closed at once, empty). The read end of every `h:pipe_w`
+  (`receive`) is drained to EOF the same way. The result then has
+  `data`: `{sent, received}` byte counts.
+- **`wl_fixes`** (`protocols/fallback-wl-fixes.xml`, for system
+  wayland.xml files older than 1.24): `destroy_registry` also destroys
+  the client's proxy of that registry, so a later `bind` on it is
+  `skip:dead`.
 - **`o:$ev:NAME.EVENT.IDX`**: resolves an object or new_id event arg to the
   live object with that id.
 - **`rawreq cN#ID OPCODE ...`**: targets a raw object id on client N.

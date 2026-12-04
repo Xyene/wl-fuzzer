@@ -437,8 +437,31 @@ static int parse_op(struct pstate *ps, struct op *op, char **t, int n)
 		op->kind = !strcmp(k, "connect") ? OP_CONNECT :
 			   !strcmp(k, "disconnect") ? OP_DISCONNECT :
 			   !strcmp(k, "roundtrip") ? OP_ROUNDTRIP : OP_DISPATCH;
-		if (n != 2)
+		/* connect cN sec: through the program's newest h:listen_sock */
+		if (op->kind == OP_CONNECT && n == 3 && !strcmp(t[2], "sec"))
+			op->sec = true;
+		else if (n != 2)
 			return perr(ps, "%s takes one client", k);
+		return parse_client(ps, t[1], &op->client);
+	}
+	if (!strcmp(k, "name")) {
+		/* name NAME o:$ev:OBJ.EVENT.IDX */
+		op->kind = OP_NAME;
+		if (n != 3 || !is_namez(t[1]))
+			return perr(ps, "name NAME o:$ev:OBJ.EVENT.IDX");
+		op->name = xstrndup(t[1], strlen(t[1]));
+		if (parse_args(ps, op, t + 2, 1))
+			return -1;
+		if (op->args[0].kind != A_OBJ || op->args[0].src != V_EV)
+			return perr(ps, "name NAME o:$ev:OBJ.EVENT.IDX");
+		return 0;
+	}
+	if (!strcmp(k, "sendsize")) {
+		op->kind = OP_SENDSIZE;
+		int64_t b;
+		if (n != 3 || !parse_num(t[2], 0, MAX_SEND_BYTES, &b))
+			return perr(ps, "sendsize cN BYTES (0..%d)", MAX_SEND_BYTES);
+		op->ms = (int)b;
 		return parse_client(ps, t[1], &op->client);
 	}
 	if (!strcmp(k, "bind") || !strcmp(k, "bind!")) {
