@@ -60,6 +60,10 @@ PERIODIC_S = 30.0          # hits.json / reqstats.json / ubsan hit flush cadence
 STATE_BITS = 1 << 23       # --state-feedback: seen-state bitmap size (1 MiB)
 STATE_LOG_MAX = 5000       # new state features logged per worker (states.txt)
 FLAKY_MISSES = 3           # re-runs a new bucket bit may miss before it is retired
+CORPUS_SCAN_S = 5.0        # corpus dir rescans (other workers' finds), at most every
+RECENT_SHARE = 0.3         # parents picked from the newest corpus programs ...
+RECENT_MIN = 64            # ... the newest max(RECENT_MIN, 1/RECENT_DIV) of them
+RECENT_DIV = 10
 
 
 # =========================================================================
@@ -378,18 +382,6 @@ def has_x11_op(progs, i):
     return any(l.kind == "x11" for l in progs[i].lines)
 
 
-def pick_program(rng, progs):
-    """A random program of progs (a list or LazyPrograms), dropping the
-    files that can't be read or parsed; None once none is left."""
-    while len(progs):
-        i = rng.randrange(len(progs))
-        try:
-            return progs[i]
-        except Exception:
-            del progs[i]
-    return None
-
-
 class Shared:
     """Objects shared across worker processes."""
 
@@ -705,16 +697,56 @@ class Worker:
             f.write(site.get("report", ""))
         self._write_variant(d, self.variant)
 
-    # --- corpus access (file paths; only new files are added)
+    # --- corpus access (file paths; only new files are added, oldest first)
     def load_corpus(self):
+        now = time.time()
+        if self._corpus and now - getattr(self, "_corpus_scan", 0) < CORPUS_SCAN_S:
+            return self._corpus      # own saves are added by save_corpus
+        self._corpus_scan = now
         if os.path.isdir(self.corpus_dir):
+            new = []
             for fn in os.listdir(self.corpus_dir):
                 # ".id_*" files are saves in progress (save_corpus)
                 if (fn.endswith(".wlfz") and not fn.startswith(".")
                         and fn not in self._corpus_names):
-                    self._corpus_names.add(fn)
-                    self._corpus.append(os.path.join(self.corpus_dir, fn))
+                    p = os.path.join(self.corpus_dir, fn)
+                    try:
+                        new.append((os.stat(p).st_mtime, p, fn))
+                    except OSError:
+                        continue
+            for _, p, fn in sorted(new):
+                self._corpus_names.add(fn)
+                self._corpus.append(p)
         return self._corpus
+
+    def has_x(self):
+        """Whether this worker's instances run an X server (its spec's)."""
+        if getattr(self, "_has_x", None) is None:
+            self._has_x = x11_enabled()
+        return self._has_x
+
+    def pick_parent(self, progs):
+        """A parent from progs (oldest first): one of the newest
+        RECENT_SHARE of the time, else any. A worker without an X server
+        drops the programs with `x11` ops from its list (they would only
+        be skipped there; the X11 workers fuzz them)."""
+        while len(progs):
+            n = len(progs)
+            if n > RECENT_MIN and self.rng.random() < RECENT_SHARE:
+                i = n - 1 - self.rng.randrange(max(RECENT_MIN, n // RECENT_DIV))
+            else:
+                i = self.rng.randrange(n)
+            try:
+                p = progs[i]
+            except Exception:
+                del progs[i]
+                continue
+            if not self.has_x() and any(l.kind == "x11" for l in p.lines):
+                del progs[i]
+                self.bump(x11_parents_dropped=1)
+                continue
+            return p
+        return None
 
     def _load_corpus_OLD(self):
         progs = []
@@ -1065,7 +1097,7 @@ class Worker:
             self.mut.corpus = corpus
             parent = None
             if self.rng.random() >= 0.08:
-                parent = pick_program(self.rng, corpus)
+                parent = self.pick_parent(corpus)
             if parent is None:
                 prog = self.mut.generate()
             else:
@@ -1761,6 +1793,7 @@ def write_stats(path, shared, workers, args, final=False):
         "state_checks": getattr(args, "state_checks", None),
         "skips": c.get("skips", 0), "parse_errs": c.get("parse_errs", 0),
         "per_boot_fallback": c.get("per_boot_fallback", 0),
+        "x11_parents_dropped": c.get("x11_parents_dropped", 0),  # x11 programs, no X
         "confirms": c.get("confirms", 0),              # re-runs of a case with new bits
         "confirm_kept": c.get("confirm_kept", 0),      # ... that reproduced some
         "flaky_bits": c.get("flaky_bits", 0),          # new bits only one run had
