@@ -114,6 +114,16 @@ struct ctx {
 	struct jbuf skipped, degraded, perrs, cdead, ctlfail;
 	int nskipped, ndegraded, nperrs, ncdead, nctlfail;
 	int cp_stride, nsync;  /* checkpoint after every cp_stride-th sync point */
+	/* session lock isolation: lock_obj got ext_session_lock_v1.locked
+	 * and wasn't unlocked yet. A connection is armed once a sync on it
+	 * started after that: input it gets later was sent while locked.
+	 * lock_abandoned: lock_obj was destroyed without unlocking (another
+	 * lock may replace it). lock_off: raw requests make it unknowable. */
+	struct obj *lock_obj;
+	bool lock_armed[MAX_CLIENTS];
+	bool lock_abandoned, lock_off;
+	struct jbuf lockleak;
+	int nlockleak;
 };
 
 static struct client *log_client;
@@ -447,6 +457,68 @@ static void trace_event(struct obj *o, const struct wl_message *msg, union wl_ar
 	fprintf(stderr, ")\n");
 }
 
+/* input a client must not get while another client's session lock is
+ * in effect, and the index of its state arg: only a press counts (a
+ * release ends a press made before the lock) */
+static const struct {
+	const char *name;
+	int state_arg;
+} lock_input[] = {
+	{"wl_keyboard.enter", -1}, {"wl_keyboard.key", 3},
+	{"wl_pointer.enter", -1}, {"wl_pointer.motion", -1},
+	{"wl_pointer.button", 3}, {"wl_pointer.axis", -1},
+	{"zwp_relative_pointer_v1.relative_motion", -1},
+	{"zwp_pointer_gesture_swipe_v1.begin", -1},
+	{"zwp_pointer_gesture_pinch_v1.begin", -1},
+	{"zwp_pointer_gesture_hold_v1.begin", -1}, {"wl_touch.down", -1},
+	{"zwp_tablet_tool_v2.proximity_in", -1}, {"zwp_tablet_tool_v2.down", -1},
+	{"zwp_tablet_tool_v2.button", 2}, {"zwp_text_input_v3.enter", -1},
+	{"wl_data_device.enter", -1}, {NULL, 0},
+};
+
+/* ci's current connection holds the session lock */
+static bool lock_holder(struct ctx *x, int ci)
+{
+	return x->lock_obj && x->lock_obj->client == ci && x->c[ci].gen == x->lock_obj->gen;
+}
+
+static void lock_event(struct ctx *x, struct obj *o, const struct wl_message *msg,
+		       const union wl_argument *args)
+{
+	if (!o || !o->meta || x->lock_off)
+		return;
+	const char *iface = o->meta->name;
+	if (!strcmp(iface, "ext_session_lock_v1")) {
+		if (!strcmp(msg->name, "locked")) {
+			x->lock_obj = o;
+			x->lock_abandoned = false;
+			memset(x->lock_armed, 0, sizeof x->lock_armed);
+		} else if (!strcmp(msg->name, "finished") && x->lock_obj == o) {
+			x->lock_obj = NULL;
+		}
+		return;
+	}
+	if (!x->lock_obj || lock_holder(x, o->client) || o->gen != x->c[o->client].gen ||
+	    !x->lock_armed[o->client])
+		return;
+	char name[128];
+	snprintf(name, sizeof name, "%s.%s", iface, msg->name);
+	for (int i = 0; lock_input[i].name; i++) {
+		if (strcmp(name, lock_input[i].name))
+			continue;
+		int sa = lock_input[i].state_arg;
+		if (sa >= 0 && args[sa].u == 0)  /* released */
+			return;
+		/* one entry per event name */
+		if (x->lockleak.s && strstr(x->lockleak.s, name))
+			return;
+		if (x->nlockleak++)
+			jb_raw(&x->lockleak, ", ");
+		jb_str(&x->lockleak, name, strlen(name));
+		return;
+	}
+}
+
 static int dispatcher(const void *data, void *target, uint32_t opcode,
 		      const struct wl_message *msg, union wl_argument *args)
 {
@@ -455,6 +527,7 @@ static int dispatcher(const void *data, void *target, uint32_t opcode,
 	struct obj *o = wl_proxy_get_user_data(p);
 	x->events++;
 	trace_event(o, msg, args);
+	lock_event(x, o, msg, args);
 	int ci = o ? o->client : -1;
 	struct client *c = ci >= 0 ? &x->c[ci] : NULL;
 
@@ -713,6 +786,7 @@ static int do_sync(struct ctx *x, int ci, int timeout_ms)
 		return -1;
 	int done = 0;
 	log_client = c;
+	struct obj *lock = x->lock_obj;
 	struct wl_proxy *cb = wl_proxy_marshal_flags((struct wl_proxy *)c->d, 0,
 						     &wlfz_wl_callback_interface, 1, 0, NULL);
 	if (!cb)
@@ -752,7 +826,32 @@ static int do_sync(struct ctx *x, int ci, int timeout_ms)
 	wl_proxy_destroy(cb);
 	if (rc == -2)
 		x->timed_out = true;
+	if (rc == 0 && lock && x->lock_obj == lock)
+		x->lock_armed[ci] = true;
 	return rc;
+}
+
+#define LOCK_DRAIN_MS 250
+
+/* While locked, sync the other connections: those not armed yet (all:
+ * every one, to read input sent so far). Returns -2 at the deadline. */
+static int lock_drain(struct ctx *x, bool all)
+{
+	for (int pass = 0; pass < 2 && x->lock_obj; pass++) {
+		struct obj *lk = x->lock_obj;
+		for (int ci = 0; ci < MAX_CLIENTS && x->lock_obj == lk; ci++) {
+			if (lock_holder(x, ci) || !x->c[ci].connected || x->c[ci].dead ||
+			    (!all && x->lock_armed[ci]))
+				continue;
+			int r = do_sync(x, ci, LOCK_DRAIN_MS);
+			client_check(x, ci);
+			if (r == -2)
+				return -2;
+		}
+		if (x->lock_obj == lk)  /* else a new lock disarmed them all */
+			break;
+	}
+	return 0;
 }
 
 static void teardown_client(struct ctx *x, int ci)
@@ -760,6 +859,9 @@ static void teardown_client(struct ctx *x, int ci)
 	struct client *c = &x->c[ci];
 	if (!c->connected)
 		return;
+	x->lock_armed[ci] = false;
+	if (lock_holder(x, ci))
+		x->lock_abandoned = true;
 	for (int i = 0; i < x->nobjs; i++) {
 		struct obj *o = x->objs[i];
 		if (o->client != ci || o->gen != c->gen)
@@ -1225,6 +1327,34 @@ static int op_req(struct ctx *x, const struct op *op)
 		add_skip(x, "stale");
 		return 1;
 	}
+	/* session lock: read what the others got while locked before an
+	 * unlock. Tracking stops on any unlock, and when a new lock may
+	 * replace an abandoned one (until its locked event). */
+	bool is_lock = !strcmp(o->meta->name, "ext_session_lock_v1");
+	if (x->lock_obj && is_lock && !strcmp(op->reqname, "unlock_and_destroy") &&
+	    lock_drain(x, true) == -2) {
+		x->timed_out = true;
+		return 2;
+	}
+	if (is_lock && client_state(x, ci)) {   /* died in the drain */
+		add_skip(x, client_state(x, ci));
+		return 1;
+	}
+	/* a new lock: learn whether the holder's connection is gone (then
+	 * the new lock replaces the abandoned one) */
+	bool is_new_lock = x->lock_obj && !strcmp(op->reqname, "lock") &&
+			   !strcmp(o->meta->name, "ext_session_lock_manager_v1");
+	if (is_new_lock && lock_holder(x, x->lock_obj->client) &&
+	    x->lock_obj->client != ci && x->c[x->lock_obj->client].connected &&
+	    !x->c[x->lock_obj->client].dead) {
+		int h = x->lock_obj->client;
+		int r = do_sync(x, h, LOCK_DRAIN_MS);
+		client_check(x, h);
+		if (r == -2) {
+			x->timed_out = true;
+			return 2;
+		}
+	}
 
 	union wl_argument wa[MAX_ARGS + 4];
 	struct wl_array arrs[MAX_ARGS];
@@ -1415,6 +1545,17 @@ static int op_req(struct ctx *x, const struct op *op)
 	for (int i = 0; i < nfd; i++)
 		close(wa[fdarg[i]].h);
 	ev_consume(x, op);
+	if (x->lock_obj) {
+		if (is_lock && !strcmp(op->reqname, "unlock_and_destroy"))
+			x->lock_obj = NULL;
+		else if (o == x->lock_obj && !strcmp(op->reqname, "destroy"))
+			x->lock_abandoned = true;
+		else if (is_new_lock && x->lock_obj &&
+			 (x->lock_abandoned || !lock_holder(x, x->lock_obj->client) ||
+			  !x->c[x->lock_obj->client].connected ||
+			  x->c[x->lock_obj->client].dead))
+			x->lock_obj = NULL;
+	}
 	if (mm->destructor)
 		obj_kill(x, o);
 	if (newm) {
@@ -1497,6 +1638,8 @@ static int op_rawreq(struct ctx *x, const struct op *op)
 	struct obj *o = NULL;
 	int ci;
 	uint32_t target;
+	x->lock_off = true;     /* it may lock or unlock */
+	x->lock_obj = NULL;
 	if (op->name) {
 		o = lookup(x, op->name);
 		if (!o) {
@@ -1696,6 +1839,8 @@ static int op_raw(struct ctx *x, const struct op *op)
 		add_skip(x, st);
 		return 1;
 	}
+	x->lock_off = true;     /* it may lock or unlock */
+	x->lock_obj = NULL;
 	x->c[ci].tainted = true;
 	x->tainted_mask |= 1u << ci;
 	int f = flush_client(x, ci, x->deadline);
@@ -1837,6 +1982,12 @@ static int op_ctl(struct ctx *x, const struct op *op)
 		add_skip(x, why);
 		return 1;
 	}
+	/* while locked, arm the other connections first, so that input this
+	 * command makes (synth) can be told apart from input sent before */
+	if (lock_drain(x, false) == -2) {
+		x->timed_out = true;
+		return 2;
+	}
 	int64_t end = now_ms() + ROUNDTRIP_TIMEOUT_MS;
 	if (end > x->deadline)
 		end = x->deadline;
@@ -1950,6 +2101,8 @@ static void write_result(struct ctx *x, const struct program *p, FILE *out)
 	jb_raw(&b, x->cdead.s ? x->cdead.s : "");
 	jb_raw(&b, "], \"ctl_failed\": [");
 	jb_raw(&b, x->ctlfail.s ? x->ctlfail.s : "");
+	jb_raw(&b, "], \"lock_leaks\": [");
+	jb_raw(&b, x->lockleak.s ? x->lockleak.s : "");
 	jb_fmt(&b, "], \"compositor_responsive\": %s", x->timed_out ? (x->responsive ? "true" : "false") : "null");
 	jb_raw(&b, ", \"tainted\": [");
 	bool first = true;
@@ -2016,6 +2169,7 @@ int run_program(const struct program *p, const struct run_opts *ro)
 	jb_init(&x->perrs);
 	jb_init(&x->cdead);
 	jb_init(&x->ctlfail);
+	jb_init(&x->lockleak);
 	target_program_begin();
 	x11_program_begin();
 	{
@@ -2129,6 +2283,7 @@ int run_program(const struct program *p, const struct run_opts *ro)
 	jb_free(&x->perrs);
 	jb_free(&x->cdead);
 	jb_free(&x->ctlfail);
+	jb_free(&x->lockleak);
 	free(x);
 	return rc;
 }

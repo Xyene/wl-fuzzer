@@ -55,6 +55,9 @@ CHECKS = {
     "ws_name_dup": ("post checkpoint", "two workspaces with one name"),
     "mark_dup": ("post checkpoint", "two containers with one mark"),
     "output_no_workspace": ("post checkpoint", "an enabled output without a workspace"),
+    # seen by wlfz-client (its lock_leaks), not over IPC: lock:leak(EVENT)
+    "lock_leak": ("client", "a client got input while another client's session "
+                  "lock was in effect"),
 }
 
 DEFAULT = frozenset(CHECKS)

@@ -90,6 +90,17 @@ Additions (all backwards compatible):
     as failed.
   - `target`: the target the client was built for (see below).
   - `tainted`: clients that used `raw`.
+  - `lock_leaks`: input events (`wl_keyboard.enter`, `wl_pointer.motion`,
+    `wl_pointer.button`, ...) a connection got while another one's
+    `ext_session_lock_v1` was locked, one entry per event name (for keys
+    and buttons, presses only: a release can end a press made before).
+    Counted from the `locked` event, and only on connections that
+    finished a sync started after it, so that events sent before the
+    lock don't count. A `ctl` command run while locked first syncs the
+    other connections; an `unlock_and_destroy` first syncs them all, to
+    read what they got. Counting stops at any `unlock_and_destroy`, at
+    `finished`, at a `lock` request that may replace an abandoned lock
+    (until its `locked`), and for good at the first `raw` or `rawreq`.
   - `compositor_responsive`: null unless `timeout`; see deviation 4.
 - **Index convention.** `op_index` and the indices in `skipped` and
   `degraded` are 0-based over op lines. Blank and comment lines are not

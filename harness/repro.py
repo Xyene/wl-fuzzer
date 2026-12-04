@@ -11,7 +11,9 @@ and prints {"crashed": bool, "status": <status() dict or null>, "client": [...]}
 the run, they are listed in "ubsan_sites" (one entry per source location).
 --state-checks CHECKS: run the target's state checks (e.g. sway's
 targets/sway/statecheck.py) at each program's checkpoint, with its windows
-still mapped, and after it; violations are listed in "state".
+still mapped, and after it; violations are listed in "state". Input the
+client saw while another client's session lock was in effect is listed
+there too (phase "client", "lock:leak(EVENT)").
 --exit-report: stop the compositor normally at the end and classify an ASan
 report it writes while exiting ("exit_status").
 Exit code: 0 = no crash, 1 = crash/hang (or a state violation or exit
@@ -30,6 +32,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from harness import checkpoint  # noqa: E402
 from harness.instance import StartError  # noqa: E402
 from harness.targetspec import TargetSpec  # noqa: E402
+import targets  # noqa: E402
 
 
 def run_program(inst, client, prog, timeout, trace, keep_stderr, on_checkpoint=None):
@@ -89,6 +92,9 @@ def repro(spec, programs, settle_timeout=2.0,
     inst = spec.instance(worker_id=worker_id, coverage=False,
                          keep_dir=keep_dir, ubsan_halt=ubsan_halt)
     inst.collect_exit = exit_report
+    names = getattr(targets.load(spec.target), "state_check_names", None) \
+        if state_checks else None
+    lock_on = bool(state_checks) and (names is None or "lock_leak" in names(state_checks))
 
     def check(phase):
         v = checkpoint.violations(inst, phase, state_checks)
@@ -111,6 +117,13 @@ def repro(spec, programs, settle_timeout=2.0,
             if hasattr(inst, "program_done"):
                 inst.program_done([prog])
             entry["settle"] = inst.settle(timeout=settle_timeout)
+            res = entry.get("result")
+            leaks = sorted({"lock:leak(%s)" % e
+                            for r in (res if isinstance(res, list) else [res]) if isinstance(r, dict)
+                            for e in (r.get("lock_leaks") or [])})
+            if state_checks and leaks and lock_on:
+                out["state"].append({"program_index": len(out["client"]), "phase": "client",
+                                     "violations": leaks})
             if state_checks and entry["settle"] == "ok" and inst.status() is None:
                 check("post")
             out["client"].append(entry)
