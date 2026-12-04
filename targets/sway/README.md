@@ -10,10 +10,13 @@ engine/fuzz.py run --target sway --build asan --out out/run1 --workers 4
 ```
 
 `SWAY_SRC` makes the client use that checkout's exact protocol XMLs
-(subprojects included); without it, the system's wayland and
-wayland-protocols plus the wlroots XMLs vendored in the top-level
-`protocols/` are used, and globals newer than those are dropped with a
-warning.
+(subprojects included); without it, the wayland and wayland-protocols XMLs
+a `build.sh` build installed (`$WLFZ_SWAY_BUILDS/inst-*/opt/sway/share`)
+come first, then the system's, plus the wlroots XMLs vendored in the
+top-level `protocols/`. Globals in `globals.txt` the client has no XML for
+are dropped from `build/protocols.json` with a warning, and newer versions
+are capped at the XML's, so the engine never binds what the client can't
+speak.
 
 ## What is sway-specific
 
