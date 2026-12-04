@@ -264,7 +264,7 @@ def names_used(line: Line) -> list[str]:
     if line.kind == "req" and line.fields:
         out.append(line.fields[0].split(".", 1)[0])
     elif line.kind == "rawreq" and line.fields:
-        if not line.fields[0].startswith("#"):
+        if "#" not in line.fields[0]:          # not a raw id (cN#ID)
             out.append(line.fields[0])
     if line.kind in ("req", "rawreq"):
         for t in line.fields[1:]:
@@ -298,7 +298,7 @@ def rename_line(line: Line, mapping: dict[str, str]) -> Line:
     elif nl.kind == "req" and f:
         obj, _, rq = f[0].partition(".")
         f[0] = rn(obj) + "." + rq
-    elif nl.kind == "rawreq" and f and not f[0].startswith("#"):
+    elif nl.kind == "rawreq" and f and "#" not in f[0]:
         f[0] = rn(f[0])
     elif nl.kind == "name" and len(f) >= 2 and f[1].startswith("o:$ev:"):
         obj, _, rest = f[1][6:].partition(".")
