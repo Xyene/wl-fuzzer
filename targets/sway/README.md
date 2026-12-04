@@ -406,6 +406,7 @@ Xwayland killed with SIGSEGV, and the planted X1 bug.
 | `planted` | same + `planted.patch` (only `sway/desktop/xdg_shell.c`) |
 | `plain` | no coverage, no sanitizers, for triage |
 | `asan-input`, `planted-input`, `plain-input` | the same + `synth-input.patch` (see synth above) |
+| `*-ndebug` (`asan-ndebug`, `asan-input-ndebug`, ...) | the same with `-Db_ndebug=true` (and `-Dwlroots:tests=false`) for sway and every subproject, as distributions ship sway; see [Release builds](#release-builds-ndebug) |
 | `*-xwl` (`asan-xwl`, `asan-input-xwl`, `planted-xwl`, ...) | the same with `-Dwlroots:xwayland=enabled` (sway follows wlroots); `planted*-xwl` adds `planted-xwl.patch`; instances run Xwayland |
 
 Patched variants build from a copy of the source, `build/src-VARIANT/sway-src`,
@@ -438,6 +439,26 @@ Instrumentation, measured on an asan build of sway master 9bb43093
 libasan.so.8 / libubsan.so.1 (GCC 14) define `__sanitizer_cov_trace_pc_guard`
 and `_indir` but not `__sanitizer_cov_trace_pc`, so ASan stays first and the
 shim still receives every callback.
+
+### Release builds (NDEBUG)
+
+Distributions build sway with `NDEBUG` (e.g. `-Db_ndebug=true`), and then
+a failed assertion is not where the run ends:
+
+- `assert()` in sway and wlroots (about 1300 lines in wlroots) is
+  compiled out: the condition is not even evaluated.
+- `sway_assert(COND, ...)` is not compiled out. `_sway_assert`
+  (`common/log.c`) still logs `[ERROR] [FILE:LINE] FUNC:MESSAGE` and
+  returns false; only its `raise(SIGABRT)` is under `#ifndef NDEBUG`. The
+  caller goes on with its fallback, often a NULL return.
+- ASan and UBSan are unaffected. `--ubsan-nonfatal` (UBSan
+  `halt_on_error=0`) is a separate switch: on an `-ndebug` build, a NULL
+  that a `sway_assert` let through is often a UBSan "member access within
+  null pointer" site first (non-fatal: recorded under `ubsan/`) and an
+  ASan SEGV next (the crash bucket).
+
+So an asserting build stops at the first broken invariant, and a crash
+that users of a release build hit past it never shows up.
 
 ### Planted bugs (validation only)
 

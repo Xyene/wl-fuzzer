@@ -22,6 +22,11 @@
 #            (keyboard, pointer, touch, tablet tool + pad, switches). Programs
 #            that use `synth` replay only on an -input build.
 #
+#   any of the above + -ndebug (asan-ndebug, asan-input-ndebug, ...)
+#            built with -Db_ndebug=true for sway and its subprojects, as
+#            distributions ship them: assert() is compiled out, and
+#            sway_assert logs its message but no longer aborts
+#
 #   any of the above + -xwl (asan-xwl, asan-input-xwl, planted-xwl, ...)
 #            Xwayland forced on in wlroots, and with it in sway (meson fails
 #            if libxcb or Xwayland is missing instead of leaving it out); instances of
@@ -31,17 +36,19 @@
 # Every install records what it was built from in
 # opt/sway/share/wlfz/build.json (variant, source, patches + sha256).
 set -euo pipefail
-USAGE="usage: build.sh asan|planted|plain[-input][-xwl] SWAY_SRC"
+USAGE="usage: build.sh asan|planted|plain[-input][-ndebug][-xwl] SWAY_SRC"
 V=${1:?$USAGE}
 SRC=$(cd "${2:?$USAGE}" && pwd)
 HERE=$(cd "$(dirname "$0")" && pwd)
 REPO=$(cd "$HERE/../.." && pwd)
 OUT=${WLFZ_SWAY_BUILDS:-$HERE/build}
-case ${V%-xwl} in asan|planted|plain|asan-input|planted-input|plain-input) ;; *) echo "$USAGE"; exit 2 ;; esac
 V0=${V%-xwl}
 XWL=0; [ "$V0" != "$V" ] && XWL=1
-INPUT=0; [ "${V0%-input}" != "$V0" ] && INPUT=1
-BASE=${V0%-input}
+V1=${V0%-ndebug}
+NDEBUG=0; [ "$V1" != "$V0" ] && NDEBUG=1
+case $V1 in asan|planted|plain|asan-input|planted-input|plain-input) ;; *) echo "$USAGE"; exit 2 ;; esac
+INPUT=0; [ "${V1%-input}" != "$V1" ] && INPUT=1
+BASE=${V1%-input}
 mkdir -p "$OUT"
 B=$OUT/build-$V
 I=$OUT/inst-$V
@@ -98,6 +105,9 @@ COMMON=(--prefix=/opt/sway --buildtype=debugoptimized
   -Dwayland:tests=false -Dwayland:documentation=false)
 # sway has no option of its own: it builds Xwayland support when wlroots has it
 [ $XWL = 1 ] && COMMON+=(-Dwlroots:xwayland=enabled)
+# b_ndebug is a global option: it applies to the subprojects too. wlroots'
+# tests don't build with NDEBUG (test/test_box.c).
+[ $NDEBUG = 1 ] && COMMON+=(-Db_ndebug=true -Dwlroots:tests=false)
 
 if [ $BASE = plain ]; then
   [ -f "$B/build.ninja" ] || meson setup "$B" "$SRC" "${COMMON[@]}"
@@ -120,13 +130,14 @@ DESTDIR=$I.new meson install -C "$B" --no-rebuild >/dev/null
 # build metadata, read by targets/sway/instance.py
 REV=$(git -C "$ORIG_SRC" rev-parse HEAD 2>/dev/null || cat "$ORIG_SRC/.rev" 2>/dev/null || echo unknown)
 mkdir -p "$I.new/opt/sway/share/wlfz"
-python3 - "$I.new/opt/sway/share/wlfz/build.json" "$V" "$ORIG_SRC" "$REV" "$(patch_stamp)" "$XWL" <<'EOF'
+python3 - "$I.new/opt/sway/share/wlfz/build.json" "$V" "$ORIG_SRC" "$REV" "$(patch_stamp)" "$XWL" \
+    "$NDEBUG" <<'EOF'
 import json, sys, time
-out, variant, src, rev, stamp, xwl = sys.argv[1:]
+out, variant, src, rev, stamp, xwl, ndebug = sys.argv[1:]
 patches = [dict(zip(("name", "sha256"), l.split())) for l in stamp.splitlines() if l]
 json.dump({"variant": variant, "sway_src": src, "sway_rev": rev, "patches": patches,
            "synth_input": any(p["name"] == "synth-input.patch" for p in patches),
-           "xwayland": xwl == "1",
+           "xwayland": xwl == "1", "ndebug": ndebug == "1",
            "built": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())},
           open(out, "w"), indent=1, sort_keys=True)
 EOF

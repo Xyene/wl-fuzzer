@@ -9,6 +9,8 @@ $WLFZ_SWAY_BUILDS/inst-VARIANT/opt/sway (default targets/sway/build/):
     asan-input / planted-input / plain-input
              the same plus synth-input.patch (the `synth` command: synthetic
              keyboard, pointer, touch, tablet and switch devices)
+    *-ndebug any of the above built with -Db_ndebug=true, as distributions
+             ship sway: no assert(), and sway_assert only logs
     *-xwl    any of the above built with Xwayland forced on; instances run
              Xwayland (see xwl.py; planted-xwl adds planted-xwl.patch)
 A build name may also be given as root=PATH (an installed prefix).
@@ -34,9 +36,18 @@ from targets.sway import xwl
 HERE = os.path.dirname(os.path.abspath(__file__))
 BUILD_DIR = os.environ.get("WLFZ_SWAY_BUILDS", os.path.join(HERE, "build"))
 _BASE_VARIANTS = ("asan", "planted", "plain", "asan-input", "planted-input", "plain-input")
-VARIANTS = _BASE_VARIANTS + tuple(v + "-xwl" for v in _BASE_VARIANTS)
+_SUFFIXES = ("", "-ndebug", "-xwl", "-ndebug-xwl")
+VARIANTS = tuple(v + x for x in _SUFFIXES for v in _BASE_VARIANTS)
 SANITIZED = {v + x for v in ("asan", "planted", "asan-input", "planted-input")
-             for x in ("", "-xwl")}
+             for x in _SUFFIXES}
+
+
+def base_variant(build):
+    """The build name without its -ndebug and -xwl suffixes."""
+    for x in ("-xwl", "-ndebug"):
+        if build.endswith(x):
+            build = build[:-len(x)]
+    return build
 
 CONFIG = """xwayland {xwayland}
 swaybg_command -
@@ -140,7 +151,7 @@ def has_synth_input(build=None, root=None):
     if root is None:
         if not build:
             return False
-        if build.endswith("-input") or build.endswith("-input-xwl"):
+        if base_variant(build).endswith("-input"):
             return True
         root = build_root(build)
     return bool(build_info(root).get("synth_input"))
