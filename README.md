@@ -166,6 +166,22 @@ workers share one coverage map, so the X11 build must have the same
 coverage layout as the build: the target's `x11_build` returns it only
 then.
 
+`--ndebug-workers K` makes K workers fuzz the target's release-style
+build, compiled with `NDEBUG` as distributions ship it (sway:
+`BUILD-ndebug`, see
+[targets/sway/README.md](targets/sway/README.md#release-builds-ndebug)).
+They are the K workers before the `--config-variant-workers` ones, after
+the X11 ones, and never worker 0. Their binaries differ from the build's,
+so their edges would mean nothing in the shared coverage map: they run
+without coverage (and without `--state-feedback`), take parents from the
+corpus and never add to it.
+Their findings record that build, `hits_by_build.json` (and
+`hits_by_build` in each `repro.json`) counts every bucket's hits per
+build and kind, and `stats.json` has `execs_by_build`. The kind matters
+when an assertion's frames are also where the release build crashes:
+both land in one bucket (same `stack_sig`), as kind `assert` on the
+build and e.g. `asan` on the NDEBUG one.
+
 `--state-feedback keep` also keeps a program that reaches a new
 compositor state, not only new edges. The client samples the state at
 checkpoints in each program (for sway, `GET_TREE` over IPC; see

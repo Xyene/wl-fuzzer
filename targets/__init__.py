@@ -27,6 +27,9 @@ A target package may define:
                     (the mutator then generates `x11` ops)
     x11_build(B)    the build B with an X server on, for `fuzz.py run
                     --x11-workers`
+    ndebug_build(B) the build B compiled with NDEBUG (assertions off, as
+                    distributions ship it), for `fuzz.py run
+                    --ndebug-workers`
 Everything is optional: the "none" target defines nothing.
 """
 import importlib

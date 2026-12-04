@@ -67,6 +67,17 @@ def x11_build(build):
         return None
 
 
+def ndebug_build(build):
+    """The build compiled with NDEBUG, for the engine's --ndebug-workers:
+    BUILD-ndebug (BUILD-ndebug-xwl for an -xwl build), or None unless it
+    is installed. Its coverage map does not match BUILD's, so the engine
+    runs it without coverage."""
+    if build.endswith("-ndebug") or build.endswith("-ndebug-xwl"):
+        return None
+    nd = build[:-4] + "-ndebug-xwl" if build.endswith("-xwl") else build + "-ndebug"
+    return nd if os.path.exists(os.path.join(build_root(nd), "bin", "sway")) else None
+
+
 def _same_install(a, b):
     """bin/sway and every lib/**/*.so* of prefix a are the same files (or
     contents) in prefix b."""
