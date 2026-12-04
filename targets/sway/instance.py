@@ -17,8 +17,12 @@ A build name may also be given as root=PATH (an installed prefix).
 import json
 import os
 import re
+import select
+import shutil
 import socket
 import struct
+import subprocess
+import sys
 
 from harness import classify
 from harness.instance import Instance
@@ -68,6 +72,16 @@ bindgesture pinch:2:inward floating toggle
 bindgesture pinch:3:outward+clockwise nop wlfz_pinch3
 bindgesture hold:3 nop wlfz_hold
 """
+
+# The passive IPC subscriber (ipcsub.py) runs next to every instance, as a
+# status bar does, unless WLFZ_SWAY_IPCSUB=0. With WLFZ_SWAY_IPCSUB_LOG set,
+# each instance appends its subscriber's counters to that file (JSON lines).
+IPCSUB = os.path.join(HERE, "ipcsub.py")
+
+
+def ipcsub_enabled():
+    return os.environ.get("WLFZ_SWAY_IPCSUB", "1") != "0"
+
 
 IPC_MAGIC = b"i3-ipc"
 IPC_GET_VERSION = 7
@@ -174,6 +188,8 @@ class SwayInstance(Instance):
         self.xwayland = has_xwayland(build=build if root == build_root(build) else None,
                                      root=root)
         self._xwl_status = None
+        self._sub = None
+        self.ipcsub_stats = None
         # Use the plain build's (same version, no ASan/trace-pc) libpixman:
         # drops ~900 rendering-only edges from the map.
         self.uninstrumented_pixman = uninstrumented_pixman and self.sanitized
@@ -201,6 +217,67 @@ class SwayInstance(Instance):
         if self.xwayland:
             env["WLR_XWAYLAND"] = xwl.write_wrapper(self.dir)
             env["WLFZ_XWL_DIR"] = self.dir
+
+    def start(self, timeout=10):
+        super().start(timeout)
+        if ipcsub_enabled():
+            self._ipcsub_start()
+        return self
+
+    def stop(self):
+        keep = self.keep_dir
+        self.keep_dir = True
+        try:
+            super().stop()
+        finally:
+            self.keep_dir = keep
+            self._ipcsub_stop()
+            if self.dir and not keep:
+                shutil.rmtree(self.dir, ignore_errors=True)
+
+    def _ipcsub_start(self):
+        """Start ipcsub.py and wait (up to 2 s) until it has subscribed, so
+        the first program already runs with a listener."""
+        stats = os.path.join(self.dir, "ipcsub.json")
+        try:
+            with open(os.path.join(self.dir, "ipcsub.log"), "wb") as err:
+                self._sub = subprocess.Popen(
+                    [sys.executable, "-I", IPCSUB, self._env["SWAYSOCK"], stats],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=err,
+                    close_fds=True)
+        except OSError:
+            self._sub = None
+            return
+        if select.select([self._sub.stdout], [], [], 2.0)[0]:
+            self._sub.stdout.readline()
+
+    def _ipcsub_stop(self):
+        p, self._sub = self._sub, None
+        if p is None:
+            return
+        try:
+            p.wait(1.0)         # sway is gone: the subscriber sees EOF
+        except subprocess.TimeoutExpired:
+            p.terminate()
+            try:
+                p.wait(1.0)
+            except subprocess.TimeoutExpired:
+                p.kill()
+                p.wait()
+        p.stdout.close()
+        try:
+            with open(os.path.join(self.dir, "ipcsub.json")) as f:
+                self.ipcsub_stats = json.load(f)
+        except (OSError, ValueError, TypeError):
+            self.ipcsub_stats = None
+        log = os.environ.get("WLFZ_SWAY_IPCSUB_LOG")
+        if log:
+            rec = {"worker": self.worker_id, "rc": p.returncode, "stats": self.ipcsub_stats}
+            try:
+                with open(log, "a") as f:
+                    f.write(json.dumps(rec, sort_keys=True) + "\n")
+            except OSError:
+                pass
 
     def lib_path(self):
         p = [os.path.join(self.root, "lib/x86_64-linux-gnu"), os.path.join(self.root, "lib")]
