@@ -1420,6 +1420,9 @@ def cmd_run(args):
             if os.path.exists(os.path.join(udir, name, "site.json")):
                 shared.ubsan_sites.setdefault(name, "new")
     args._known_info = kinfo
+    # resuming into an existing out dir: per-build hits add up across runs
+    # (a release-only trip is rare; one run's counts would hide it)
+    load_hits_by_build(shared, out)
     args._known_n = len(kc)
     sys.stderr.write("[engine] rng_seed=%d known: %d crash buckets, %d ubsan sites%s "
                      "ubsan_nonfatal=%s config_variants=%s state_feedback=%s\n" % (
@@ -1486,7 +1489,8 @@ def cmd_run(args):
                     try:
                         r = json.load(open(rj))
                         r["hits"] = shared.hits.get(name, 1)
-                        r["hits_by_build"] = hbb.get(name, {})
+                        if name in hbb:
+                            r["hits_by_build"] = hbb[name]
                         atomic_json(rj, r, indent=2)
                     except Exception:
                         pass
@@ -1559,6 +1563,27 @@ def hits_by_build(shared):
     for (key, build, kind), n in sorted(dict(shared.build_hits).items()):
         out.setdefault(key, {}).setdefault(build, {})[kind] = n
     return out
+
+
+def load_hits_by_build(shared, out):
+    """Seed shared.build_hits from <out>/hits_by_build.json of an earlier
+    run into the same out dir (absent: start empty)."""
+    p = os.path.join(out, "hits_by_build.json")
+    seed = {}
+    try:
+        with open(p) as f:
+            old = json.load(f)
+        for key, builds in old.items():
+            for build, kinds in builds.items():
+                for kind, n in kinds.items():
+                    if isinstance(n, int) and n > 0:
+                        seed[(key, build, kind)] = n
+    except FileNotFoundError:
+        return
+    except (OSError, ValueError, AttributeError):
+        sys.stderr.write("[engine] %s unreadable; per-build hits start empty\n" % p)
+        return
+    shared.build_hits.update(seed)
 
 
 def write_periodic(out, shared, workers):
