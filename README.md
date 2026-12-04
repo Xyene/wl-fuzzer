@@ -182,6 +182,16 @@ when an assertion's frames are also where the release build crashes:
 both land in one bucket (same `stack_sig`), as kind `assert` on the
 build and e.g. `asan` on the NDEBUG one.
 
+`--upload-fail-weight W` (default 0: off) adds a mutator for client
+buffers that wl_shm accepts but the renderer can't upload: RGB565 or
+BGR565 at an odd width with a tight stride, whose rows pixman rejects
+because they aren't a whole number of 32-bit words. A wlroots compositor
+logs "Failed to upload buffer" and keeps the surface's committed state
+with no texture. The mutator alternates such buffers with good ones on a
+toplevel, popup, layer surface, cursor or input-method popup, or on a
+subsurface of one, with and without a viewport, or on a surface the
+program already has ([engine/bufgen.py](engine/bufgen.py)).
+
 `--state-feedback keep` also keeps a program that reaches a new
 compositor state, not only new edges. The client samples the state at
 checkpoints in each program (for sway, `GET_TREE` over IPC; see

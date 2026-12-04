@@ -52,12 +52,13 @@ class Ctl:
 class Mutator:
     def __init__(self, model: Model, ctl: Ctl | None = None,
                  corpus: list[Program] | None = None, rng: random.Random | None = None,
-                 x11=None):
+                 x11=None, upload=None):
         self.model = model
         self.rng = rng or random.Random()
         self.corpus = corpus or []
         self.ctl = ctl
         self.x11 = x11              # x11gen.X11Gen when the target runs an X server
+        self.upload = upload        # bufgen.UploadFailGen (--upload-fail-weight)
         # (weight, method)
         self._weighted = [
             (10, self.m_insert_request),       # valid lifecycle — highest
@@ -75,6 +76,7 @@ class Mutator:
             (4,  self.m_destroy_then_use),
             (ctl.weight if ctl else 0, self.m_ctl),
             (x11.weight if x11 else 0, self.m_x11),
+            (upload.weight if upload else 0, self.m_upload_fail),
             (3,  self.m_extra_client),
             (3,  self.m_mid_disconnect),
             (3,  self.m_req_to_rawreq),
@@ -414,6 +416,12 @@ class Mutator:
         (engine/x11gen.py)."""
         if self.x11:
             self.x11.mutate(prog, self.rng)
+
+    def m_upload_fail(self, prog):
+        """Client buffers that wl_shm accepts but the renderer can't upload,
+        alternated with good ones (engine/bufgen.py)."""
+        if self.upload:
+            self.upload.mutate(prog, self.rng, self)
 
     def m_op_insert_roundtrip(self, prog):
         st = self._state(prog)
