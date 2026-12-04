@@ -6,7 +6,12 @@
 Subscribes to every event type, then reads and parses each event until
 sway goes away. Like waybar's sway modules, it answers a workspace,
 window, output or input event with GET_WORKSPACES, GET_TREE, GET_OUTPUTS
-or GET_INPUTS, with at most one request in flight. sway builds an event
+or GET_INPUTS, a mode event with GET_BINDING_STATE and a bar event with
+GET_BAR_CONFIG, with at most one request in flight. Every QUERY_EVERY-th
+event that arrives with no request in flight it sends instead the next of the other queries bars and tools make
+(GET_MARKS, GET_BAR_CONFIG and then each bar's config, GET_VERSION,
+GET_BINDING_MODES, GET_CONFIG, SYNC, GET_BINDING_STATE, GET_SEATS,
+SEND_TICK). sway builds an event
 only when some client listens (ipc_has_event_listeners), so without a
 subscriber none of that code runs.
 
@@ -46,7 +51,13 @@ EVENT_TYPES = {0x80000000: "workspace", 0x80000001: "output", 0x80000002: "mode"
                0x80000005: "binding", 0x80000006: "shutdown", 0x80000007: "tick",
                0x80000014: "bar_state_update", 0x80000015: "input"}
 # GET_WORKSPACES, GET_TREE, GET_OUTPUTS, GET_INPUTS
-FOLLOW = {"workspace": 1, "window": 4, "output": 3, "input": 100}
+FOLLOW = {"workspace": 1, "window": 4, "output": 3, "input": 100, "mode": 12,
+          "barconfig_update": 6, "bar_state_update": 6}
+GET_BAR_CONFIG = 6
+QUERIES = [(5, b""), (6, b""), (7, b""), (8, b""), (9, b""), (11, b""), (12, b""),
+           (101, b""), (10, b"wlfz")]
+QUERY_EVERY = 4
+MAX_BAR_QUERIES = 4
 MAX_PARSE = 4 << 20
 MAX_RECONNECTS = 20
 
@@ -85,7 +96,10 @@ class Sub:
         self.outbuf = bytearray()
         self.inflight = False
         self.ready_sent = False
-        self.st = {"events": {}, "replies": 0, "requests": 0, "parse_errors": 0,
+        self.queue = []         # requests to send after the one in flight
+        self.nev = 0
+        self.nquery = 0
+        self.st = {"events": {}, "replies": 0, "requests": 0, "queries": 0, "parse_errors": 0,
                    "skipped_big": 0, "reconnects": 0, "subscribed": 0,
                    "subscribe_failed": 0, "bytes": 0, "end": None}
 
@@ -102,6 +116,11 @@ class Sub:
         self.inbuf.clear()
         self.outbuf[:] = msg(SUBSCRIBE, json.dumps(EVENTS).encode())
         self.inflight = False
+        self.queue.clear()
+
+    def send(self, t, payload=b""):
+        self.outbuf += msg(t, payload)
+        self.inflight = True
 
     def close(self):
         if self.sock is not None:
@@ -153,11 +172,17 @@ class Sub:
             ev = self.st["events"]
             ev[name] = ev.get(name, 0) + 1
             self.parse(body)
-            req = FOLLOW.get(name)
-            if req is not None and not self.inflight:
-                self.outbuf += msg(req)
-                self.inflight = True
+            if self.inflight:
+                return
+            self.nev += 1
+            if self.nev % QUERY_EVERY == 0:
+                t, payload = QUERIES[self.nquery % len(QUERIES)]
+                self.nquery += 1
+                self.st["queries"] += 1
+                self.send(t, payload)
+            elif name in FOLLOW:
                 self.st["requests"] += 1
+                self.send(FOLLOW[name])
             return
         j = self.parse(body)
         if t == SUBSCRIBE:
@@ -172,6 +197,12 @@ class Sub:
             return
         self.st["replies"] += 1
         self.inflight = False
+        if t == GET_BAR_CONFIG and isinstance(j, list):
+            # the bar IDs: ask for each bar's config, as swaybar -b ID does
+            self.queue += [(GET_BAR_CONFIG, str(b).encode()) for b in j[:MAX_BAR_QUERIES] if b]
+        if self.queue:
+            self.st["queries"] += 1
+            self.send(*self.queue.pop(0))
 
     def drain(self):
         """Handle every complete message in inbuf; False on a bad header."""
