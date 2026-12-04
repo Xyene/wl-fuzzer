@@ -31,6 +31,10 @@ inst.cov_reset(); ...; m = inst.cov_read()   # 256 KiB (all zero without instrum
 inst.settle(timeout=2.0) # "ok" | "hang" | "dead"
 inst.status()            # None or dict (below); cached once non-None
 inst.stop()              # SIGTERM pgrp, SIGKILL after 5 s, removes dir + shm
+inst.exit_status         # with inst.collect_exit = True: the classified ASan
+                         # report written while exiting after stop(), or None
+inst.state_check(phase, checks)  # target hook (optional): violated state
+                         # invariants, phase "checkpoint" or "post"
 ```
 
 Extras: `inst.pid`, `inst.alive()`, `inst.rss_kb()`, `inst.startup_s`,
@@ -137,12 +141,21 @@ stack, else None (the `hang:` fallback).
 
 ## Tools
 
-- **`repro.py`** `[spec] [--json OUT] [--ubsan-nonfatal] [--trace] [--keep-dir] P1.wlfz ...`:
+- **`repro.py`** `[spec] [--json OUT] [--ubsan-nonfatal] [--state-checks CHECKS]
+  [--exit-report] [--trace] [--keep-dir] P1.wlfz ...`:
   fresh compositor, then `wlfz-client --result F PROG` per program in order,
   settle after each, stop at the first non-ok settle. Prints
   `{"crashed", "status", "client": [...], "target", "ubsan_nonfatal"}`.
   Exit 0 = clean, 1 = crash/hang, 2 = usage / boot failure. Crash
   directories written by the engine contain a `run.sh` that calls it.
+  `--state-checks CHECKS` runs the target's state checks at each
+  program's checkpoint and after it (`"state"`: violations per program
+  and phase, with the state read); `--exit-report` classifies an ASan
+  report written while the compositor exits (`"exit_status"`). Either
+  makes a finding exit 1.
+- **`checkpoint.py`**: runs `wlfz-client --checkpoint` and calls back at
+  each program's checkpoint; `violations(inst, phase, checks)` keeps the
+  state-check violations that are still there 0.3 s later.
 - **`launch.py`** `[spec] -- COMMAND...`: runs COMMAND with a private
   compositor's client env and `WLFZ_COMPOSITOR_PID`; reports the
   compositor's status if it died. `client/test.sh` runs under it.
@@ -172,6 +185,11 @@ A target is `targets/<name>/` with:
    `instance_variant(rng, ubsan_halt)`, which returns a random variant
    string that `Instance(variant=V)` boots, and optionally
    `variant_text(V)`; V alone must determine what the variant changes.
+   For `--state-checks`, the `Instance` implements
+   `state_check(phase, checks)`: a sorted list of violation strings, each
+   a check name with a low-cardinality detail (they are bucket keys);
+   `phase` is "checkpoint" (the program's windows still mapped) or "post"
+   (its clients gone); `checks` is the `--state-checks` value.
 
 A compositor that needs no setup and no ctl can be fuzzed without a target
 package: `--target none --compositor "CMD ARGS"` boots it with

@@ -78,9 +78,10 @@ It records per program (`results.jsonl`):
 - the fatal status (crash or hang) and every non-fatal UBSan site;
 - ASan reports written while sway exits;
 - protocol errors sent to the clients, which are all well-behaved;
-- tree checks once every client is gone: no container is left, the
-  seat's focus is in the tree, at most one node is focused, and no hidden
-  empty workspace that no seat focuses lingers;
+- state checks once every client is gone: the engine's
+  (`statecheck.py`, see `../README.md`), among them no container is left,
+  each seat's focus is in the tree, at most one node is focused, and no
+  hidden empty workspace that no seat focuses lingers;
 - the client's executed op count, timeouts and failed `ctl` commands,
   to spot vacuous programs, and its `x11` result (with the event log
   of the `--x11` programs).

@@ -9,7 +9,13 @@ per program, in order), settles after each, stops at the first crash/hang
 and prints {"crashed": bool, "status": <status() dict or null>, "client": [...]}.
 --ubsan-nonfatal: UBSan halt_on_error=0; recoverable UBSan reports do not end
 the run, they are listed in "ubsan_sites" (one entry per source location).
-Exit code: 0 = no crash, 1 = crash/hang, 2 = usage / compositor failed to boot.
+--state-checks CHECKS: run the target's state checks (e.g. sway's
+targets/sway/statecheck.py) at each program's checkpoint, with its windows
+still mapped, and after it; violations are listed in "state".
+--exit-report: stop the compositor normally at the end and classify an ASan
+report it writes while exiting ("exit_status").
+Exit code: 0 = no crash, 1 = crash/hang (or a state violation or exit
+report when asked for), 2 = usage / compositor failed to boot.
 """
 
 import argparse
@@ -21,11 +27,12 @@ import tempfile
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from harness import checkpoint  # noqa: E402
 from harness.instance import StartError  # noqa: E402
 from harness.targetspec import TargetSpec  # noqa: E402
 
 
-def run_program(inst, client, prog, timeout, trace, keep_stderr):
+def run_program(inst, client, prog, timeout, trace, keep_stderr, on_checkpoint=None):
     fd, res_path = tempfile.mkstemp(prefix="wlfz-res-", suffix=".jsonl", dir=inst.dir)
     os.close(fd)
     argv = [client, "--result", res_path] + (["--trace"] if trace else []) + [prog]
@@ -33,15 +40,22 @@ def run_program(inst, client, prog, timeout, trace, keep_stderr):
     env.update(inst.env())
     t0 = time.monotonic()
     entry = {"program": prog, "exit_code": None, "client_timeout": False}
-    try:
-        r = subprocess.run(argv, env=env, stdin=subprocess.DEVNULL,
-                           stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-                           timeout=timeout)
-        entry["exit_code"] = r.returncode
-        stderr = r.stderr
-    except subprocess.TimeoutExpired as e:
-        entry["client_timeout"] = True
-        stderr = e.stderr or b""
+    if on_checkpoint is not None:
+        argv.insert(1, "--checkpoint")
+        rc, stderr = checkpoint.run_client(argv, env, timeout, on_checkpoint,
+                                           keep_stderr=True)
+        entry["exit_code"] = rc
+        entry["client_timeout"] = rc is None
+    else:
+        try:
+            r = subprocess.run(argv, env=env, stdin=subprocess.DEVNULL,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                               timeout=timeout)
+            entry["exit_code"] = r.returncode
+            stderr = r.stderr
+        except subprocess.TimeoutExpired as e:
+            entry["client_timeout"] = True
+            stderr = e.stderr or b""
     entry["elapsed_ms"] = int((time.monotonic() - t0) * 1000)
     if keep_stderr or trace:
         entry["stderr"] = stderr.decode("utf-8", "replace")[-16384:]
@@ -63,14 +77,25 @@ def run_program(inst, client, prog, timeout, trace, keep_stderr):
 
 def repro(spec, programs, settle_timeout=2.0,
           client_timeout=10.0, worker_id=99, trace=False, keep_stderr=False,
-          boot_timeout=15, keep_dir=False, ubsan_halt=True):
+          boot_timeout=15, keep_dir=False, ubsan_halt=True, state_checks=None,
+          exit_report=False):
     client = spec.client
     out = {"crashed": False, "status": None, "client": [], "target": spec.label(),
            "ubsan_nonfatal": not ubsan_halt}
     if not ubsan_halt:
         out["ubsan_sites"] = []
+    if state_checks:
+        out["state"] = []
     inst = spec.instance(worker_id=worker_id, coverage=False,
                          keep_dir=keep_dir, ubsan_halt=ubsan_halt)
+    inst.collect_exit = exit_report
+
+    def check(phase):
+        v = checkpoint.violations(inst, phase, state_checks)
+        if v:
+            out["state"].append({"program_index": len(out["client"]), "phase": phase,
+                                 "violations": v,
+                                 "state": getattr(inst, "last_state", None)})
     try:
         inst.start(timeout=boot_timeout)
     except StartError as e:
@@ -78,8 +103,11 @@ def repro(spec, programs, settle_timeout=2.0,
         return out, 2
     try:
         for prog in programs:
-            entry = run_program(inst, client, prog, client_timeout, trace, keep_stderr)
+            entry = run_program(inst, client, prog, client_timeout, trace, keep_stderr,
+                                (lambda _i: check("checkpoint")) if state_checks else None)
             entry["settle"] = inst.settle(timeout=settle_timeout)
+            if state_checks and entry["settle"] == "ok" and inst.status() is None:
+                check("post")
             out["client"].append(entry)
             if not ubsan_halt:
                 for site in inst.ubsan_scan():
@@ -102,7 +130,14 @@ def repro(spec, programs, settle_timeout=2.0,
             out["instance_dir"] = inst.dir
     finally:
         inst.stop()
-    return out, (1 if out["crashed"] else 0)
+    bad = out["crashed"]
+    if exit_report:
+        st = inst.exit_status
+        out["exit_status"] = st
+        bad = bad or st is not None
+    if state_checks:
+        bad = bad or bool(out["state"])
+    return out, (1 if bad else 0)
 
 
 def main():
@@ -117,6 +152,10 @@ def main():
     ap.add_argument("--keep-dir", action="store_true", help="keep the instance dir (logs)")
     ap.add_argument("--ubsan-nonfatal", action="store_true",
                     help="UBSan halt_on_error=0; report UBSan sites instead of crashing")
+    ap.add_argument("--state-checks", metavar="CHECKS",
+                    help="run the target's state checks (names, or default/all)")
+    ap.add_argument("--exit-report", action="store_true",
+                    help="classify an ASan report written while the compositor exits")
     ap.add_argument("programs", nargs="+")
     a = ap.parse_args()
     spec = TargetSpec.from_args(a)
@@ -126,7 +165,8 @@ def main():
     progs = [os.path.abspath(p) for p in a.programs]
     out, rc = repro(spec, progs, settle_timeout=a.settle_timeout,
                     client_timeout=a.client_timeout, worker_id=a.worker_id,
-                    trace=a.trace, keep_dir=a.keep_dir, ubsan_halt=not a.ubsan_nonfatal)
+                    trace=a.trace, keep_dir=a.keep_dir, ubsan_halt=not a.ubsan_nonfatal,
+                    state_checks=a.state_checks, exit_report=a.exit_report)
     s = json.dumps(out, indent=1)
     if a.json:
         with open(a.json, "w") as f:

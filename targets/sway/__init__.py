@@ -97,6 +97,12 @@ def ctl_samples():
     return base + (SYNTH_SAMPLES if synth_enabled() else [])
 
 
+def state_check_names(spec):
+    """--state-checks value -> the check names (ValueError if unknown)."""
+    from targets.sway import statecheck
+    return statecheck.names(spec)
+
+
 def instance_variant(rng, ubsan_halt=True):
     """A random config variant for --config-variants (variants.py)."""
     return variants.pick(rng, ubsan_halt=ubsan_halt)

@@ -1,0 +1,310 @@
+"""State checks: sway's tree and seats over IPC, for bugs that leave a
+wrong state behind without crashing.
+
+`snapshot(ipc)` reads GET_TREE, GET_WORKSPACES and GET_SEATS once;
+`check(snap, phase)` returns the violated invariants as sorted
+"kind:name(detail)" strings. The detail is kept low-cardinality (node
+types and roles, never ids, names or geometry), since the engine buckets
+by the whole string. `phase` is "post" once every client of the program
+is gone, or "checkpoint" at the end of a program, with its windows still
+mapped (wlfz-client --checkpoint).
+
+Every check holds on a correct sway in any state a program can leave:
+several seats, a session lock or a layer surface holding the keyboard,
+outputs disabled or gone, hidden scratchpad containers. See CHECKS.
+Not checked: a tiled container with a negative size. Tabs or stacks
+nested in too little space give one, and sway clamps the view's size
+(view_autoconfigure), so it is not a bug by itself.
+"""
+
+IPC_GET_WORKSPACES = 1
+IPC_GET_TREE = 4
+IPC_GET_SEATS = 101
+
+# name -> (phases, what it means). "post": only once all clients are gone.
+CHECKS = {
+    "container_left": ("post", "a container is left after every client is gone"),
+    "empty_hidden_workspace": ("post checkpoint",
+                               "an empty, hidden workspace that no seat focuses is left"),
+    "focused_count": ("post checkpoint", "more than one node says it is focused"),
+    "focus_not_in_tree": ("post checkpoint", "a seat's focus is not a node in the tree"),
+    "dup_id": ("post checkpoint", "a node is listed twice"),
+    "focus_not_child": ("post checkpoint",
+                        "a node's focus list (nodes whose parent is it) has a node "
+                        "it doesn't list as a child"),
+    "child_not_in_focus": ("post checkpoint",
+                           "a child is missing from its parent's focus list (its "
+                           "parent is another node, or it left the focus stack)"),
+    "ws_output_mismatch": ("post checkpoint",
+                           "a workspace's output is not the output listing it"),
+    "empty_split": ("post checkpoint", "a split container without children"),
+    "view_children": ("post checkpoint", "a view's container has children"),
+    "split_layout_none": ("post checkpoint", "a split container with layout none"),
+    "fullscreen_ws_multi": ("post checkpoint",
+                            "two workspace-fullscreen containers on one workspace"),
+    "fullscreen_global_multi": ("post checkpoint", "two global-fullscreen containers"),
+    "scratch_fullscreen_multi": ("post checkpoint",
+                                 "two workspace-fullscreen containers in one hidden "
+                                 "scratchpad container"),
+    "floating_size": ("post checkpoint", "a floating container with no area"),
+    "focused_ws_hidden": ("post checkpoint",
+                          "with one seat, the focused workspace is not visible"),
+    "focus_in_scratchpad": ("post checkpoint",
+                            "a seat focuses a hidden scratchpad container that is "
+                            "not global fullscreen"),
+    "ws_name_dup": ("post checkpoint", "two workspaces with one name"),
+    "mark_dup": ("post checkpoint", "two containers with one mark"),
+    "output_no_workspace": ("post checkpoint", "an enabled output without a workspace"),
+}
+
+DEFAULT = frozenset(CHECKS)
+
+
+def snapshot(ipc, timeout=3.0):
+    """{"tree", "workspaces", "seats"} from `ipc(msg_type, timeout=)`, or
+    None if sway didn't answer GET_TREE."""
+    tree = ipc(IPC_GET_TREE, timeout=timeout)
+    if not isinstance(tree, dict):
+        return None
+    wss = ipc(IPC_GET_WORKSPACES, timeout=timeout)
+    seats = ipc(IPC_GET_SEATS, timeout=timeout)
+    return {"tree": tree, "workspaces": wss if isinstance(wss, list) else None,
+            "seats": seats if isinstance(seats, list) else None}
+
+
+def _children(n):
+    return (n.get("nodes") or []) + (n.get("floating_nodes") or [])
+
+
+def _walk(node, parent=None, ws=None, scratch=False, top=None, gfs=False):
+    """(node, parent, workspace, in the scratchpad, its top-level
+    container, it or an ancestor is global fullscreen)"""
+    t = node.get("type")
+    if t in ("con", "floating_con"):
+        top = top or node
+        gfs = gfs or node.get("fullscreen_mode") == 2
+    yield node, parent, ws, scratch, top, gfs
+    if t == "workspace":
+        ws = node
+        scratch = node.get("name") == "__i3_scratch"
+    for c in _children(node):
+        yield from _walk(c, node, ws, scratch, top, gfs)
+
+
+def _is_view(n):
+    # ipc-json adds the view's fields (shell, app_id, pid, ...) only to a
+    # container that has a view
+    return "shell" in n
+
+
+def _role(n):
+    return "view" if _is_view(n) else "split"
+
+
+def _deco_count(n, p):
+    """How many title bars ipc-json took off the rect's height: one, or
+    every sibling's in a stacked parent (ipc_json_describe_node). A
+    workspace child's siblings are its tiling or its floating list
+    (container_get_siblings)."""
+    if p is None or p.get("layout") != "stacked":
+        return 1
+    if p.get("type") == "workspace" and n.get("type") == "floating_con":
+        return len(p.get("floating_nodes") or [])
+    return len(p.get("nodes") or [])
+
+
+def _size(n, p):
+    """The container's own (pending) width and height."""
+    r = n.get("rect") or {}
+    d = (n.get("deco_rect") or {}).get("height", 0) or 0
+    return r.get("width", 0), r.get("height", 0) + d * _deco_count(n, p)
+
+
+def _ptype(p):
+    if p is None:
+        return "none"
+    t = p.get("type")
+    if t == "workspace" and p.get("name") == "__i3_scratch":
+        return "scratch"
+    return t
+
+
+def check(snap, phase="post", enabled=DEFAULT):
+    if snap is None:
+        return ["tree:no_reply"]
+    tree = snap["tree"]
+    seats = snap.get("seats")
+    wss = snap.get("workspaces")
+    out = set()
+
+    def add(kind, name, detail=None):
+        if name in enabled and phase in CHECKS[name][0].split():
+            out.add("%s:%s%s" % (kind, name, "(%s)" % detail if detail else ""))
+
+    outputs = [o for o in tree.get("nodes") or [] if o.get("name") != "__i3"]
+    nodes = list(_walk(tree))
+    ids = {}
+    focused = 0
+    marks = {}
+    for n, _p, _ws, _s, _t, _g in nodes:
+        ids[n.get("id")] = ids.get(n.get("id"), 0) + 1
+        if n.get("focused"):
+            focused += 1
+        for m in n.get("marks") or []:
+            marks[m] = marks.get(m, 0) + 1
+    if any(v > 1 for v in marks.values()):
+        add("tree", "mark_dup")
+    wsnames = [n.get("name") for n, _p, _w, _s, _t, _g in nodes
+               if n.get("type") == "workspace"]
+    if len(wsnames) != len(set(wsnames)):
+        add("tree", "ws_name_dup")
+    for o in outputs:
+        if not o.get("nodes"):
+            add("tree", "output_no_workspace")
+    if any(v > 1 for v in ids.values()):
+        add("tree", "dup_id")
+    if focused > 1:
+        add("tree", "focused_count")
+
+    # node id -> inside a hidden scratchpad container, and not (inside) a
+    # global-fullscreen one (root_scratchpad_show: shown as it is, without
+    # a workspace)
+    hidden = {}
+    fs_ws = {}
+    fs_scratch = {}
+    fs_global = 0
+    for n, p, ws, scratch, top, gfs in nodes:
+        if scratch and top is not None:
+            hidden[n.get("id")] = not gfs
+        t = n.get("type")
+        # parent/child links: a node's focus list is seat0's focus-stack
+        # entries whose parent is that node (ipc-json focus iterator). The
+        # root's focus list holds outputs, and __i3 isn't a real output.
+        if t in ("output", "workspace", "con", "floating_con") and \
+                not scratch and n.get("name") not in ("__i3", "__i3_scratch"):
+            kids = {c.get("id") for c in _children(n)}
+            foc = set(n.get("focus") or [])
+            if foc - kids:
+                add("tree", "focus_not_child", t)
+            if kids - foc:
+                add("tree", "child_not_in_focus", t)
+        if t == "workspace" and p is not None and p.get("type") == "output" and \
+                p.get("name") != "__i3" and n.get("output") != p.get("name"):
+            add("tree", "ws_output_mismatch")
+        if t not in ("con", "floating_con"):
+            continue
+        if phase == "post":
+            add("tree", "container_left", "%s,%s,%s" % (
+                t, _role(n), "scratch" if scratch else "ws"))
+        kids = _children(n)
+        if _is_view(n):
+            if kids:
+                add("tree", "view_children")
+        else:
+            if not kids:
+                add("tree", "empty_split", _ptype(p))
+            if n.get("layout") == "none":
+                add("tree", "split_layout_none")
+        fm = n.get("fullscreen_mode") or 0
+        if fm == 2:
+            fs_global += 1
+        elif fm == 1 and scratch:
+            # one per hidden scratchpad container, even set by a client on
+            # a container inside it (disable_hidden_fullscreen_workspace)
+            fs_scratch[top.get("id")] = fs_scratch.get(top.get("id"), 0) + 1
+        elif fm == 1 and ws is not None:
+            fs_ws[ws.get("id")] = fs_ws.get(ws.get("id"), 0) + 1
+        # rects are pending geometry less the title bars; hidden
+        # scratchpad containers keep whatever they had. A tiled container
+        # can be smaller than its title bars (deep tabs or stacks in a
+        # small space): sway clamps the view's size (view_autoconfigure)
+        w, h = _size(n, p)
+        if t == "floating_con" and p is not None and p.get("type") == "workspace" \
+                and not scratch and not fm and (w <= 0 or h <= 0):
+            add("tree", "floating_size")
+    if any(v > 1 for v in fs_ws.values()):
+        add("tree", "fullscreen_ws_multi")
+    if fs_global > 1:
+        add("tree", "fullscreen_global_multi")
+    if any(v > 1 for v in fs_scratch.values()):
+        add("tree", "scratch_fullscreen_multi")
+
+    # seats: GET_SEATS focus is seat_get_focus, 0 while a lock or layer
+    # surface has the keyboard (has_focus false)
+    seat_focus = []
+    # without GET_SEATS, any seat may hold a workspace
+    unknown_hold = seats is None
+    for s in seats or []:
+        f = s.get("focus")
+        if f:
+            seat_focus.append(f)
+            # with no output, the focus is a workspace on sway's fallback
+            # output, which GET_TREE does not list
+            if f not in ids and outputs:
+                add("seat", "focus_not_in_tree")
+            if hidden.get(f):
+                add("seat", "focus_in_scratchpad")
+            # a seat on a hidden scratchpad container (global fullscreen)
+            # keeps its focus-inactive workspace, which we can't see
+            if f in hidden and s.get("name") != "seat0":
+                unknown_hold = True
+        elif s.get("name") != "seat0":
+            unknown_hold = True
+
+    # an empty workspace is kept while it is visible or a seat's
+    # focus-inactive node (workspace_consider_destroy). seat0's is the top
+    # of its focus stack: the root's first focused output, that output's
+    # first focused workspace (even when has_focus is false). Other seats
+    # are known only by their GET_SEATS focus.
+    held = set(seat_focus)
+    rf = tree.get("focus") or []
+    if rf:
+        out0 = next((o for o in outputs if o.get("id") == rf[0]), None)
+        if out0 is not None and out0.get("focus"):
+            held.add(out0["focus"][0])
+    if isinstance(wss, list) and len(seats or []) == 1 and \
+            any(w.get("focused") and not w.get("visible") for w in wss):
+        add("tree", "focused_ws_hidden")
+    if isinstance(wss, list) and not unknown_hold:
+        empty = {n.get("id") for n, _p, _w, _s, _t, _g in nodes
+                 if n.get("type") == "workspace" and n.get("name") != "__i3_scratch"
+                 and not _children(n)}
+        for w in wss:
+            if w.get("id") in empty and not w.get("visible") and \
+                    not w.get("focused") and w.get("id") not in held:
+                add("tree", "empty_hidden_workspace")
+    return sorted(out)
+
+
+def names(spec):
+    """--state-checks value -> frozenset of check names: a comma list of
+    names, "default", "all" and "none"; "-NAME" removes a name (from the
+    default set when it comes first). Raises ValueError on unknown names."""
+    if spec in (None, ""):
+        return DEFAULT
+    out = None
+    bad = []
+    for part in spec.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if part.startswith("-"):
+            out = set(DEFAULT) if out is None else out
+            if part[1:] not in CHECKS:
+                bad.append(part[1:])
+            out.discard(part[1:])
+            continue
+        out = set() if out is None else out
+        if part == "default":
+            out |= DEFAULT
+        elif part == "all":
+            out |= set(CHECKS)
+        elif part == "none":
+            out.clear()
+        elif part in CHECKS:
+            out.add(part)
+        else:
+            bad.append(part)
+    if bad:
+        raise ValueError("unknown state checks: %s" % ", ".join(sorted(bad)))
+    return frozenset(out or ())

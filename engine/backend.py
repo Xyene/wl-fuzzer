@@ -14,6 +14,10 @@ All expose the same surface the worker uses:
     bk.settle()->str; bk.status()->dict|None; bk.stop()
     bk.run_client(program_paths, result_path, timeout) -> (rc, [result dicts])
     bk.ubsan_scan() -> [site dicts]   (new non-fatal UBSan reports since last call)
+    bk.run_client(..., on_checkpoint=f): f(i) runs when program i reaches its
+        checkpoint (windows still mapped), before the client hangs up
+    bk.state_check(phase, checks) -> [violation strings]; bk.last_state()
+    bk.cov_restore(bytes); bk.stop(collect_exit=True) -> exit status or None
 """
 from __future__ import annotations
 
@@ -25,6 +29,7 @@ import sys
 import time
 
 from cov import MAP_SIZE, ZERO
+from harness import checkpoint
 
 
 # --------------------------------------------------------------------------
@@ -40,6 +45,8 @@ class MockInstance:
         self._map = bytearray(MAP_SIZE)
         self._status = None
         self._dead = False
+        self._state = {"checkpoint": set(), "post": set()}
+        self._exit = None
         self._rt = os.environ.get("TMPDIR", "/tmp")
         self.rng = random.Random(seed)
 
@@ -51,6 +58,27 @@ class MockInstance:
         self._map = bytearray(MAP_SIZE)
         self._ub_pending = []
         self._ub_seen = set()      # like libubsan: one report per location per boot
+        # WLFZ_MOCK_STATE<n>: a state violation that stays (like a leaked
+        # workspace); WLFZ_MOCK_CPSTATE<n>: one only while the program's
+        # windows are up; WLFZ_MOCK_EXIT<n>: an ASan report at exit
+        self._state = {"checkpoint": set(), "post": set()}
+        self._exit = None
+
+    def state_check(self, phase, checks=None):
+        if checks == "none":
+            return []
+        v = set(self._state["post"])
+        if phase == "checkpoint":
+            v |= self._state["checkpoint"]
+        return sorted(v)
+
+    def exit_status(self):
+        if self._exit is None:
+            return None
+        return {"kind": "asan", "exit_code": 1, "signal": None, "at_exit": True,
+                "summary": "heap-use-after-free in mock_teardown%s" % self._exit,
+                "stack_sig": "mock_teardown%s|main" % self._exit,
+                "report": "ERROR: AddressSanitizer: heap-use-after-free", "log_tail": ""}
 
     def ubsan_scan(self, final=None):
         out, self._ub_pending = getattr(self, "_ub_pending", []), []
@@ -79,14 +107,17 @@ class MockInstance:
         self._dead = True
 
     # the "client": interpret programs, synthesize coverage + crashes
-    def run_client(self, program_paths, result_path, timeout=8):
+    def run_client(self, program_paths, result_path, timeout=8, on_checkpoint=None):
         results = []
         rc = 0
-        for p in program_paths:
+        for i, p in enumerate(program_paths):
             with open(p) as f:
                 text = f.read()
             res, flagged = self._interpret(text, os.path.basename(p))
             results.append(res)
+            if on_checkpoint is not None and not flagged:
+                on_checkpoint(i)
+            self._state["checkpoint"] = set()
             if flagged == "p1":
                 self._status = {
                     "kind": "asan", "exit_code": None, "signal": 6,
@@ -185,6 +216,14 @@ class MockInstance:
                         "loc": loc, "type": "mock overflow",
                         "summary": "UBSan: mock overflow", "stack_sig": "mock_ubsan|main",
                         "report": loc + ": runtime error: mock overflow"})
+            if "WLFZ_MOCK_STATE" in s or "WLFZ_MOCK_CPSTATE" in s or "WLFZ_MOCK_EXIT" in s:
+                import re as _re
+                for kind, n in _re.findall(r"WLFZ_MOCK_(STATE|CPSTATE|EXIT)(\d*)", s):
+                    if kind == "EXIT":
+                        self._exit = n
+                    else:
+                        self._state["post" if kind == "STATE" else "checkpoint"].add(
+                            "tree:mock%s(%s)" % (n, kind.lower()))
             if "WLFZ_MOCK_HANG" in s:
                 import re as _re
                 flagged = "mockhang" + _re.search(r"WLFZ_MOCK_HANG(\d*)", s).group(1)
@@ -210,12 +249,20 @@ class MockBackend:
     def env(self): return self.inst.env()
     def cov_reset(self): self.inst.cov_reset()
     def cov_read(self): return self.inst.cov_read()
+    def cov_restore(self, data): self.inst._map = bytearray(data)
     def settle(self, timeout=2.0): return self.inst.settle(timeout)
     def status(self): return self.inst.status()
-    def stop(self): self.inst.stop()
     def ubsan_scan(self, final=None): return self.inst.ubsan_scan(final)
-    def run_client(self, paths, result_path, timeout=8):
-        return self.inst.run_client(paths, result_path, timeout)
+    def state_check(self, phase, checks=None): return self.inst.state_check(phase, checks)
+    def last_state(self): return {"mock": sorted(self.inst._state["post"])}
+
+    def stop(self, collect_exit=False):
+        alive = not self.inst._dead and self.inst._status is None
+        self.inst.stop()
+        return self.inst.exit_status() if collect_exit and alive else None
+
+    def run_client(self, paths, result_path, timeout=8, on_checkpoint=None):
+        return self.inst.run_client(paths, result_path, timeout, on_checkpoint)
 
 
 # --------------------------------------------------------------------------
@@ -250,17 +297,36 @@ class InstanceBackend:
             return self.inst.cov_read()
         return ZERO
 
+    def cov_restore(self, data):
+        if self.coverage and hasattr(self.inst, "cov_restore"):
+            self.inst.cov_restore(data)
+
     def settle(self, timeout=2.0):
         return self.inst.settle(timeout=timeout)
 
     def status(self):
         return self.inst.status()
 
-    def stop(self):
+    def state_check(self, phase, checks=None):
+        """Persisting state violations (harness/checkpoint.py), [] if the
+        target has no state checks."""
+        try:
+            return checkpoint.violations(self.inst, phase, checks)
+        except Exception:
+            return []
+
+    def last_state(self):
+        return getattr(self.inst, "last_state", None)
+
+    def stop(self, collect_exit=False):
+        """Stop the compositor; with collect_exit, return the classified
+        ASan report it wrote while exiting (or None)."""
+        self.inst.collect_exit = collect_exit
         try:
             self.inst.stop()
         except Exception:
             pass
+        return self.inst.exit_status if collect_exit else None
 
     def ubsan_scan(self, final=None):
         fn = getattr(self.inst, "ubsan_scan", None)
@@ -271,7 +337,7 @@ class InstanceBackend:
         except Exception:
             return []
 
-    def run_client(self, paths, result_path, timeout=8):
+    def run_client(self, paths, result_path, timeout=8, on_checkpoint=None):
         env = dict(os.environ)
         env.update(self.inst.env())
         # the client must never write into the compositor's coverage map
@@ -279,10 +345,15 @@ class InstanceBackend:
         cmd = [self.client_bin, "--result", result_path] + list(paths)
         rc = 4
         try:
-            proc = subprocess.run(cmd, env=env, timeout=timeout,
-                                  stdout=subprocess.DEVNULL,
-                                  stderr=subprocess.DEVNULL)
-            rc = proc.returncode
+            if on_checkpoint is not None:
+                cmd.insert(1, "--checkpoint")
+                rc, _ = checkpoint.run_client(cmd, env, timeout, on_checkpoint)
+                rc = 5 if rc is None else rc
+            else:
+                proc = subprocess.run(cmd, env=env, timeout=timeout,
+                                      stdout=subprocess.DEVNULL,
+                                      stderr=subprocess.DEVNULL)
+                rc = proc.returncode
         except subprocess.TimeoutExpired:
             rc = 5
         except FileNotFoundError:

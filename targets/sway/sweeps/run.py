@@ -8,12 +8,11 @@ PREFIX is an installed -input build (synth-input.patch). Each program runs
 on a fresh instance with UBSan non-fatal (as the engine's --ubsan-nonfatal)
 and the sweep config: the target's -input config plus the key, mouse,
 switch and gesture bindings the sequences press (SWEEP_CONFIG). After the
-program, with every client gone, the tree is checked over IPC:
-
-- no container is left (every view was destroyed with its client);
-- the seat's focus is a node in the tree;
-- at most one node says it is focused;
-- no hidden, empty workspace is left behind.
+program, with every client gone, the tree is checked over IPC
+(targets/sway/statecheck.py, the checks the engine also runs): among
+others, no container is left (every view was destroyed with its client),
+each seat's focus is a node in the tree, at most one node says it is
+focused, and no hidden, empty workspace is left behind.
 
 Then sway is stopped normally and the instance's sanitizer logs are read
 again, so reports written at exit are caught too.
@@ -39,6 +38,7 @@ REPO = os.path.abspath(os.path.join(HERE, "..", "..", ".."))
 sys.path.insert(0, REPO)
 from harness import classify  # noqa: E402
 from harness.repro import run_program  # noqa: E402
+from targets.sway import statecheck  # noqa: E402
 from targets.sway.instance import SwayInstance  # noqa: E402
 
 # Bindings from sway's default config (and common user configs) that the
@@ -72,11 +72,6 @@ bindgesture swipe:4:left move container to workspace prev_on_output
 bindgesture pinch:4:inward kill
 """
 
-IPC_GET_WORKSPACES = 1
-IPC_GET_TREE = 4
-IPC_GET_SEATS = 101
-
-
 class SweepInstance(SwayInstance):
     def setup(self, env):
         super().setup(env)
@@ -84,58 +79,9 @@ class SweepInstance(SwayInstance):
             f.write(SWEEP_CONFIG)
 
 
-def walk(node, parent=None):
-    yield node, parent
-    for k in ("nodes", "floating_nodes"):
-        for c in node.get(k) or []:
-            yield from walk(c, node)
-
-
 def tree_check(inst):
-    """Anomalies after every client is gone."""
-    tree = inst.ipc(IPC_GET_TREE, timeout=3.0)
-    if tree is None:
-        return ["tree:no_reply"]
-    out = []
-    ids = set()
-    focused = 0
-    outputs = [o for o in tree.get("nodes") or [] if o.get("name") != "__i3"]
-    empty = set()
-    for n, par in walk(tree):
-        ids.add(n.get("id"))
-        if n.get("focused"):
-            focused += 1
-        t = n.get("type")
-        if t in ("con", "floating_con"):
-            ws = "?"
-            out.append("tree:container_left(%s,%s,%s)" % (
-                t, "view" if (n.get("app_id") or n.get("pid")) else "split",
-                "scratch" if par and par.get("name") == "__i3_scratch" else ws))
-        if t == "workspace" and n.get("name") != "__i3_scratch" and \
-                not n.get("nodes") and not n.get("floating_nodes"):
-            empty.add(n.get("name"))
-    seats = inst.ipc(IPC_GET_SEATS, timeout=3.0)
-    # sway keeps an empty workspace while any seat focuses it
-    # (workspace_consider_destroy), and GET_WORKSPACES "focused" is only
-    # the default seat's focus
-    held = {s.get("focus") for s in seats} if isinstance(seats, list) else set()
-    # GET_TREE has no "visible" for workspaces; GET_WORKSPACES does
-    wss = inst.ipc(IPC_GET_WORKSPACES, timeout=3.0)
-    if isinstance(wss, list):
-        for w in wss:
-            if w.get("name") in empty and not w.get("visible") and \
-                    not w.get("focused") and w.get("id") not in held:
-                out.append("tree:empty_hidden_workspace")
-    if focused > 1:
-        out.append("tree:focused_count_%d" % focused)
-    if isinstance(seats, list):
-        for s in seats:
-            f = s.get("focus")
-            # with no output, the focus is a workspace on sway's fallback
-            # output, which GET_TREE does not list
-            if f and f not in ids and outputs:
-                out.append("seat:focus_not_in_tree")
-    return sorted(set(out))
+    """Anomalies after every client is gone (statecheck.py, all checks)."""
+    return statecheck.check(statecheck.snapshot(inst.ipc), "post", statecheck.DEFAULT)
 
 
 ERR_RE = re.compile(r"\[ERROR\] \[([^\]]+)\] (.*)")

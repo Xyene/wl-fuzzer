@@ -165,6 +165,31 @@ own sha1 (`program_sha`) and the re-run's sig (`confirm_stack_sig`);
 a usable stack (the client timed out but the compositor still answers,
 no gdb, or a compositor busy with no common stuck point) is bucketed by
 the program's sha1 instead (`"bucket_key": "program"`).
+State checks find bugs that leave the compositor's state wrong without
+crashing. With `--state-checks` (default: the target's default set; `none`
+turns them off), every case is run with `wlfz-client --checkpoint`: when
+the program is done and synced, with its windows still mapped, the
+client waits while the engine reads the target's state checks (for sway,
+`GET_TREE`, `GET_WORKSPACES` and `GET_SEATS`; see
+[targets/sway/README.md](targets/sway/README.md#state-checks)), and again
+once the client has hung up. The coverage of the checks' own requests is
+not credited to the program. A violation counts if it is still there
+0.3 s later and wasn't already there after the previous case (state
+carries over between the cases of one instance). Findings land in
+`out/run1/state/<bucket>/`, keyed by the sha1 of `"state|" + violation`
+(the check's name and a low-cardinality detail, such as
+`tree:empty_split(workspace)`), and are confirmed and minimized like
+crashes; `report.txt` has the tree as it was, and `run.sh` replays with
+`repro.py --state-checks`.
+
+Exit reports: when the engine restarts an instance (every `--restart-n`
+cases), it reads what the sanitizers wrote while the compositor exited,
+so a use-after-free in teardown becomes a finding in `crashes/` of kind
+`exit`, keyed by `"exit|" + stack_sig`. It is confirmed by replaying the
+last programs and then the whole history since the boot, and not
+minimized (`fuzz.py minimize` can do that later). `--no-exit-reports`
+turns this off. Leak detection stays off.
+
 `repro_c/wlfz2c.py` turns a program into a standalone C reproducer that needs
 only libwayland-client.
 
