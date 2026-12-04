@@ -551,6 +551,43 @@ plain`):
   about 20 valid seeds then degrade (ack errors, missed pointer focus or
   missed expects), from state left by earlier seeds and from timing.
 
+## State checks
+
+`statecheck.py` holds the invariants the engine's `--state-checks` and
+`repro.py --state-checks` check, and the sweep's `tree_check`. It reads
+`GET_TREE`, `GET_WORKSPACES` and `GET_SEATS` once and reports each
+violated invariant as `kind:name(detail)`, e.g.
+`tree:container_left(view,ws)`. The detail never holds ids, names or
+geometry: the engine buckets by the whole string. `CHECKS` lists them
+with what each one means; `--state-checks` takes their names (`all`,
+`default`, `none`, `a,b`, or `default,-a`).
+
+Each check holds on a correct sway in any state a program can leave:
+
+- `GET_TREE` reports pending state, and a node's `focus` list is the
+  default seat's focus stack. Every node is on it from creation
+  (`handle_new_node`), so a child missing from its parent's list is a
+  broken link, not a node never focused.
+- A `rect` is the container's size less its title bars (every sibling's
+  in a stacked parent); `floating_size` adds them back.
+- An empty, hidden workspace is a leak only if no seat keeps it
+  (`workspace_consider_destroy`). `GET_SEATS` reports focus 0 when the
+  seat's focus is not a node (a session lock, a layer surface or an
+  unmanaged Xwayland surface), so the default seat's kept workspace is
+  read from the tree's focus lists; for any other seat in that state
+  the check is skipped.
+- Hidden scratchpad containers may be fullscreen, one per container
+  (`disable_hidden_fullscreen_workspace`), and a seat may focus one
+  that is global fullscreen.
+
+Not checked: a tiled container with a negative size. Tabs or stacks
+nested in too little space give one, and sway clamps the view
+(`view_autoconfigure`).
+
+Replaying a campaign corpus (9,607 programs, 200 per instance) on a
+recent build gave one violation: an empty hidden workspace that a
+transient seat had focused is left after the seat goes away.
+
 ## Sweeps
 
 `sweeps/` holds a layout-state x input-sequence sweep for `-input`
