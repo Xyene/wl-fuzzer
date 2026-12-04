@@ -150,6 +150,26 @@ s = snap(two, seats=[{"name": "seat0", "focus": 20}, {"name": "seat1", "focus": 
          out_focus=[10, 11])
 check("empty_ws_held_by_seat1", "tree:empty_hidden_workspace" not in run(s, "post"),
       run(s, "post"))
+# campaign false positive: a binding on seat1 leaves seat1 the current
+# seat, so "visible" is seat1's view of the second output, while the empty
+# ws 11 is still seat0's active workspace there: with several seats and
+# outputs the check is skipped
+w1, w2 = ws(10, "1", "HEADLESS-1", tiling=[con(20)]), ws(11, "3", "HEADLESS-2")
+w3 = ws(12, "2", "HEADLESS-2", tiling=[con(21)])
+s = snap([w1], seats=[{"name": "seat0", "focus": 20}])
+o2 = {"id": 5, "type": "output", "name": "HEADLESS-2", "nodes": [w2, w3],
+      "floating_nodes": [], "focus": [12, 11]}
+s["tree"]["nodes"].append(o2)
+s["tree"]["focus"] = [4, 5]
+s["workspaces"] += [{"id": 11, "name": "3", "visible": False, "focused": False,
+                     "output": "HEADLESS-2"},
+                    {"id": 12, "name": "2", "visible": True, "focused": False,
+                     "output": "HEADLESS-2"}]
+check("empty_ws_two_outputs_one_seat",
+      "tree:empty_hidden_workspace" in run(s, "post"), run(s, "post"))
+s["seats"].append({"name": "seat1", "focus": 21})
+check("empty_ws_two_outputs_two_seats_skipped",
+      "tree:empty_hidden_workspace" not in run(s, "post"), run(s, "post"))
 # another seat without focus may hold it: not reported
 s = snap(two, seats=[{"name": "seat0", "focus": 20}, {"name": "seat1", "focus": 0}],
          out_focus=[10, 11])
