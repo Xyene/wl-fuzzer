@@ -38,3 +38,9 @@ enum ctl_result target_ctl(const char *cmd, size_t len, int64_t deadline_ms,
 	*why = "ctl_unavailable";
 	return CTL_SKIPPED;
 }
+
+void target_checkpoint(int op, int64_t deadline_ms)
+{
+	(void)op;
+	(void)deadline_ms;
+}
