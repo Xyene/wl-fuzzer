@@ -14,7 +14,9 @@ harness/targetspec.py). Python 3, stdlib only.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import ctypes
+import fcntl
 import hashlib
 import json
 import multiprocessing as mp
@@ -380,6 +382,22 @@ def has_x11_op(progs, i):
         except (OSError, ValueError):     # unreadable: priming skips it
             return False
     return any(l.kind == "x11" for l in progs[i].lines)
+
+
+@contextlib.contextmanager
+def bucket_lock(d):
+    """Hold finding dir `d` exclusively. Several workers can record one
+    bucket at once (an unconfirmed sig is retried up to 3 times), and each
+    rewrites all its files; one write_meta is one hold, so a bucket is
+    always one worker's. flock on the dir itself adds no file to the
+    bucket and is dropped when a killed worker's fd closes."""
+    os.makedirs(d, exist_ok=True)
+    fd = os.open(d, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
 
 
 class Shared:
@@ -1276,36 +1294,42 @@ class Worker:
         spec = self.spec()      # the variant the hang happened on
 
         def write_meta(progs, confirmed, confirm_status=None):
-            self._write_programs(d, progs)
-            repro = {"kind": "hang", "build": self.build, "confirmed": confirmed,
-                     "target_spec": json.loads(spec.to_json()), "variant": spec.variant,
-                     "ubsan_nonfatal": bool(self.ubsan_nonfatal),
-                     "state_checkpoints": bool(self.replay_env),
-                     "programs": ["programs/%03d.wlfz" % i for i in range(len(progs))],
-                     "stack_sig": sig or "", "bucket_key": "stack" if sig else "program",
-                     "program_sha": psha,
-                     "summary": status.get("summary") or
-                     "client timed out; compositor still answering",
-                     "hang": status.get("hang")}
-            if confirm_status is not None:
-                repro["confirm_stack_sig"] = confirm_status.get("stack_sig")
-            with open(os.path.join(d, "repro.json"), "w") as f:
-                json.dump(repro, f, indent=2)
-            stacks = status.get("hang_stacks") or ""
-            if stacks:
-                with open(os.path.join(d, "hang-stacks.txt"), "w") as f:
-                    f.write(stacks)
-            hang = status.get("hang") or {}
-            with open(os.path.join(d, "report.txt"), "w") as f:
-                f.write("stack_sig: %s\nkind: hang\nconfirmed: %s\nhang type: %s  "
-                        "cpu: %s  samples: %s  source: %s\n\n--- hot path ---\n%s\n"
-                        "\n--- stacks ---\n%s\n\n%s\n--- log tail ---\n%s\n" % (
-                            sig or "(none: bucketed by program %s)" % psha, confirmed,
-                            hang.get("type"), hang.get("cpu"), hang.get("samples"),
-                            hang.get("source"), "\n".join(hang.get("frames") or []),
-                            stacks, status.get("report", ""), status.get("log_tail", "")))
-            self._write_run_sh(d, len(progs), spec)
-            self._write_variant(d, spec.variant)
+            with bucket_lock(d):
+                if not confirmed and self.sh.seen_sigs.get(key) == "confirmed":
+                    return      # another worker's confirmed finding stands
+                self._write_programs(d, progs)
+                repro = {"kind": "hang", "build": self.build, "confirmed": confirmed,
+                         "target_spec": json.loads(spec.to_json()), "variant": spec.variant,
+                         "ubsan_nonfatal": bool(self.ubsan_nonfatal),
+                         "state_checkpoints": bool(self.replay_env),
+                         "programs": ["programs/%03d.wlfz" % i for i in range(len(progs))],
+                         "stack_sig": sig or "", "bucket_key": "stack" if sig else "program",
+                         "program_sha": psha,
+                         "summary": status.get("summary") or
+                         "client timed out; compositor still answering",
+                         "hang": status.get("hang")}
+                if confirm_status is not None:
+                    repro["confirm_stack_sig"] = confirm_status.get("stack_sig")
+                with open(os.path.join(d, "repro.json"), "w") as f:
+                    json.dump(repro, f, indent=2)
+                stacks = status.get("hang_stacks") or ""
+                hs = os.path.join(d, "hang-stacks.txt")
+                if stacks:
+                    with open(hs, "w") as f:
+                        f.write(stacks)
+                elif os.path.exists(hs):
+                    os.remove(hs)       # an earlier write's
+                hang = status.get("hang") or {}
+                with open(os.path.join(d, "report.txt"), "w") as f:
+                    f.write("stack_sig: %s\nkind: hang\nconfirmed: %s\nhang type: %s  "
+                            "cpu: %s  samples: %s  source: %s\n\n--- hot path ---\n%s\n"
+                            "\n--- stacks ---\n%s\n\n%s\n--- log tail ---\n%s\n" % (
+                                sig or "(none: bucketed by program %s)" % psha, confirmed,
+                                hang.get("type"), hang.get("cpu"), hang.get("samples"),
+                                hang.get("source"), "\n".join(hang.get("frames") or []),
+                                stacks, status.get("report", ""), status.get("log_tail", "")))
+                self._write_run_sh(d, len(progs), spec)
+                self._write_variant(d, spec.variant)
 
         # persist the context immediately; then confirm with one cold re-run
         # of the case alone, the same way crashes are confirmed.
@@ -1382,40 +1406,42 @@ class Worker:
         cdir = self.state_dir if kind == "state" else self.crash_dir
         os.makedirs(cdir, exist_ok=True)
         d = os.path.join(cdir, sig_hash)
-        os.makedirs(os.path.join(d, "programs"), exist_ok=True)
         history = list(self.history if history is None else history)
         target = sig
         # keep the original, un-minimized context (full history since the compositor
         # start, crashing case last) under orig/ before anything is reduced
         orig = history or [prog]
-        self._write_programs(d, orig, sub="orig")
         orig_names = ["orig/%03d.wlfz" % i for i in range(len(orig))]
         spec = self.spec()      # the variant the crash happened on
 
         def write_meta(progs, confirmed, minimized=False):
-            self._write_programs(d, progs)
-            repro = {
-                "kind": status.get("kind"), "build": self.build,
-                "target_spec": json.loads(spec.to_json()), "variant": spec.variant,
-                "stack_sig": sig, "summary": status.get("summary", ""),
-                "confirmed": confirmed, "minimized": minimized,
-                "programs": ["programs/%03d.wlfz" % i for i in range(len(progs))],
-                "orig_programs": orig_names,
-                "ubsan_nonfatal": bool(self.ubsan_nonfatal),
-                "state_checkpoints": bool(self.replay_env),
-                "exit_code": status.get("exit_code"), "signal": status.get("signal"),
-            }
-            if kind == "state":
-                repro["state_checks"] = self.state_checks or "all"
-            with open(os.path.join(d, "repro.json"), "w") as f:
-                json.dump(repro, f, indent=2)
-            with open(os.path.join(d, "report.txt"), "w") as f:
-                f.write("stack_sig: %s\nkind: %s\nconfirmed: %s minimized: %s\n\n%s\n"
-                        "\n--- log tail ---\n%s\n" % (
-                            sig, status.get("kind"), confirmed, minimized,
-                            status.get("report", ""), status.get("log_tail", "")))
-            self._write_run_sh(d, len(progs), spec, kind=kind)
-            self._write_variant(d, spec.variant)
+            with bucket_lock(d):
+                if not confirmed and self.sh.seen_sigs.get(sig_hash) == "confirmed":
+                    return      # another worker's confirmed finding stands
+                self._write_programs(d, orig, sub="orig")
+                self._write_programs(d, progs)
+                repro = {
+                    "kind": status.get("kind"), "build": self.build,
+                    "target_spec": json.loads(spec.to_json()), "variant": spec.variant,
+                    "stack_sig": sig, "summary": status.get("summary", ""),
+                    "confirmed": confirmed, "minimized": minimized,
+                    "programs": ["programs/%03d.wlfz" % i for i in range(len(progs))],
+                    "orig_programs": orig_names,
+                    "ubsan_nonfatal": bool(self.ubsan_nonfatal),
+                    "state_checkpoints": bool(self.replay_env),
+                    "exit_code": status.get("exit_code"), "signal": status.get("signal"),
+                }
+                if kind == "state":
+                    repro["state_checks"] = self.state_checks or "all"
+                with open(os.path.join(d, "repro.json"), "w") as f:
+                    json.dump(repro, f, indent=2)
+                with open(os.path.join(d, "report.txt"), "w") as f:
+                    f.write("stack_sig: %s\nkind: %s\nconfirmed: %s minimized: %s\n\n%s\n"
+                            "\n--- log tail ---\n%s\n" % (
+                                sig, status.get("kind"), confirmed, minimized,
+                                status.get("report", ""), status.get("log_tail", "")))
+                self._write_run_sh(d, len(progs), spec, kind=kind)
+                self._write_variant(d, spec.variant)
 
         # 1) Persist IMMEDIATELY on detection so a late/killed worker never
         #    loses the finding (full history since compositor start, in order).
