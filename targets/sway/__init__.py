@@ -6,11 +6,14 @@ from targets.sway.instance import (SwayInstance as Instance, RULES,  # noqa: F40
                                    has_synth_input, has_xwayland)
 from targets.sway import ctlgen
 from targets.sway import variants
+from targets.sway.state import state_features  # noqa: F401
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CTL_POLICY = os.path.join(HERE, "ctl_allowlist.txt")
 # environment the ctl transport reads (named in C reproducers' run line)
 CTL_ENV = "SWAYSOCK"
+# file the client's checkpoints write GET_TREE replies to (state_features)
+STATE_ENV = "WLFZ_STATE_OUT"
 INSTANCE_ARGS = "build=asan|planted|plain[-input][-xwl] (or root=PREFIX), variant=PROFILES"
 # programs with `x11` ops, loaded next to the other seeds when X11 is on
 X11_SEEDS = os.path.join(HERE, "seeds-xwl")

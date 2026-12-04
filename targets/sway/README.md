@@ -262,6 +262,33 @@ drawn from the engine's `--rng-seed` with a per-worker rng of its own.
   `fuzz.py minimize`/`triage` read it from `repro.json`. With
   `--config-variants`, `worker*/variants.log` lists each boot's variant.
 
+## Tree-state feedback
+
+`engine/fuzz.py run --state-feedback keep|observe` (off by default; see
+the top-level README) samples sway's tree with `GET_TREE` on the ctl
+transport's IPC connection (`target_checkpoint` in `ctl.c`, when
+`$WLFZ_STATE_OUT` names a file): before the first op, after every few
+successful `ctl` and `roundtrip` ops (at most 12 per program) and at the
+end, while the program's clients are still connected. A tree equal to
+the previous sample is written as `=`. `state.py` turns each sample into
+features, with no geometry, names, ids, mark names or sibling order:
+
+| feature | contents |
+|---|---|
+| `G:` | outputs, workspaces, non-empty workspaces, hidden scratchpad windows (bucketed) |
+| `D:` | deepest container nesting below a workspace (bucketed), focused node count, any urgent / marked / global fullscreen node |
+| `W:` | one workspace's layout and its children two levels down: kind (view, Xwayland view, or container layout), floating, fullscreen 1/2, sticky, scratchpad-owned; at most 2 distinct shapes per level, counts bucketed |
+| `S:` | one hidden scratchpad window or container, the same way |
+| `F:` | the focus path from the workspace (or `scratch`) to the focused node, plus urgent and marked flags along it, and the input the program holds at that point: a pointer button, touch point, tablet tip, gesture or key pressed by an earlier `synth` op and not released |
+
+The program-start sample's features are dropped: they are state that
+earlier programs on the same instance left (outputs, an empty
+workspace's layout), not this program's. Seatops are not in `GET_TREE`;
+the held input is the closest proxy, and input held by an earlier
+program is not seen. `GET_TREE` runs sway's `ipc_json` code inside the
+coverage window, so a run with checkpoints has edges one without them
+lacks. C reproducers don't take checkpoints.
+
 ## Xwayland
 
 Off by default. It is on for `*-xwl` builds (`build.json` has
@@ -396,6 +423,8 @@ shim still receives every callback.
   `xdg_popup_send_popup_done|xdg_popup_grab_end|xdg_pointer_grab_button`,
   type `loop`; `--engine` checks that two programs with that hang make one
   engine hang bucket.
+- `tests/test_state.py`: tree-state features (`state.py`) on synthetic
+  trees and checkpoint files (no compositor).
 - `tests/test_variants.py`: config variants without a compositor
   (determinism, ctl policy, disjoint options, no overwritten bindings).
 - `tests/test_variants_live.py [--build B | --root P]`: each profile and
