@@ -988,6 +988,11 @@ class Worker:
             self.handle_finding(prog, rc, state, status)
             self.boot()
             return
+        if rc == 2:
+            # the client rejected the program and ran none of it: what
+            # coverage there is came from the compositor alone (timers,
+            # IPC), so it is not the program's to keep
+            return
         cp_viol, cp_state = self._cp_viol, self._cp_state
         boots = self._boots
         # coverage (and state) novelty with one-reproduction confirmation
