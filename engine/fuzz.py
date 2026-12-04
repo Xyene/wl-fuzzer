@@ -141,7 +141,8 @@ def make_x11():
     """X11 op source for the mutator, or None (weight 0 or no X server)."""
     w = int(os.environ.get("WLFZ_X11_WEIGHT", "6"))
     inp = os.environ.get("WLFZ_X11_INPUT") == "1"
-    return X11Gen(weight=w, input=inp) if w > 0 and x11_enabled() else None
+    kill = os.environ.get("WLFZ_X11_KILL") == "1"
+    return X11Gen(weight=w, input=inp, kill=kill) if w > 0 and x11_enabled() else None
 
 
 def make_upload(model):
@@ -639,6 +640,8 @@ class Worker:
                                seed=self.rng.randrange(1 << 30),
                                ubsan_halt=not self.ubsan_nonfatal, spec=self.spec())
         self.bk.start()
+        # the fuzzing loop's first runs are not replays (backend.replay)
+        self.bk.replay = not calibrate
         # coverage is only real if the backend actually provides it
         self.coverage = getattr(self.bk, "coverage", self.coverage)
         self.history = []
@@ -769,6 +772,11 @@ class Worker:
             nsk = sum(1 for e in (results[0].get("skipped") or [])
                       if isinstance(e, list) and e and isinstance(e[0], int) and e[0] < nt)
             self.bump(ops=nt, skips=nsk)   # every exec: skips/ops is the skip ratio
+            k = results[0].get("x11")
+            k = k.get("kill") if isinstance(k, dict) else None
+            if isinstance(k, dict):
+                self.bump(x11_kills=k.get("server", 0) + k.get("wm", 0),
+                          x11_kills_young=k.get("young", 0), x11_kills_back=k.get("back", 0))
         return bucketed, rc, state, status, results
 
     def _checkpoint(self, _i):
@@ -876,6 +884,9 @@ class Worker:
             self.flush_counters()
             if self.cases_since_start >= self.restart_n:
                 self.boot()
+            elif self.bk.needs_restart():
+                self.bump(target_restarts=1)
+                self.boot()
 
     def one_case(self, prog):
         self.cases_since_start += 1
@@ -933,11 +944,14 @@ class Worker:
     def confirm_and_keep(self, prog, bucketed1, st1=frozenset(), snew1=frozenset()):
         # re-run once; keep only bits (states) novel in BOTH runs, but retire
         # all bits (states) seen in either run
+        self.bk.replay = True
         try:
             bucketed2, rc, state, status, _ = self.exec_prog(prog)
         except Exception:
             self.boot()
             return
+        finally:
+            self.bk.replay = False
         self.bump(execs=1)
         if status or state in ("hang", "dead") or rc == 5:
             self.handle_finding(prog, rc, state, status or
@@ -1550,6 +1564,11 @@ def write_stats(path, shared, workers, args, final=False):
         "ndebug_workers": getattr(args, "ndebug_workers", None),
         "execs_by_build": {k.split(":", 1)[1]: v for k, v in sorted(c.items())
                            if k.startswith("execs_build:")},
+        "x11_kill": bool(getattr(args, "x11_kill", False)),
+        "x11_kills": c.get("x11_kills", 0),            # X server / WM kills done
+        "x11_kills_young": c.get("x11_kills_young", 0),  # skipped: server too young
+        "x11_kills_back": c.get("x11_kills_back", 0),  # server back within the op
+        "target_restarts": c.get("target_restarts", 0),  # reboots the target asked for
         "variant": current_spec().variant,
         "workers_died": c.get("workers_died", 0),
         "state_feedback": getattr(args, "state_feedback", "off"),
@@ -2079,6 +2098,11 @@ def main():
                         "renderer can't upload (16-bit, odd width, tight stride), "
                         "alternated with good ones on each surface role "
                         "(engine/bufgen.py); 0: never")
+    r.add_argument("--x11-kill", dest="x11_kill", action="store_true",
+                   help="x11 ops also kill the X server (SIGSEGV or SIGKILL, as when "
+                        "Xwayland crashes) or its window manager (XKillClient) while "
+                        "X windows are mapped; the compositor restarts Xwayland and "
+                        "programs go on with new X clients (off: none)")
     r.add_argument("--state-feedback", dest="state_feedback", default="off",
                    choices=("off", "observe", "keep"),
                    help="sample the compositor's state at checkpoints in each program "
@@ -2127,6 +2151,7 @@ def main():
     os.environ["WLFZ_X11_WEIGHT"] = str(getattr(args, "x11_weight", 6))
     os.environ["WLFZ_X11_INPUT"] = "1" if getattr(args, "x11_input", False) else "0"
     os.environ["WLFZ_UPLOAD_FAIL_WEIGHT"] = str(getattr(args, "upload_fail_weight", 0))
+    os.environ["WLFZ_X11_KILL"] = "1" if getattr(args, "x11_kill", False) else "0"
     os.environ["WLFZ_STATE_FB"] = getattr(args, "state_feedback", "off")
     os.environ["WLFZ_STATE_MAX_SHARE"] = str(getattr(args, "state_max_share", 0.0))
     args.func(args)

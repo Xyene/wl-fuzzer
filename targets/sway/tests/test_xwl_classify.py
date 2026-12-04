@@ -67,6 +67,26 @@ st = death("", "start 5\nexit 5 137\n")
 check("killed", st and st["stack_sig"] == "xwayland|killed by signal N" and st["signal"] == 9,
       st and st["stack_sig"])
 
+# deaths a program's kill ops caused are not findings; a later death is
+# classified from its own Xwayland's output
+SEGV = "(EE)\nFatal server error:\n(EE) Caught signal 11 (Segmentation fault). Server aborting\n"
+check("kill_deliberate", death("wlfz-xwayland-start 5\n" + SEGV + "wlfz-xwayland-start 8\n",
+                               "start 5\nkill 5 6\nexit 5 134\nstart 8\n") is None)
+check("killwm_deliberate", death("", "start 5\nkillwm 5 6\nexit 5 0\nstart 8\n") is None)
+st = death("", "start 5\nkillwm 5 6\nexit 5 134\nstart 8\n")
+check("killwm_crash", st and st["signal"] == 6, st)
+st = death("wlfz-xwayland-start 5\n" + SEGV + "wlfz-xwayland-start 8\n(EE) failed to "
+           "dispatch Wayland events: Broken pipe\n", "start 5\nkill 5 6\nexit 5 134\n"
+           "start 8\nexit 8 1\n")
+check("kill_then_death", st and st["exit_code"] == 1 and "Caught signal" not in st["summary"]
+      and "failed to dispatch" in st["summary"], st and st["summary"])
+check("kill_other_pid", death("", "start 5\nkill 9 10\nexit 5 137\n") is not None)
+d0 = tempfile.mkdtemp(prefix="xwl-kills-")
+with open(os.path.join(d0, xwl.STATUS), "w") as f:
+    f.write("start 5\nkill 5 6\nexit 5 137\nstart 8\nkillwm 8 9\nexit 8 0\nstart 11\n")
+check("kills", xwl.kills(d0) == 2 and len(xwl.exits(d0)) == 0 and
+      len(xwl.exits(d0, deliberate=True)) == 2)
+
 # the wrapper strips the harness environment and records start and exit
 d = tempfile.mkdtemp(prefix="xwl-wrap-")
 w = xwl.write_wrapper(d)
@@ -86,6 +106,7 @@ check("wrap_env", "WAYLAND_SOCKET=7" in out and not any(
     k + "=" in out for k in ("LD_LIBRARY_PATH", "ASAN_OPTIONS", "UBSAN_OPTIONS",
                              "FUZZ_COV_SHM", "LD_PRELOAD", "WLFZ_XWL_DIR")), out)
 check("wrap_status", len(xwl.exits(d)) == 1 and xwl.exits(d)[0][1] == 3, xwl.exits(d))
+check("wrap_mark", out.startswith("%s %d\n" % (xwl.LOG_MARK, xwl.exits(d)[0][0])), out[:80])
 
 # display lookup by lock file pid
 check("display_none", xwl.display_of(2 ** 22 + 12345) is None)

@@ -14,11 +14,19 @@ take the focus and grab the keyboard. With input=False it draws exactly
 the random numbers it drew before input existed, so existing seeds and
 campaigns generate the same programs.
 
+With kill=True (fuzz.py --x11-kill), now and then (KILL_P of its
+mutations) X toplevels are mapped and then the X server dies
+(`killserver`: SIGSEGV or SIGKILL, standing in for an Xwayland crash;
+the compositor restarts Xwayland) or an X client kills the window manager
+(`killwm`: XKillClient; Xwayland exits once its clients are gone). The
+program usually goes on with a new X client. With kill=False it draws
+what it drew before.
+
 Values are those an X client can put on the wire: sizes and positions stay
 within X11's CARD16/INT16, and the generator prefers ordinary values (a
 640x480 window, min size 200x100) over edge ones (0, 65535, min > max).
 
-    g = X11Gen(weight=6, input=False)
+    g = X11Gen(weight=6, input=False, kill=False)
     g.mutate(prog, rng)           # one change to a Program, in place
     g.snippet(rng, st) -> [Line]  # a coherent sequence
 """
@@ -30,6 +38,12 @@ from wlfz import Line, quote
 
 CONNS = ["x0", "x1"]
 MAX_WINDOWS = 24
+# kill=True: share of mutations that kill the X server or its WM, and
+# the most kill ops a program gets this way (the client skips a kill of
+# an Xwayland too young for wlroots to restart, so more would not run)
+KILL_P = 0.04
+MAX_KILLS = 2
+KILL_OPS = ("killserver", "killwm")
 
 WINDOW_TYPES = ["NORMAL", "DIALOG", "UTILITY", "TOOLBAR", "SPLASH", "MENU",
                 "DROPDOWN_MENU", "POPUP_MENU", "TOOLTIP", "NOTIFICATION", "COMBO",
@@ -103,6 +117,11 @@ class XState:
                 st.windows.append((f[2], f[1], f[3] == "root"))
             elif f[0] == "destroy" and len(f) == 2:
                 st.destroyed.add(f[1])
+            elif f[0] == "killserver":
+                # the X server is gone (the client frees every connection
+                # and forgets the windows); a new one takes new clients
+                st.conns = []
+                st.destroyed.update(w for w, _c, _t in st.windows)
         return st
 
     def live(self, toplevel=None):
@@ -126,9 +145,10 @@ def X(*fields):
 
 
 class X11Gen:
-    def __init__(self, weight=6, input=False):
+    def __init__(self, weight=6, input=False, kill=False):
         self.weight = weight
         self.input = input
+        self.kill = kill
 
     # ---- properties -------------------------------------------------------
 
@@ -278,8 +298,9 @@ class X11Gen:
 
     # ---- sequences --------------------------------------------------------
 
-    def window_snippet(self, rng, st):
-        """create + properties + map + sync for one new window."""
+    def window_snippet(self, rng, st, kind=None):
+        """create + properties + map + sync for one new window (of a
+        random kind, unless `kind` is given)."""
         out = []
         conn = st.conns[0] if st.conns and rng.random() < 0.8 else None
         if conn is None:
@@ -293,7 +314,7 @@ class X11Gen:
         name = st.new_name()
         st.taken.add(name)
         tops = st.live(toplevel=True)
-        kind = rng.choice(["normal", "normal", "normal", "dialog", "popup", "child", "io"])
+        kind = kind or rng.choice(["normal", "normal", "normal", "dialog", "popup", "child", "io"])
         if kind == "child" and not tops:
             kind = "normal"
         parent = rng.choice(tops) if kind == "child" else "root"
@@ -390,6 +411,35 @@ class X11Gen:
             out.append(X("sync", conn))
         return out
 
+    def kill_snippet(self, rng, st):
+        """The X server dies while X toplevels are mapped (two, the newer
+        one focused, as in sway issue 9321, or one), then usually a new X
+        client maps a window on the restarted server."""
+        out = []
+        want = rng.choice([1, 2, 2])
+        while len(st.live(toplevel=True)) < want and len(st.windows) < MAX_WINDOWS:
+            out += self.window_snippet(rng, st, kind="normal")
+        tops = st.live(toplevel=True)
+        if not tops:
+            return out
+        if rng.random() < 0.7:
+            # the windows have been up a while: the compositor has mapped
+            # their views (and focused the newer one)
+            conn = next(c for n, c, _t in st.windows if n == tops[-1])
+            out += [Line("wait", ["100"]), X("sync", conn)]
+        if rng.random() < 0.65:
+            out.append(X("killserver", rng.choice(["kill", "kill", "segv"])))
+            st.conns = []
+            st.destroyed.update(w for w, _c, _t in st.windows)
+        else:
+            # the server lives on without a window manager until its last
+            # client is gone
+            conn = next(c for n, c, _t in st.windows if n == tops[-1])
+            out.append(X("killwm", conn))
+        if rng.random() < 0.7:
+            out += self.window_snippet(rng, st)
+        return out
+
     # ---- program mutation -------------------------------------------------
 
     def _insert_point(self, rng, prog, after=None):
@@ -403,6 +453,13 @@ class X11Gen:
 
     def mutate(self, prog, rng):
         xl = self._x_lines(prog)
+        if self.kill and rng.random() < KILL_P and \
+                sum(1 for i in xl if prog.lines[i].fields[:1] in (["killserver"], ["killwm"])) \
+                < MAX_KILLS:
+            # after the X lines, so that their windows are up
+            at = self._insert_point(rng, prog, after=xl[-1] if xl else None)
+            prog.lines[at:at] = self.kill_snippet(rng, XState.of(prog, upto=at))
+            return
         r = rng.random()
         if not xl or r < 0.3:
             # a new window somewhere after the last X line (or anywhere)
@@ -439,6 +496,8 @@ class X11Gen:
             prog.lines[i] = self.msg_line(rng, f[1], f[2], st)
         elif f and f[0] == "configure" and len(f) >= 2:
             prog.lines[i] = self.configure_line(rng, f[1], st)
+        elif f and f[0] == "killserver" and len(f) == 2:
+            l.set_field(1, "segv" if f[1] == "kill" else "kill")
         elif self.input and f and f[0] == "warp" and len(f) == 5:
             l.set_field(rng.choice([3, 4]), str(rng.choice(WARP + POS)))
         elif f and f[0] == "create" and len(f) >= 8:

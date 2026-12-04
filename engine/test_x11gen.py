@@ -152,6 +152,89 @@ check("gen_input_refs", ok_refs)
 check("gen_input_ptr_masks", ok_masks)
 check("gen_input_ops", {"grab", "ungrab", "select", "warp", "ev", "revert"} <= used)
 
+# kill=True: killserver / killwm appear and parse, at most MAX_KILLS
+# per program; a kill the generator inserts follows a mapped toplevel of
+# a live connection, and X lines it adds after a killserver reconnect
+import x11gen  # noqa: E402
+from x11gen import KILL_P, MAX_KILLS  # noqa: E402
+g = X11Gen(weight=6, input=True, kill=True)
+kinds = set()
+ok_parse = ok_max = True
+for seed in range(400):
+    rng = random.Random(seed)
+    prog = Program.parse("# wlfz v1\nconnect c0\n")
+    for _ in range(40):
+        g.mutate(prog, rng)
+    try:
+        prog = Program.parse(prog.serialize(), strict=True)
+    except Exception:
+        ok_parse = False
+        continue
+    ks = [l.fields for l in prog.lines if l.kind == "x11" and l.fields[0] in x11gen.KILL_OPS]
+    kinds.update(f[0] if f[0] == "killwm" else f[0] + ":" + f[1] for f in ks)
+    ok_max &= len(ks) <= MAX_KILLS
+check("gen_kill_parses", ok_parse)
+check("gen_kill_ops", kinds == {"killserver:kill", "killserver:segv", "killwm"})
+check("gen_kill_max", ok_max)
+ok_before = ok_after = True
+n = 0
+for seed in range(300):
+    rng = random.Random(seed)
+    prog = Program.parse("# wlfz v1\nconnect c0\n")
+    for _ in range(rng.choice([0, 3, 25])):
+        X11Gen(weight=6, input=True).mutate(prog, rng)
+    x11gen.KILL_P = 1.0
+    try:
+        g.mutate(prog, rng)
+    finally:
+        x11gen.KILL_P = KILL_P
+    xl = [l for l in prog.lines if l.kind == "x11"]
+    at = [i for i, l in enumerate(xl) if l.fields[0] in x11gen.KILL_OPS]
+    if not at:
+        continue
+    n += 1
+    i, f = at[0], xl[at[0]].fields
+    st = XState.of(Program(xl[:i]))
+    mapped = {x.fields[1] for x in xl[:i] if x.fields[0] == "map"}
+    if not any(w in mapped for w in st.live(toplevel=True)) or \
+            (f[0] == "killwm" and f[1] not in st.conns):
+        ok_before = False
+    if f[0] == "killserver":
+        rest = [x.fields[0] for x in xl[i + 1:]]
+        if "create" in rest and "connect" not in rest[:rest.index("create")]:
+            ok_after = False
+check("gen_kill_inserted", n > 250)
+check("gen_kill_after_mapped", ok_before)
+check("gen_kill_reconnects", ok_after)
+st = XState.of(Program.parse("# wlfz v1\nx11 connect x0\nx11 create x0 a root 0 0 9 9\n"
+                             "x11 killserver kill\n"))
+check("xstate_killserver", st.conns == [] and st.live() == [])
+st = XState.of(Program.parse("# wlfz v1\nx11 connect x0\nx11 create x0 a root 0 0 9 9\n"
+                             "x11 killwm x0\n"))
+check("xstate_killwm", st.conns == ["x0"] and st.live() == ["a"])
+p = Program.parse("# wlfz v1\nx11 killserver kill\n")
+g.reroll(random.Random(1), p, 1)
+check("reroll_kill", p.lines[1].fields == ["killserver", "segv"])
+# kill=False never kills, and input=True with kill=False draws what it
+# drew before kill existed (hash recorded from the generator before it)
+n_kill = 0
+texts = []
+for seed in range(300):
+    for inp in (False, True):
+        rng = random.Random(seed)
+        prog = Program.parse("# wlfz v1\nconnect c0\n")
+        gg = X11Gen(weight=6, input=inp)
+        for _ in range(25):
+            gg.mutate(prog, rng)
+        n_kill += sum(1 for l in prog.lines if l.kind == "x11" and
+                      l.fields[0] in ("killserver", "killwm"))
+        if inp:
+            texts.append(prog.serialize())
+check("gen_kill_off", n_kill == 0)
+check("gen_input_kill_off_unchanged",
+      hashlib.sha256("\x00".join(texts).encode()).hexdigest()[:16] == "b7d3c714984457b7")
+check("kill_p_low", 0 < KILL_P <= 0.1)
+
 # the seeds parse
 sd = os.path.join(HERE, "..", "targets", "sway", "seeds-xwl")
 if os.path.isdir(sd):

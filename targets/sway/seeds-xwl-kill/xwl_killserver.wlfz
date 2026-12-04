@@ -1,0 +1,27 @@
+# wlfz v1
+# Xwayland dies (SIGSEGV, as when it crashes) while two X11 toplevels of
+# one client are mapped and the newer one has the focus (sway issue 9321:
+# sway refocused the other X11 view while the window manager was being
+# torn down). The compositor restarts Xwayland; a new X client maps a
+# window on it.
+x11 connect x0
+x11 create x0 w0 root 0 0 640 480
+x11 prop w0 WM_NAME STRING 8 s:"x-a"
+x11 map w0
+x11 sync x0
+x11 create x0 w1 root 0 0 640 480
+x11 prop w1 WM_NAME STRING 8 s:"x-b"
+x11 map w1
+x11 sync x0
+wait 100
+x11 sync x0
+x11 killserver segv
+x11 connect x0
+x11 create x0 w2 root 0 0 640 480
+x11 prop w2 WM_NAME STRING 8 s:"x-c"
+x11 map w2
+x11 sync x0
+wait 100
+wait 100
+x11 sync x0
+x11 getprop w2 WM_STATE

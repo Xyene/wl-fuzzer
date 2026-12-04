@@ -33,6 +33,9 @@ enum x11_result x11_exec(const char *cmd, size_t len, int64_t deadline_ms, const
 
 #else
 
+#include <dirent.h>
+#include <fcntl.h>
+#include <signal.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -50,6 +53,9 @@ enum x11_result x11_exec(const char *cmd, size_t len, int64_t deadline_ms, const
 #define X11_NAME_MAX 32
 #define X11_MAX_LOG 512
 #define X11_LOG_LEN 192
+/* wlroots restarts an Xwayland that dies only if it lived more than 5 s
+ * (whole seconds of time(): 6 s of age always count as more than 5) */
+#define X11_SERVER_MIN_AGE_MS 6100
 
 struct x11_conn {
 	xcb_connection_t *c;
@@ -97,6 +103,8 @@ static struct {
 	bool logged;
 	int nlog, log_dropped;
 	char log[X11_MAX_LOG][X11_LOG_LEN];
+	/* killserver / killwm: done, skipped as too young, server back */
+	unsigned kill_server, kill_wm, kill_young, kill_back;
 } x11g;
 
 static int x11_op;              /* x11_set_op */
@@ -1453,6 +1461,233 @@ static enum x11_result x11_conn_op(const struct x11_tok *op, struct x11_tok *t, 
 	return X11_OK;
 }
 
+/* ---- killing the X server or its window manager ---- */
+
+/* the X server of $WLFZ_DISPLAY: the Xwayland process whose first
+ * argument is the display (wlroots starts it as `Xwayland :N ...`),
+ * its parent (the harness's wrapper) and its age, or 0 */
+static pid_t x11_server(const char *display, pid_t *ppid, int64_t *age_ms)
+{
+	DIR *d = opendir("/proc");
+	if (!d)
+		return 0;
+	pid_t found = 0;
+	struct dirent *e;
+	while (!found && (e = readdir(d))) {
+		char *end, path[64], buf[512];
+		long pid = strtol(e->d_name, &end, 10);
+		if (*end || pid <= 0)
+			continue;
+		snprintf(path, sizeof path, "/proc/%ld/cmdline", pid);
+		int fd = open(path, O_RDONLY | O_CLOEXEC);
+		if (fd < 0)
+			continue;
+		ssize_t n = read(fd, buf, sizeof buf - 1);
+		close(fd);
+		if (n <= 0)
+			continue;          /* a zombie has no command line */
+		buf[n] = 0;
+		const char *base = strrchr(buf, '/');
+		base = base ? base + 1 : buf;
+		size_t a0 = strlen(buf);
+		if (strcmp(base, "Xwayland") || (ssize_t)a0 + 1 >= n || strcmp(buf + a0 + 1, display))
+			continue;
+		/* /proc/PID/stat: "PID (comm) S PPID ... STARTTIME(22nd) ..." */
+		snprintf(path, sizeof path, "/proc/%ld/stat", pid);
+		fd = open(path, O_RDONLY | O_CLOEXEC);
+		if (fd < 0)
+			continue;
+		n = read(fd, buf, sizeof buf - 1);
+		close(fd);
+		if (n <= 0)
+			continue;
+		buf[n] = 0;
+		char *p = strrchr(buf, ')');
+		long long pp = 0, start = -1;
+		for (int f = 3; p && *p; f++) {
+			p = strchr(p, ' ');
+			if (!p)
+				break;
+			p++;
+			if (f == 4)
+				pp = strtoll(p, NULL, 10);
+			else if (f == 22) {
+				start = strtoll(p, NULL, 10);
+				break;
+			}
+		}
+		struct timespec ts;
+		long hz = sysconf(_SC_CLK_TCK);
+		if (start < 0 || hz <= 0 || clock_gettime(CLOCK_BOOTTIME, &ts))
+			continue;
+		/* not a child Xwayland forked (xkbcomp) before it execs */
+		snprintf(path, sizeof path, "/proc/%lld/comm", pp);
+		fd = open(path, O_RDONLY | O_CLOEXEC);
+		n = fd < 0 ? 0 : read(fd, buf, sizeof buf - 1);
+		if (fd >= 0)
+			close(fd);
+		if (n > 0 && !strncmp(buf, "Xwayland\n", (size_t)n))
+			continue;
+		*ppid = (pid_t)pp;
+		*age_ms = (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000 - start * 1000 / hz;
+		found = (pid_t)pid;
+	}
+	closedir(d);
+	return found;
+}
+
+/* a line in the harness's Xwayland status file ($WLFZ_XWL_STATUS, see
+ * targets/sway/xwl.py): the exit that follows is this program's doing,
+ * not an Xwayland crash */
+static void x11_note_kill(const char *what, pid_t ppid, pid_t pid)
+{
+	const char *p = getenv("WLFZ_XWL_STATUS");
+	if (!p || !*p)
+		return;
+	int fd = open(p, O_WRONLY | O_APPEND | O_CLOEXEC);
+	if (fd < 0)
+		return;
+	char line[96];
+	int n = snprintf(line, sizeof line, "%s %ld %ld\n", what, (long)ppid, (long)pid);
+	if (n > 0 && n < (int)sizeof line && write(fd, line, (size_t)n) < 0)
+		n = 0;
+	close(fd);
+}
+
+/* after the X server died: every connection is gone (their slots free
+ * for a new `connect`, their windows' names forgotten); wait (bounded)
+ * until the old server is gone and a new one has started */
+static void x11_server_gone(const char *display, pid_t old, int64_t deadline)
+{
+	for (int ci = 0; ci < X11_MAX_CONN; ci++) {
+		struct x11_conn *c = &x11g.conn[ci];
+		if (!c->used)
+			continue;
+		x11_mark_dead(ci);
+		xcb_disconnect(c->c);
+		c->c = NULL;
+		c->used = c->dead = false;
+	}
+	x11g.log_mask = 0;
+	x11g.nwin = 0;
+	for (;;) {
+		pid_t pp, now;
+		int64_t age;
+		char path[64];
+		snprintf(path, sizeof path, "/proc/%ld/cmdline", (long)old);
+		int fd = open(path, O_RDONLY | O_CLOEXEC);
+		char b;
+		bool old_gone = fd < 0 || read(fd, &b, 1) <= 0;
+		if (fd >= 0)
+			close(fd);
+		if (old_gone && (now = x11_server(display, &pp, &age)) && now != old) {
+			x11g.kill_back++;
+			return;
+		}
+		if (x11_now_ms() >= deadline)
+			return;
+		struct timespec ts = {0, 10 * 1000000};
+		nanosleep(&ts, NULL);
+	}
+}
+
+/* killserver segv|kill: the X server dies, as when Xwayland crashes.
+ * Only an X server older than wlroots' restart limit is killed, so that
+ * one comes back (else skipped as x11_server_young). */
+static enum x11_result x11_killserver(const struct x11_tok *t, int n, int64_t deadline,
+				      const char **why)
+{
+	int sig;
+	if (n == 2 && x11_is(&t[1], "segv"))
+		sig = SIGSEGV;
+	else if (n == 2 && x11_is(&t[1], "kill"))
+		sig = SIGKILL;
+	else {
+		*why = "x11_syntax";
+		return X11_SKIPPED;
+	}
+	const char *d = getenv("WLFZ_DISPLAY");
+	if (!d || !*d) {
+		*why = "x11_no_display";
+		return X11_SKIPPED;
+	}
+	pid_t ppid, pid;
+	int64_t age;
+	if (!(pid = x11_server(d, &ppid, &age))) {
+		*why = "x11_no_server";
+		return X11_SKIPPED;
+	}
+	if (age < X11_SERVER_MIN_AGE_MS) {
+		x11g.kill_young++;
+		*why = "x11_server_young";
+		return X11_SKIPPED;
+	}
+	if (kill(pid, sig) < 0) {
+		*why = "x11_no_server";
+		return X11_SKIPPED;
+	}
+	/* after the kill: a server that was gone already is not ours to
+	 * excuse (the harness reads the file once the client is done) */
+	x11_note_kill("kill", ppid, pid);
+	x11g.kill_server++;
+	x11_server_gone(d, pid, deadline);
+	return X11_OK;
+}
+
+/* killwm X: XKillClient on the window manager (the owner of WM_S0), as
+ * any X client can. The X server and the program's connections live on,
+ * without a window manager; Xwayland (-terminate) exits once its last
+ * client is gone, and wlroots restarts it: so, as for killserver, only
+ * an X server older than the restart limit. */
+static enum x11_result x11_killwm(const struct x11_tok *t, int n, int64_t deadline,
+				  const char **why)
+{
+	int ci;
+	if (n != 2) {
+		*why = "x11_syntax";
+		return X11_SKIPPED;
+	}
+	if ((*why = x11_live_conn(&t[1], &ci)))
+		return X11_SKIPPED;
+	const char *d = getenv("WLFZ_DISPLAY");
+	pid_t ppid, pid;
+	int64_t age;
+	if (!d || !(pid = x11_server(d, &ppid, &age))) {
+		*why = "x11_no_server";
+		return X11_SKIPPED;
+	}
+	if (age < X11_SERVER_MIN_AGE_MS) {
+		x11g.kill_young++;
+		*why = "x11_server_young";
+		return X11_SKIPPED;
+	}
+	xcb_atom_t wm_s0;
+	int rc = x11_atom(ci, "WM_S0", 5, deadline, &wm_s0);
+	if (rc)
+		return x11_fail(rc, why);
+	xcb_get_selection_owner_cookie_t ck = xcb_get_selection_owner(x11g.conn[ci].c, wm_s0);
+	xcb_get_selection_owner_reply_t *r;
+	rc = x11_wait_reply(ci, ck.sequence, deadline, (void **)&r);
+	xcb_window_t owner = r ? r->owner : XCB_WINDOW_NONE;
+	free(r);
+	if (rc)
+		return x11_fail(rc, why);
+	if (owner == XCB_WINDOW_NONE) {
+		*why = "x11_no_wm";
+		return X11_SKIPPED;
+	}
+	/* before: the KillClient may run even if the round trip below
+	 * fails; only an exit with status 0 is excused (xwl.py) */
+	x11_note_kill("killwm", ppid, pid);
+	xcb_kill_client(x11g.conn[ci].c, owner);
+	/* a round trip: the server has run the KillClient */
+	rc = x11_roundtrip(ci, deadline);
+	if (rc)
+		return x11_fail(rc, why);
+	x11g.kill_wm++;
+	return X11_OK;
+}
+
 enum x11_result x11_exec(const char *cmd, size_t len, int64_t deadline, const char **why)
 {
 	struct x11_tok t[X11_MAX_TOK];
@@ -1466,6 +1701,11 @@ enum x11_result x11_exec(const char *cmd, size_t len, int64_t deadline, const ch
 	const struct x11_tok *op = &t[0];
 	int ci;
 	xcb_window_t w;
+
+	if (x11_is(op, "killserver"))
+		return x11_killserver(t, n, deadline, why);
+	if (x11_is(op, "killwm"))
+		return x11_killwm(t, n, deadline, why);
 
 	if (x11_is(op, "connect") || x11_is(op, "disconnect") || x11_is(op, "sync")) {
 		ci = x11_conn_index(&t[1]);
@@ -1681,6 +1921,10 @@ void x11_result_json(char *buf, size_t size)
 			first = false;
 		}
 	X11_PUT("]");
+	/* only for programs that used killserver / killwm */
+	if (x11g.kill_server || x11g.kill_wm || x11g.kill_young)
+		X11_PUT(", \"kill\": {\"server\": %u, \"wm\": %u, \"young\": %u, \"back\": %u}",
+			x11g.kill_server, x11g.kill_wm, x11g.kill_young, x11g.kill_back);
 	/* only for programs that used `x11 log`: others' results stay as they were */
 	if (x11g.logged) {
 		X11_PUT(", \"log\": [");

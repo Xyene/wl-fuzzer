@@ -1,10 +1,11 @@
 """Xwayland for the sway target: the launcher pieces and the attribution of
 an Xwayland death. Stdlib only.
 
-With Xwayland on, sway gets `xwayland force` (started at boot; the lazy
-mode gives Xwayland `-terminate`, and wlroots does not restart an
-Xwayland that lived less than 5 s, so later programs would run against no
-X server) and WLR_XWAYLAND points at wrapper(): it removes the sanitizer
+With Xwayland on, sway gets `xwayland force` (started at boot; in the
+lazy mode Xwayland exits after the last X client, and wlroots does not
+restart an Xwayland that lived less than 5 s, so later programs would run
+against no X server; forced, Xwayland still gets `-terminate`, but the
+window manager's connection keeps it up) and WLR_XWAYLAND points at wrapper(): it removes the sanitizer
 and coverage environment the harness gives sway (Xwayland would load the
 instrumented libwayland/pixman/libdrm, write into the coverage map and
 leave asan.* files that classify as sway crashes), sends Xwayland's
@@ -21,6 +22,14 @@ Attribution: sway dying is classified as before (frames in wlroots'
 xwayland/ and sway's desktop/xwayland.c are sway's own). Xwayland dying
 while sway lives is status kind "xwayland", stack_sig "xwayland|<what
 Xwayland said>", never mixed with sway's crashes.
+
+Deliberate deaths: the client's `x11 killserver` and `x11 killwm` ops
+write "kill WRAPPER PID" / "killwm WRAPPER PID" to the status file (the
+path is the client's WLFZ_XWL_STATUS) before they act. That Xwayland's
+exit (for killwm: with status 0, how Xwayland exits once its window
+manager is gone) is not a death to report; wlroots restarts it, and a
+later death is classified from the restarted Xwayland's own output (the
+wrapper marks each start in the log).
 """
 
 import os
@@ -31,17 +40,22 @@ import struct
 XWAYLAND_BIN = "/usr/bin/Xwayland"
 STATUS = "xwayland.status"
 LOG = "xwayland.log"
+LOG_MARK = "wlfz-xwayland-start"
+# wlroots restarts an Xwayland that dies only if it ran more than 5 s
+# (whole seconds of time()); the client's kill ops need this age too
+RESTART_AGE = 6.1
 
 WRAPPER = """#!/bin/sh
 # Xwayland under a fuzzed sway (WLR_XWAYLAND): see targets/sway/xwl.py
 d=$WLFZ_XWL_DIR
 unset LD_LIBRARY_PATH LD_PRELOAD ASAN_OPTIONS UBSAN_OPTIONS LSAN_OPTIONS FUZZ_COV_SHM WLFZ_XWL_DIR
 echo "start $$" >> "$d/xwayland.status"
+echo "%s $$" >> "$d/xwayland.log"
 "${WLFZ_XWAYLAND_BIN:-%s}" "$@" >> "$d/xwayland.log" 2>&1
 rc=$?
 echo "exit $$ $rc" >> "$d/xwayland.status"
 exit $rc
-""" % XWAYLAND_BIN
+""" % (LOG_MARK, XWAYLAND_BIN)
 
 
 def write_wrapper(inst_dir):
@@ -86,9 +100,10 @@ def _recv_exact(s, n):
     return b
 
 
-def wm_ready(display, timeout=0.5):
+def wm_ready(display, timeout=0.5, owner=False):
     """True if X display `display` answers and a window manager has set
-    _NET_SUPPORTING_WM_CHECK on its root window."""
+    _NET_SUPPORTING_WM_CHECK on its root window; with `owner`, also owns
+    WM_S0 (the property outlives a window manager that was killed)."""
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     s.settimeout(timeout)
     try:
@@ -120,7 +135,19 @@ def wm_ready(display, timeout=0.5):
             return False
         _recv_exact(s, struct.unpack_from("<I", r, 4)[0] * 4)
         fmt, nvalues = r[1], struct.unpack_from("<I", r, 16)[0]
-        return fmt == 32 and nvalues >= 1
+        if not (fmt == 32 and nvalues >= 1):
+            return False
+        if not owner:
+            return True
+        # InternAtom(only_if_exists) "WM_S0", GetSelectionOwner
+        s.sendall(struct.pack("<BBHHxx", 16, 1, 2 + 2, 5) + b"WM_S0\0\0\0")
+        r = _recv_exact(s, 32)
+        atom = struct.unpack_from("<I", r, 8)[0] if r[0] == 1 else 0
+        if not atom:
+            return False
+        s.sendall(struct.pack("<BxHI", 23, 2, atom))
+        r = _recv_exact(s, 32)
+        return r[0] == 1 and struct.unpack_from("<I", r, 8)[0] != 0
     except (OSError, struct.error, IndexError):
         return False
     finally:
@@ -135,28 +162,76 @@ def ready_env(pid):
     return {"WLFZ_DISPLAY": ":%d" % d}
 
 
-def exits(inst_dir):
-    """[(wrapper pid, exit code)] of every Xwayland that exited."""
-    out = []
+def _status_lines(inst_dir):
     try:
         with open(os.path.join(inst_dir, STATUS)) as f:
-            for line in f:
-                p = line.split()
-                if len(p) == 3 and p[0] == "exit":
-                    out.append((int(p[1]), int(p[2])))
-    except (OSError, ValueError):
+            return [l.split() for l in f]
+    except OSError:
+        return []
+
+
+def exits(inst_dir, deliberate=False):
+    """[(wrapper pid, exit code)] of every Xwayland that exited; without
+    `deliberate`, less the exits a program's kill op caused."""
+    out, kill, killwm = [], set(), set()
+    for p in _status_lines(inst_dir):
+        try:
+            if len(p) == 3 and p[0] == "exit":
+                out.append((int(p[1]), int(p[2])))
+            elif len(p) == 3 and p[0] in ("kill", "killwm"):
+                (kill if p[0] == "kill" else killwm).add(int(p[1]))
+        except ValueError:
+            continue
+    if deliberate:
+        return out
+    return [(w, c) for w, c in out if w not in kill and not (w in killwm and c == 0)]
+
+
+def kills(inst_dir):
+    """How many Xwayland deaths programs caused (kill and killwm lines)."""
+    return sum(1 for p in _status_lines(inst_dir) if p[:1] in (["kill"], ["killwm"]))
+
+
+def server(inst_dir):
+    """(pid, age in seconds) of the running Xwayland: the child of the
+    newest wrapper, or None."""
+    starts = [p[1] for p in _status_lines(inst_dir) if len(p) == 2 and p[0] == "start"]
+    if not starts:
+        return None
+    try:
+        for t in os.listdir("/proc/%s/task" % starts[-1]):
+            with open("/proc/%s/task/%s/children" % (starts[-1], t)) as f:
+                for kid in f.read().split():
+                    with open("/proc/%s/stat" % kid) as g:
+                        st = g.read().rsplit(")", 1)[1].split()
+                    if st[0] == "Z":
+                        continue
+                    with open("/proc/uptime") as g:
+                        up = float(g.read().split()[0])
+                    return int(kid), up - int(st[19]) / os.sysconf("SC_CLK_TCK")
+    except (OSError, ValueError, IndexError):
         pass
-    return out
+    return None
 
 
-def _log_tail(inst_dir, n=65536):
+def _log_tail(inst_dir, n=65536, wrapper=None):
+    """The end of xwayland.log; with `wrapper`, of that Xwayland's own
+    output (from its start mark to the next one)."""
     try:
         with open(os.path.join(inst_dir, LOG), "rb") as f:
             f.seek(0, os.SEEK_END)
-            f.seek(max(0, f.tell() - n))
-            return f.read().decode("utf-8", "replace")
+            f.seek(max(0, f.tell() - (n if wrapper is None else 4 << 20)))
+            log = f.read().decode("utf-8", "replace")
     except OSError:
         return ""
+    if wrapper is not None:
+        mark = "%s %d\n" % (LOG_MARK, wrapper)
+        i = log.rfind(mark)
+        if i >= 0:
+            log = log[i + len(mark):]
+            j = log.find(LOG_MARK + " ")
+            log = log[:j] if j >= 0 else log
+    return log[-n:]
 
 
 def _norm(s):
@@ -173,7 +248,7 @@ def classify_death(inst_dir):
     if not ex:
         return None
     code = ex[0][1]
-    log = _log_tail(inst_dir)
+    log = _log_tail(inst_dir, wrapper=ex[0][0])
     lines = [l.strip() for l in log.splitlines()]
     summary = None
     # a protocol error sway posted to Xwayland's Wayland connection

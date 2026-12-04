@@ -25,6 +25,7 @@ import socket
 import struct
 import subprocess
 import sys
+import time
 
 from harness import classify
 from harness.instance import Instance
@@ -111,6 +112,16 @@ def lock_reset_enabled():
 # WLFZ_SWAY_MAX_OUTPUTS (default 4, as on a desk with a laptop and three
 # monitors; 0: no limit) before the next program.
 CREATE_OUTPUT = b"create_output"
+
+# Programs whose x11 ops kill the X server or its window manager
+# (`x11 killserver`, `x11 killwm`). The client kills only an Xwayland old
+# enough for wlroots to restart it (else it skips the op); a replay waits
+# for that age first (before_client), so that the op runs as it did when
+# fuzzing. After such a program the instance waits for the restarted
+# Xwayland to be managed, and asks for a restart if it is not.
+XWL_KILL = (b"x11 killserver", b"x11 killwm")
+XWL_BACK_S = 3.0        # restarted Xwayland managed again within this
+XWL_AGE_WAIT_S = 8.0    # longest replay wait for a killable Xwayland
 
 
 def max_outputs():
@@ -232,6 +243,10 @@ class SwayInstance(Instance):
         self.lock_resets = {}
         self._maybe_outputs = False
         self.outputs_unplugged = 0
+        self._xwl_killed = False
+        # the X server did not come back after a program killed it: the
+        # engine reboots the instance (not a finding)
+        self.needs_restart = False
         # Use the plain build's (same version, no ASan/trace-pc) libpixman:
         # drops ~900 rendering-only edges from the map.
         self.uninstrumented_pixman = uninstrumented_pixman and self.sanitized
@@ -267,6 +282,8 @@ class SwayInstance(Instance):
         self.lock_resets = {}
         self._maybe_outputs = False
         self.outputs_unplugged = 0
+        self._xwl_killed = False
+        self.needs_restart = False
         if ipcsub_enabled():
             self._ipcsub_start()
         return self
@@ -340,6 +357,51 @@ class SwayInstance(Instance):
                 self._maybe_locked = True
             if CREATE_OUTPUT in text and max_outputs():
                 self._maybe_outputs = True
+            if self.xwayland and any(k in text for k in XWL_KILL):
+                self._xwl_killed = True
+        if self._xwl_killed:
+            self._xwl_killed = False
+            self._xwl_wait_back()
+
+    def _xwl_wait_back(self):
+        """After a program that killed Xwayland or its window manager:
+        wait until the restarted one is managed (the next program's
+        `x11 connect` would otherwise find no server or no WM); if it is
+        not, ask the engine for a restart."""
+        end = time.monotonic() + XWL_BACK_S
+        while self.alive():
+            d = xwl.display_of(self.proc.pid)
+            if d is not None and xwl.wm_ready(d, 0.2, owner=True):
+                return
+            if time.monotonic() >= end:
+                self.needs_restart = True
+                return
+            time.sleep(0.02)
+
+    def before_client(self, paths, replay=True):
+        """Right before the client runs `paths`: in a replay (anything but
+        the fuzzing loop), let an Xwayland that a program will kill grow
+        old enough for wlroots to restart it, as it was when the program
+        ran while fuzzing (else the client skips the op)."""
+        if not (replay and self.xwayland and self.alive()):
+            return
+        for p in paths:
+            try:
+                with open(p, "rb") as f:
+                    text = f.read()
+            except OSError:
+                continue
+            if any(k in text for k in XWL_KILL):
+                break
+        else:
+            return
+        end = time.monotonic() + XWL_AGE_WAIT_S
+        while self.alive() and time.monotonic() < end:
+            sv = xwl.server(self.dir)
+            if sv is not None and sv[1] >= xwl.RESTART_AGE + 0.2:
+                return
+            wait = 0.1 if sv is None else xwl.RESTART_AGE + 0.25 - sv[1]
+            time.sleep(max(0.01, min(wait, end - time.monotonic())))
 
     def before_program(self):
         """Before the next program: end a lock the previous one may have
@@ -403,6 +465,8 @@ class SwayInstance(Instance):
                 if x is None:
                     return None
                 env.update(x)
+                # where the client's kill ops note what they kill (xwl.py)
+                env["WLFZ_XWL_STATUS"] = os.path.join(self.dir, xwl.STATUS)
             return env
         return None
 

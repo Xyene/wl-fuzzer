@@ -292,6 +292,7 @@ class MockBackend:
     def cov_restore(self, data): self.inst._map = bytearray(data)
     def settle(self, timeout=2.0): return self.inst.settle(timeout)
     def status(self): return self.inst.status()
+    def needs_restart(self): return False
     def ubsan_scan(self, final=None): return self.inst.ubsan_scan(final)
     def state_check(self, phase, checks=None): return self.inst.state_check(phase, checks)
     def last_state(self): return {"mock": sorted(self.inst._state["post"])}
@@ -322,6 +323,10 @@ class InstanceBackend:
         self.coverage = coverage
         self.target = target
         self._before_done = False
+        # a replay (any run but the fuzzing loop's first run of a
+        # program): the instance's before_client hook may wait so that
+        # the program runs as it did while fuzzing
+        self.replay = True
 
     def _before_program(self):
         """The instance's before_program hook (if it has one), once per
@@ -358,6 +363,11 @@ class InstanceBackend:
 
     def status(self):
         return self.inst.status()
+
+    def needs_restart(self):
+        """The instance asks to be rebooted (not a finding), e.g. sway's
+        Xwayland did not come back after a program killed it."""
+        return bool(getattr(self.inst, "needs_restart", False))
 
     def state_check(self, phase, checks=None):
         """Persisting state violations (harness/checkpoint.py), [] if the
@@ -406,6 +416,9 @@ class InstanceBackend:
             return rc, results
         self._before_program()
         self._before_done = False
+        fn = getattr(self.inst, "before_client", None)
+        if fn:
+            fn(paths, replay=self.replay)
         extra = env
         env = dict(os.environ)
         env.update(self.inst.env())

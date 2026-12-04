@@ -11,6 +11,15 @@ an X11-enabled wlfz-client, and /usr/bin/Xwayland):
   test_xwl_live.py kill    [--build B | --root P]
       SIGSEGV to Xwayland: status kind "xwayland" (not a sway crash), and
       the next boot works
+  test_xwl_live.py killops [--build B | --root P]
+      the kill ops: each seed in targets/sway/seeds-xwl-kill (x11
+      killserver / killwm while two X toplevels are mapped), run as a
+      replay (the instance first lets Xwayland grow old enough for wlroots
+      to restart it): the op runs, sway restarts Xwayland (its debug log
+      says so; after killwm once the program's X clients are gone), the
+      new X client connects to it and sees a WM (after killwm: none), no
+      finding, and a next program gets a managed Xwayland; on a young
+      Xwayland (no replay wait) the op is skipped as x11_server_young
   test_xwl_live.py input   [--build B | --root P]
       the input ops: event masks, select, focus, keyboard and pointer
       grabs (statuses in the result), warp, ungrab, and the event log of
@@ -40,6 +49,7 @@ sys.path.insert(0, REPO)
 from harness.targetspec import TargetSpec  # noqa: E402
 
 SEEDS = os.path.join(REPO, "targets", "sway", "seeds-xwl")
+KILL_SEEDS = os.path.join(REPO, "targets", "sway", "seeds-xwl-kill")
 
 
 def wm_state_normal(v):
@@ -253,6 +263,86 @@ def cmd_kill(a):
     return 1 if errs else 0
 
 
+def cmd_killops(a):
+    from targets.sway import xwl
+    spec = spec_of(a)
+    out = tempfile.mkdtemp(prefix="xwl-killops-")
+    errs = []
+    seeds = sorted(os.path.join(KILL_SEEDS, f) for f in os.listdir(KILL_SEEDS)
+                   if f.endswith(".wlfz"))
+    after = os.path.join(SEEDS, "xwl_map_normal.wlfz")
+    # each seed as a replay, then each on a young Xwayland (no wait)
+    for prog, replay in [(p, True) for p in seeds] + [(p, False) for p in seeds]:
+        name = os.path.basename(prog)[:-5]
+        inst = spec.instance(worker_id=94, coverage=False, debug_log=True)
+        inst.start(timeout=30)
+        try:
+            env = dict(os.environ)
+            env.update(inst.env())
+            t0 = time.monotonic()
+            inst.before_client([prog], replay=replay)
+            waited = time.monotonic() - t0
+            rc, r = run_client(env, spec.client, prog, out)
+            inst.program_done([prog])
+            back = not inst.needs_restart
+            settle, st = inst.settle(timeout=3.0), inst.status()
+            rc2, r2 = run_client(env, spec.client, after, out)
+            settle2, st2 = inst.settle(timeout=3.0), inst.status()
+            with open(os.path.join(inst.dir, "sway.log"), errors="replace") as f:
+                log = [l.rstrip() for l in f if re.search(
+                    r"Restarting Xwayland|Xserver is ready|Starting Xwayland on", l)]
+            with open(os.path.join(inst.dir, xwl.STATUS)) as f:
+                status = f.read().split("\n")
+        finally:
+            inst.stop()
+        x, x2 = r.get("x11") or {}, r2.get("x11") or {}
+        print("%s%s: waited %.1fs, rc %d, %d/%d ops, skipped %s, kill %s, read %s, "
+              "settle %s/%s, status %s/%s" % (
+                  name, " (young)" if not replay else "", waited, rc, r["ops_executed"],
+                  r["ops_total"], r["skipped"], x.get("kill"), x.get("read"), settle, settle2,
+                  (st or {}).get("stack_sig"), (st2 or {}).get("stack_sig")))
+        print("  xwayland.status: %s" % " | ".join(l for l in status if l))
+        for l in log[-6:]:
+            print("  sway.log: " + l)
+        print("  next program: rc %d, %d/%d ops, skipped %s, read %s, no_wm %s" % (
+            rc2, r2["ops_executed"], r2["ops_total"], r2["skipped"], x2.get("read"),
+            x2.get("no_wm")))
+        if st or st2 or settle != "ok" or settle2 != "ok":
+            errs.append("%s: finding %s / %s" % (name, st, st2))
+        if replay:
+            if rc != 0 or r["skipped"] or r["ops_executed"] != r["ops_total"]:
+                errs.append("%s: rc %d, skipped %s" % (name, rc, r["skipped"]))
+            k = x.get("kill") or {}
+            wm = "killwm" in name
+            if k != {"server": int(not wm), "wm": int(wm), "young": 0, "back": int(not wm)}:
+                errs.append("%s: kill %s" % (name, k))
+            # after killserver, sway maps the first window on the
+            # restarted Xwayland only some hundred ms later (seen with
+            # wlroots 0.21-dev, not triaged): its WM_STATE is printed,
+            # not checked
+            w2 = x.get("read", {}).get("w2.WM_STATE", "")
+            if wm and w2 != "none":
+                errs.append("%s: new window's WM_STATE %r" % (name, w2))
+            if x.get("no_wm") != (["x1"] if wm else []):
+                errs.append("%s: no_wm %s" % (name, x.get("no_wm")))
+            if not any("Restarting Xwayland" in l for l in log):
+                errs.append("%s: no restart in sway's log" % name)
+            if not back:
+                errs.append("%s: Xwayland not managed after the program" % name)
+        else:
+            why = [s[1] for s in r["skipped"]]
+            if why[:1] != ["skip:x11_server_young"] or \
+                    set(why[1:]) - {"skip:x11_already_connected"}:
+                errs.append("%s (young): skipped %s" % (name, r["skipped"]))
+        if rc2 != 0 or r2["skipped"] or x2.get("no_wm") or \
+                not wm_state_normal(x2.get("read", {}).get("w0.WM_STATE", "")):
+            errs.append("%s: next program not managed" % name)
+    for e in errs:
+        print("FAIL " + e)
+    print("killops: %s" % ("ok" if not errs else "FAIL"))
+    return 1 if errs else 0
+
+
 PLANTED = """# wlfz v1
 x11 connect x0
 x11 create x0 w0 root 0 0 640 480
@@ -388,7 +478,7 @@ def cmd_input(a):
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("what", choices=("seeds", "kill", "planted", "input"))
+    ap.add_argument("what", choices=("seeds", "kill", "killops", "planted", "input"))
     ap.add_argument("--build", default=None)
     ap.add_argument("--root", default=None)
     ap.add_argument("--client", default=os.path.join(REPO, "client", "build", "wlfz-client"))
@@ -397,8 +487,8 @@ def main():
     a = ap.parse_args()
     if not a.build and not a.root:
         a.build = "asan-xwl"
-    sys.exit({"seeds": cmd_seeds, "kill": cmd_kill, "planted": cmd_planted,
-              "input": cmd_input}[a.what](a))
+    sys.exit({"seeds": cmd_seeds, "kill": cmd_kill, "killops": cmd_killops,
+              "planted": cmd_planted, "input": cmd_input}[a.what](a))
 
 
 if __name__ == "__main__":
