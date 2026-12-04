@@ -342,6 +342,21 @@ class LazyPrograms:
         self.paths.append(path)
 
 
+X11_OP = re.compile(r"^[ \t]*x11[ \t]", re.M)
+
+
+def has_x11_op(progs, i):
+    """Whether program i of progs (a list or LazyPrograms) has an `x11` op
+    (LazyPrograms: from its text, without parsing it)."""
+    if isinstance(progs, LazyPrograms):
+        try:
+            with open(progs.paths[i]) as f:
+                return bool(X11_OP.search(f.read()))
+        except (OSError, ValueError):     # unreadable: priming skips it
+            return False
+    return any(l.kind == "x11" for l in progs[i].lines)
+
+
 def pick_program(rng, progs):
     """A random program of progs (a list or LazyPrograms), dropping the
     files that can't be read or parsed; None once none is left."""
@@ -429,8 +444,11 @@ class Worker:
     def __init__(self, wid, build, out, shared, seeds, coverage, restart_n,
                  last_k, mock, run_until, rng_seed=1234, ubsan_nonfatal=False,
                  config_variants=False, state_checks=None, exit_reports=False,
-                 x11_spec=None, ndebug_spec=None):
+                 x11_spec=None, ndebug_spec=None, primers=None):
         self.wid = wid
+        # (wid, has X11) of the workers that prime the corpus from the
+        # seeds, which they split; None: worker 0 primes them all
+        self.primers = primers
         self.config_variants = config_variants
         self.x11_spec = x11_spec       # --x11-workers: this worker's X11 spec
         self.ndebug_spec = ndebug_spec  # --ndebug-workers: this worker's NDEBUG spec
@@ -892,14 +910,7 @@ class Worker:
             self._seed_progs = self._load_seeds()
             if not self._seed_progs:
                 self._seed_progs = [self.mut.generate() for _ in range(4)]
-            # worker 0 primes the corpus from seeds (kept unconditionally)
-            if self.wid == 0:
-                for i in range(len(self._seed_progs)):
-                    try:
-                        sp = self._seed_progs[i]
-                    except Exception:
-                        continue
-                    self.consider_seed(sp, i)
+            self.prime_seeds()
             self._loop()
         except Exception:
             sys.stderr.write("[worker %d] fatal:\n%s\n" % (self.wid, traceback.format_exc()))
@@ -924,7 +935,46 @@ class Worker:
                         out.append(os.path.join(root, fn))
         return out
 
+    def my_seeds(self):
+        """Indices of the seeds this worker primes the corpus with: its
+        share of them among the primers, where a seed with an `x11` op
+        goes to one with X11 when there is one."""
+        n = len(self._seed_progs or ())
+        if self.primers is None:
+            return range(n) if self.wid == 0 else range(0)
+        every = [w for w, _ in self.primers]
+        if self.wid not in every:
+            return range(0)
+        xw = [w for w, x in self.primers if x]
+        if not xw or len(xw) == len(every):
+            return range(every.index(self.wid), n, len(every))
+        mine = []
+        for i in range(n):
+            pool = xw if has_x11_op(self._seed_progs, i) else every
+            if pool[i % len(pool)] == self.wid:
+                mine.append(i)
+        return mine
+
+    def prime_seeds(self):
+        """Run this worker's seeds and keep each in the corpus (unless it
+        crashes or hangs), rebooting as the fuzzing loop does."""
+        for i in self.my_seeds():
+            if self.sh.stop.is_set() or time.time() >= self.run_until:
+                return
+            try:
+                sp = self._seed_progs[i]
+            except Exception:
+                continue
+            self.consider_seed(sp, i)
+            self.flush_counters()
+            if self.cases_since_start >= self.restart_n:
+                self.boot()
+            elif self.bk.needs_restart():
+                self.bump(target_restarts=1)
+                self.boot()
+
     def consider_seed(self, prog, i):
+        self.cases_since_start += 1
         bucketed, rc, state, status, results = self.exec_prog(prog)
         self.history.append(prog)
         self.bump(execs=1)
@@ -1537,6 +1587,13 @@ def cmd_run(args):
                          args.config_variants or current_spec().variant or False,
                          args.state_feedback))
     run_until = time.time() + args.duration
+    # the workers that may save to the corpus (NDEBUG workers only read it)
+    # prime it, each from a share of the seeds, on the default config
+    # (--config-variant-workers only when all of them are)
+    nv = workers - args.config_variant_workers if args.config_variants and \
+        args.config_variant_workers is not None else workers
+    primers = [(wid, wid < (args.x11_workers or 0)) for wid in range(workers)
+               if not nd_lo <= wid < nd_hi and (wid < nv or nv == 0)]
 
     procs = []
     for wid in range(workers):
@@ -1549,7 +1606,7 @@ def cmd_run(args):
                    x11_spec=xspec if wid < (args.x11_workers or 0) else None,
                    ndebug_spec=nspec if nd_lo <= wid < nd_hi else None,
                    state_checks=None if args.state_checks == "none" else args.state_checks,
-                   exit_reports=args.exit_reports)
+                   exit_reports=args.exit_reports, primers=primers)
         p = mp.Process(target=w.run, name="w%d" % wid)
         p.start()
         procs.append(p)
