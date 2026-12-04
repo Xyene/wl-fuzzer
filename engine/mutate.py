@@ -72,7 +72,7 @@ class Ctl:
 class Mutator:
     def __init__(self, model: Model, ctl: Ctl | None = None,
                  corpus: list[Program] | None = None, rng: random.Random | None = None,
-                 x11=None, upload=None, txn=None):
+                 x11=None, upload=None, txn=None, proto=None):
         self.model = model
         self.rng = rng or random.Random()
         self.corpus = corpus or []
@@ -80,6 +80,7 @@ class Mutator:
         self.x11 = x11              # x11gen.X11Gen when the target runs an X server
         self.upload = upload        # bufgen.UploadFailGen (--upload-fail-weight)
         self.txn = txn              # txngen.TxnGen with --txn-weight
+        self.proto = proto          # protogen.ProtoGen with --proto-weight
         # (weight, method)
         self._weighted = [
             (10, self.m_insert_request),       # valid lifecycle — highest
@@ -106,6 +107,7 @@ class Mutator:
             (1,  self.m_raw_bytes),            # pure garbage — lowest
             # last, so that weight 0 draws exactly what it drew before
             (txn.weight if txn else 0, self.m_txn),
+            (proto.weight if proto else 0, self.m_proto),
         ]
 
     # -- entry points -------------------------------------------------------
@@ -452,6 +454,13 @@ class Mutator:
         if self.txn:
             self.txn.mutate(prog, self.rng, self._ctl_ok if self.ctl else None)
 
+    def m_proto(self, prog):
+        """A multi-step protocol flow: sandboxed clients, drag and drop,
+        tablet cursors, screencopy, selections across Xwayland
+        (engine/protogen.py)."""
+        if self.proto:
+            self.proto.mutate(prog, self.rng, self)
+
     def m_op_insert_roundtrip(self, prog):
         st = self._state(prog)
         client = self.rng.choice(sorted(st.clients)) if st.clients else "c0"
@@ -764,11 +773,14 @@ def names_used_strict(line):
                 out.append(t[2:])
     elif line.kind == "rawreq" and line.fields and not line.fields[0].startswith("#"):
         out.append(line.fields[0])
+    elif line.kind == "name" and len(line.fields) >= 2 and line.fields[1].startswith("o:$ev:"):
+        # its host unknown, `name` is skip:unresolved and names nothing
+        out.append(line.fields[1][6:].split(".", 1)[0])
     return out
 
 
 def prune_dangling(prog, model):
-    """Drop req/rawreq ops that use a name no earlier op defines. The client
+    """Drop req/rawreq/name ops that use a name no earlier op defines. The client
     skips exactly these as unknown_name (names are only created by bind and
     new:, plus server-created IFACE_K names, which are kept), so removing
     them never changes what is sent; it just stops corpus programs from
@@ -776,7 +788,7 @@ def prune_dangling(prog, model):
     defined = set()
     keep, dropped = [], 0
     for l in prog.lines:
-        if l.is_op and l.kind in ("req", "rawreq"):
+        if l.is_op and l.kind in ("req", "rawreq", "name"):
             bad = False
             for nm in names_used_strict(l):
                 if nm in defined:

@@ -203,6 +203,17 @@ quit, and the target's commands change the tree (sway: moves, scratchpad,
 reaped splits, synth drags held across the wait; see
 [targets/sway/README.md](targets/sway/README.md#transaction-timing)).
 Waiting past a timeout costs wall time, so keep W low.
+`--proto-weight W` (default 0) adds a mutator, `engine/protogen.py`, for
+protocol code that needs several clients, input devices and the
+compositor to act in order. Each insertion is one whole flow on clients
+the program doesn't use: a security context with sandboxed clients,
+drag and drop between two windows by touch or pointer with a drag icon,
+a tablet tool's cursor set by `wp_cursor_shape_v1` and `set_cursor`,
+`wl_fixes`, screencopy with the cursor overlaid while it moves, and on
+X11 workers the clipboard and primary selection both ways across
+Xwayland (with INCR) and a Wayland drag over an X window. The input comes
+from the target (sway: `synth`, so `-input` builds); flows that need it
+are left out without it.
 
 `--state-feedback keep` also keeps a program that reaches a new
 compositor state, not only new edges. The client samples the state at
