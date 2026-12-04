@@ -184,8 +184,10 @@ def has_xwayland(build=None, root=None):
     return bool(build_info(root).get("xwayland"))
 
 
-def ipc_request(sock_path, msg_type, payload=b"", timeout=2.0):
-    """One i3-ipc request on a new connection -> parsed JSON reply or None."""
+def ipc_request(sock_path, msg_type, payload=b"", timeout=2.0, problems=None):
+    """One i3-ipc request on a new connection -> parsed JSON reply or None.
+    What makes the reply invalid JSON goes into `problems` (a set; see
+    statecheck.loads)."""
     if isinstance(payload, str):
         payload = payload.encode()
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -208,8 +210,8 @@ def ipc_request(sock_path, msg_type, payload=b"", timeout=2.0):
             if not chunk:
                 return None
             body += chunk
-        return json.loads(body)
-    except (OSError, ValueError, struct.error):
+        return statecheck.loads(body, problems)
+    except (OSError, ValueError, struct.error, RecursionError):
         return None
     finally:
         s.close()
@@ -237,6 +239,9 @@ class SwayInstance(Instance):
                                      root=root)
         self._xwl_status = None
         self._sub = None
+        self._sub_invalid = None
+        self._sub_invalid_off = 0
+        self._sub_invalid_seen = set()
         self.ipcsub_stats = None
         self._maybe_locked = False
         self._lock_fails = 0
@@ -303,10 +308,14 @@ class SwayInstance(Instance):
         """Start ipcsub.py and wait (up to 2 s) until it has subscribed, so
         the first program already runs with a listener."""
         stats = os.path.join(self.dir, "ipcsub.json")
+        self._sub_invalid = os.path.join(self.dir, "ipcsub-invalid.txt")
+        self._sub_invalid_off = 0
+        self._sub_invalid_seen = set()
         try:
             with open(os.path.join(self.dir, "ipcsub.log"), "wb") as err:
                 self._sub = subprocess.Popen(
-                    [sys.executable, "-I", IPCSUB, self._env["SWAYSOCK"], stats],
+                    [sys.executable, "-I", IPCSUB, self._env["SWAYSOCK"], stats,
+                     self._sub_invalid],
                     stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=err,
                     close_fds=True)
         except OSError:
@@ -491,9 +500,9 @@ class SwayInstance(Instance):
         return ipc_request(self._env.get("SWAYSOCK", ""), IPC_GET_VERSION,
                            timeout=timeout) is not None
 
-    def ipc(self, msg_type, payload=b"", timeout=2.0):
+    def ipc(self, msg_type, payload=b"", timeout=2.0, problems=None):
         """Raw IPC request -> parsed JSON reply (or None)."""
-        return ipc_request(self._env["SWAYSOCK"], msg_type, payload, timeout)
+        return ipc_request(self._env["SWAYSOCK"], msg_type, payload, timeout, problems)
 
     def state_check(self, phase="post", checks=None):
         """Violated state invariants (statecheck.py) as sorted strings; []
@@ -503,4 +512,26 @@ class SwayInstance(Instance):
         self.last_state = snap
         if snap is None:
             return []
+        snap["invalid_json"] = sorted(set(snap["invalid_json"]) | self._ipcsub_invalid())
         return statecheck.check(snap, phase, statecheck.names(checks))
+
+    def _ipcsub_invalid(self):
+        """What ipcsub.py found invalid in sway's events and replies so far
+        on this instance (statecheck.loads details). It stays in every
+        later check, as a state left behind does: checkpoint.violations
+        keeps only what a second check repeats, and the engine reports a
+        violation only for the case after which it first appears."""
+        path = self._sub_invalid
+        if self._sub is None or not path:
+            return set(self._sub_invalid_seen)
+        try:
+            with open(path, "rb") as f:
+                f.seek(self._sub_invalid_off)
+                data = f.read()
+        except OSError:
+            data = b""
+        # whole lines only: ipcsub.py may be writing one
+        data = data[:data.rfind(b"\n") + 1]
+        self._sub_invalid_off += len(data)
+        self._sub_invalid_seen |= {d for d in data.decode("utf-8", "replace").split("\n") if d}
+        return set(self._sub_invalid_seen)

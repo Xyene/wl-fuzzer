@@ -17,6 +17,9 @@ nested in too little space give one, and sway clamps the view's size
 (view_autoconfigure), so it is not a bug by itself.
 """
 
+import json
+import math
+
 IPC_GET_WORKSPACES = 1
 IPC_GET_TREE = 4
 IPC_GET_SEATS = 101
@@ -55,6 +58,15 @@ CHECKS = {
     "ws_name_dup": ("post checkpoint", "two workspaces with one name"),
     "mark_dup": ("post checkpoint", "two containers with one mark"),
     "output_no_workspace": ("post checkpoint", "an enabled output without a workspace"),
+    # ipc:invalid_json(DETAIL), from GET_TREE / GET_WORKSPACES / GET_SEATS
+    # and from ipcsub.py's events and replies
+    "invalid_json": ("post checkpoint",
+                     "sway sent JSON that isn't valid (RFC 8259): NaN or Infinity "
+                     "(detail: the field, e.g. a non-finite percent), or a syntax "
+                     "error (detail: syntax)"),
+    "invalid_utf8": ("post checkpoint",
+                     "sway sent a string that isn't UTF-8 (a client's title or "
+                     "app_id bytes, passed through)"),
     # seen by wlfz-client (its lock_leaks), not over IPC: lock:leak(EVENT)
     "lock_leak": ("client", "a client got input while another client's session "
                   "lock was in effect"),
@@ -63,16 +75,72 @@ CHECKS = {
 DEFAULT = frozenset(CHECKS)
 
 
+class _NonFinite(ValueError):
+    pass
+
+
+def _reject(const):
+    raise _NonFinite(const)
+
+
+def _nonfinite_keys(o, out, key="?"):
+    # iterative: a deep tree must not hit the recursion limit
+    stack = [(o, key)]
+    while stack:
+        o, key = stack.pop()
+        if isinstance(o, float):
+            if not math.isfinite(o):
+                out.add(key)
+        elif isinstance(o, dict):
+            stack.extend((v, k) for k, v in o.items())
+        elif isinstance(o, list):
+            stack.extend((v, key) for v in o)
+
+
+def loads(body, problems=None):
+    """An IPC reply or event body (bytes or str) -> its JSON value, parsed
+    strictly. Python's json takes NaN, Infinity and -Infinity, which aren't
+    JSON (RFC 8259) and which IPC clients in other languages reject: those
+    still parse (as floats), and the names of the fields holding them go
+    into `problems` (a set). Bytes that aren't UTF-8 are decoded with
+    U+FFFD, adding "utf8". Raises ValueError (after adding "syntax") if
+    the body isn't JSON at all."""
+    if isinstance(body, (bytes, bytearray)):
+        try:
+            body = bytes(body).decode("utf-8")
+        except UnicodeDecodeError:
+            if problems is not None:
+                problems.add("utf8")
+            body = bytes(body).decode("utf-8", "replace")
+    try:
+        try:
+            return json.loads(body, parse_constant=_reject)
+        except _NonFinite:
+            v = json.loads(body)
+    except ValueError:
+        if problems is not None:
+            problems.add("syntax")
+        raise
+    if problems is not None:
+        _nonfinite_keys(v, problems)
+    return v
+
+
 def snapshot(ipc, timeout=3.0):
-    """{"tree", "workspaces", "seats"} from `ipc(msg_type, timeout=)`, or
-    None if sway didn't answer GET_TREE."""
-    tree = ipc(IPC_GET_TREE, timeout=timeout)
+    """{"tree", "workspaces", "seats", "invalid_json"} from `ipc(msg_type,
+    timeout=, problems=)` (problems: a set for `loads`), or None if sway
+    didn't answer GET_TREE. "tree" is None if the reply wasn't JSON."""
+    bad = set()
+    tree = ipc(IPC_GET_TREE, timeout=timeout, problems=bad)
     if not isinstance(tree, dict):
-        return None
-    wss = ipc(IPC_GET_WORKSPACES, timeout=timeout)
-    seats = ipc(IPC_GET_SEATS, timeout=timeout)
+        if not bad:
+            return None
+        tree = None
+    wss = ipc(IPC_GET_WORKSPACES, timeout=timeout, problems=bad)
+    seats = ipc(IPC_GET_SEATS, timeout=timeout, problems=bad)
     return {"tree": tree, "workspaces": wss if isinstance(wss, list) else None,
-            "seats": seats if isinstance(seats, list) else None}
+            "seats": seats if isinstance(seats, list) else None,
+            "invalid_json": sorted(bad)}
 
 
 def _children(n):
@@ -143,6 +211,14 @@ def check(snap, phase="post", enabled=DEFAULT):
     def add(kind, name, detail=None):
         if name in enabled and phase in CHECKS[name][0].split():
             out.add("%s:%s%s" % (kind, name, "(%s)" % detail if detail else ""))
+
+    for d in snap.get("invalid_json") or ():
+        if d == "utf8":
+            add("ipc", "invalid_utf8")
+        else:
+            add("ipc", "invalid_json", d)
+    if tree is None:
+        return sorted(out)
 
     outputs = [o for o in tree.get("nodes") or [] if o.get("name") != "__i3"]
     nodes = list(_walk(tree))
