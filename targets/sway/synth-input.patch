@@ -12,7 +12,7 @@ diff -ruN a/include/sway/commands.h b/include/sway/commands.h
 diff -ruN a/sway/commands/synth.c b/sway/commands/synth.c
 --- a/sway/commands/synth.c	1969-12-31 19:00:00
 +++ b/sway/commands/synth.c	2026-12-02 01:53:52
-@@ -0,0 +1,2222 @@
+@@ -0,0 +1,2331 @@
 +/*
 + * synth: synthetic input devices, for fuzzing only (wl-fuzzer).
 + *
@@ -84,6 +84,7 @@ diff -ruN a/sway/commands/synth.c b/sway/commands/synth.c
 +#define SY_TOOLS 8
 +#define SY_PAD_BUTTONS 4
 +#define SY_PAD_MODES 2
++#define SY_PAD_GROUPS 2
 +#define SY_STEPS 6
 +
 +static const struct {
@@ -98,6 +99,44 @@ diff -ruN a/sway/commands/synth.c b/sway/commands/synth.c
 +	[SY_LID] = { "lid", 1 },
 +	[SY_TMODE] = { "tabletmode", 1 },
 +};
++
++/* tablet and pad models, `synth add tablet|pad [MODEL]`; model 0 is the
++ * default, the one `synth tablet|pad ...` adds when there is none */
++static const struct sy_tablet_model {
++	const char *name;
++	uint16_t product_id;
++	double width_mm, height_mm;
++} sy_tablet_models[] = {
++	{ "intuos", 0x0357, 224, 148 },     // Wacom Intuos Pro M
++	{ "cintiq24hd", 0x00f4, 518, 324 }, // Wacom Cintiq 24HD (DTK-2400)
++};
++
++/* a pad's mode groups as libinput makes them from libwacom's data: one per
++ * status LED, at the LED's index in StatusLEDs, holding the LED's ring or
++ * strip, its mode-switch buttons (the first `modes` of its buttons: the
++ * button at first_button + k switches to mode k) and the other buttons on
++ * its side */
++struct sy_pad_group_model {
++	unsigned int first_button, nbuttons;
++	int ring, strip; // -1: none
++	unsigned int modes;
++	bool mode_switch;
++};
++static const struct sy_pad_model {
++	const char *name;
++	unsigned int buttons, rings, strips, ngroups;
++	struct sy_pad_group_model groups[SY_PAD_GROUPS];
++} sy_pad_models[] = {
++	// one group with every button, the ring and the strip
++	{ "intuos", SY_PAD_BUTTONS, 1, 1, 1,
++		{ { 0, SY_PAD_BUTTONS, 0, 0, SY_PAD_MODES, false } } },
++	// libwacom wacom-cintiq-24hd.tablet: 16 buttons (Left=A-H, Right=I-P),
++	// NumRings=2, StatusLEDs=Ring2;Ring, Ring=A;B;C, Ring2=I;J;K: group 0
++	// is Ring2's (ring 1, buttons I-P), group 1 Ring's (ring 0, A-H)
++	{ "cintiq24hd", 16, 2, 0, 2,
++		{ { 8, 8, 1, -1, 3, true }, { 0, 8, 0, -1, 3, true } } },
++};
++#define SY_PAD_MAX_BUTTONS 16
 +
 +/* tool index = enum wlr_tablet_tool_type - 1 */
 +static const char *const sy_tool_names[SY_TOOLS] = {
@@ -128,8 +167,9 @@ diff -ruN a/sway/commands/synth.c b/sway/commands/synth.c
 +	uint32_t fingers;
 +	bool touch[SY_TOUCH_IDS];
 +	struct sy_tool_state tools[SY_TOOLS];
++	int model; // tablet / pad: index in sy_tablet_models / sy_pad_models
 +	uint32_t pad_btns;
-+	unsigned int pad_mode;
++	unsigned int pad_mode[SY_PAD_GROUPS]; // per mode group
 +	bool on;
 +};
 +
@@ -182,7 +222,7 @@ diff -ruN a/sway/commands/synth.c b/sway/commands/synth.c
 +	} u;
 +	struct wlr_tablet_tool *tools[SY_TOOLS];
 +	double tool_x[SY_TOOLS], tool_y[SY_TOOLS]; // last normalized position
-+	struct wlr_tablet_pad_group *group;
++	struct wlr_tablet_pad_group *groups[SY_PAD_GROUPS];
 +};
 +
 +static struct sy_state sy_state;
@@ -317,10 +357,11 @@ diff -ruN a/sway/commands/synth.c b/sway/commands/synth.c
 +		break;
 +	case SY_TABLET:
 +		wlr_tablet_init(&l->u.tablet, &sy_tablet_impl, name);
++		const struct sy_tablet_model *tm = &sy_tablet_models[a->id];
 +		l->u.tablet.usb_vendor_id = 0x056a;
-+		l->u.tablet.usb_product_id = 0x0357;
-+		l->u.tablet.width_mm = 224;
-+		l->u.tablet.height_mm = 148;
++		l->u.tablet.usb_product_id = tm->product_id;
++		l->u.tablet.width_mm = tm->width_mm;
++		l->u.tablet.height_mm = tm->height_mm;
 +		path = wl_array_add(&l->u.tablet.paths, sizeof(*path));
 +		if (path) {
 +			*path = strdup("/sys/devices/virtual/wlfz-synth/tablet0");
@@ -329,39 +370,47 @@ diff -ruN a/sway/commands/synth.c b/sway/commands/synth.c
 +	case SY_PAD:;
 +		struct wlr_tablet_pad *pad = &l->u.pad;
 +		wlr_tablet_pad_init(pad, &sy_pad_impl, name);
-+		pad->button_count = SY_PAD_BUTTONS;
-+		pad->ring_count = 1;
-+		pad->strip_count = 1;
++		const struct sy_pad_model *pm = &sy_pad_models[a->id];
++		pad->button_count = pm->buttons;
++		pad->ring_count = pm->rings;
++		pad->strip_count = pm->strips;
 +		path = wl_array_add(&pad->paths, sizeof(*path));
 +		if (path) {
 +			*path = strdup("/sys/devices/virtual/wlfz-synth/tablet0");
 +		}
-+		// one mode group holding every button, the ring and the strip
-+		struct wlr_tablet_pad_group *g = calloc(1, sizeof(*g));
-+		if (g) {
-+			g->buttons = calloc(SY_PAD_BUTTONS, sizeof(*g->buttons));
-+			g->rings = calloc(1, sizeof(*g->rings));
-+			g->strips = calloc(1, sizeof(*g->strips));
-+			if (g->buttons && g->rings && g->strips) {
-+				g->button_count = SY_PAD_BUTTONS;
-+				for (unsigned int i = 0; i < SY_PAD_BUTTONS; i++) {
-+					g->buttons[i] = i;
-+				}
-+				g->ring_count = 1;
-+				g->strip_count = 1;
-+				g->mode_count = SY_PAD_MODES;
-+				wl_list_insert(&pad->groups, &g->link);
-+				l->group = g;
-+			} else {
++		// as the libinput backend adds them: in group order, each at the
++		// head of the list, with arrays allocated to the group's counts
++		for (unsigned int i = 0; i < pm->ngroups; i++) {
++			const struct sy_pad_group_model *gm = &pm->groups[i];
++			struct wlr_tablet_pad_group *g = calloc(1, sizeof(*g));
++			if (!g) {
++				continue;
++			}
++			g->ring_count = gm->ring >= 0 ? 1 : 0;
++			g->strip_count = gm->strip >= 0 ? 1 : 0;
++			g->button_count = gm->nbuttons;
++			g->rings = calloc(g->ring_count, sizeof(*g->rings));
++			g->strips = calloc(g->strip_count, sizeof(*g->strips));
++			g->buttons = calloc(g->button_count, sizeof(*g->buttons));
++			if (!g->rings || !g->strips || !g->buttons) {
 +				free(g->buttons);
 +				free(g->rings);
 +				free(g->strips);
 +				free(g);
-+				// no group: a pad without rings/strips/buttons
-+				pad->button_count = pad->ring_count = pad->strip_count = 0;
++				continue;
 +			}
-+		} else {
-+			pad->button_count = pad->ring_count = pad->strip_count = 0;
++			if (gm->ring >= 0) {
++				g->rings[0] = (unsigned int)gm->ring;
++			}
++			if (gm->strip >= 0) {
++				g->strips[0] = (unsigned int)gm->strip;
++			}
++			for (unsigned int b = 0; b < gm->nbuttons; b++) {
++				g->buttons[b] = gm->first_button + b;
++			}
++			g->mode_count = gm->modes;
++			wl_list_insert(&pad->groups, &g->link);
++			l->groups[i] = g;
 +		}
 +		break;
 +	case SY_LID:
@@ -407,13 +456,16 @@ diff -ruN a/sway/commands/synth.c b/sway/commands/synth.c
 +		break;
 +	case SY_PAD:
 +		// like the libinput backend: the groups go before the pad
-+		if (l->group) {
-+			wl_list_remove(&l->group->link);
-+			free(l->group->buttons);
-+			free(l->group->rings);
-+			free(l->group->strips);
-+			free(l->group);
-+			l->group = NULL;
++		for (int i = 0; i < SY_PAD_GROUPS; i++) {
++			struct wlr_tablet_pad_group *g = l->groups[i];
++			if (g) {
++				wl_list_remove(&g->link);
++				free(g->buttons);
++				free(g->rings);
++				free(g->strips);
++				free(g);
++				l->groups[i] = NULL;
++			}
 +		}
 +		wlr_tablet_pad_finish(&l->u.pad);
 +		break;
@@ -705,7 +757,7 @@ diff -ruN a/sway/commands/synth.c b/sway/commands/synth.c
 +		struct wlr_tablet_pad_button_event pbutton = {
 +			.time_msec = t, .button = a->code,
 +			.state = a->flag ? WLR_BUTTON_PRESSED : WLR_BUTTON_RELEASED,
-+			.mode = (unsigned int)a->id, .group = 0,
++			.mode = (unsigned int)a->id, .group = (unsigned int)a->tool,
 +		};
 +		wl_signal_emit_mutable(&l->u.pad.events.button, &pbutton);
 +		break;
@@ -829,6 +881,19 @@ diff -ruN a/sway/commands/synth.c b/sway/commands/synth.c
 +
 +static struct sy_dev_state *sy_dev(struct sy_ctx *c, enum sy_kind kind, int slot) {
 +	return &c->st.dev[kind][slot];
++}
++
++/* the mode group of pad button b, ring r or strip s (one of them >= 0) */
++static int sy_pad_group_of(struct sy_dev_state *d, int b, int r, int s) {
++	const struct sy_pad_model *pm = &sy_pad_models[d->exists ? d->model : 0];
++	for (unsigned int g = 0; g < pm->ngroups; g++) {
++		const struct sy_pad_group_model *gm = &pm->groups[g];
++		if ((b >= (int)gm->first_button && b < (int)(gm->first_button + gm->nbuttons)) ||
++				(r >= 0 && r == gm->ring) || (s >= 0 && s == gm->strip)) {
++			return (int)g;
++		}
++	}
++	return 0;
 +}
 +
 +static void sy_ensure(struct sy_ctx *c, enum sy_kind kind, int slot) {
@@ -1272,11 +1337,13 @@ diff -ruN a/sway/commands/synth.c b/sway/commands/synth.c
 +		}
 +		break;
 +	case SY_PAD:
-+		for (uint32_t b = 0; b < SY_PAD_BUTTONS; b++) {
++		for (uint32_t b = 0; b < SY_PAD_MAX_BUTTONS; b++) {
 +			if (d->pad_btns & (1u << b)) {
++				int g = sy_pad_group_of(d, b, -1, -1);
 +				if ((a = PUSH(OP_PAD_BUTTON))) {
 +					a->code = b;
-+					a->id = (int32_t)d->pad_mode;
++					a->tool = g;
++					a->id = (int32_t)d->pad_mode[g];
 +				}
 +			}
 +		}
@@ -1325,14 +1392,29 @@ diff -ruN a/sway/commands/synth.c b/sway/commands/synth.c
 +	enum sy_kind kind;
 +	int slot;
 +	if (argc < 2 || !sy_parse_dev(argv[1], &kind, &slot)) {
-+		return INVALID("usage: synth add DEVICE [map OUTPUT]");
++		return INVALID("usage: synth add DEVICE [map OUTPUT] | tablet|pad [MODEL]");
 +	}
 +	char *map = NULL;
++	int model = 0;
 +	if (argc == 4 && strcmp(argv[2], "map") == 0 &&
 +			(kind == SY_PTR || kind == SY_TOUCH)) {
 +		map = argv[3];
++	} else if (argc == 3 && (kind == SY_TABLET || kind == SY_PAD)) {
++		int n = kind == SY_TABLET ?
++			(int)(sizeof(sy_tablet_models) / sizeof(*sy_tablet_models)) :
++			(int)(sizeof(sy_pad_models) / sizeof(*sy_pad_models));
++		for (model = 0; model < n; model++) {
++			const char *name = kind == SY_TABLET ?
++				sy_tablet_models[model].name : sy_pad_models[model].name;
++			if (strcmp(argv[2], name) == 0) {
++				break;
++			}
++		}
++		if (model == n) {
++			return INVALID("unknown %s model '%s'", argv[1], argv[2]);
++		}
 +	} else if (argc != 2) {
-+		return INVALID("usage: synth add DEVICE [map OUTPUT]");
++		return INVALID("usage: synth add DEVICE [map OUTPUT] | tablet|pad [MODEL]");
 +	}
 +	struct sy_dev_state *d = sy_dev(c, kind, slot);
 +	if (d->exists) {
@@ -1340,7 +1422,11 @@ diff -ruN a/sway/commands/synth.c b/sway/commands/synth.c
 +	}
 +	memset(d, 0, sizeof(*d));
 +	d->exists = true;
++	d->model = model;
 +	struct sy_action *a = PUSH(OP_ADD);
++	if (a) {
++		a->id = model;
++	}
 +	if (a && map) {
 +		a->output_name = strdup(map);
 +	}
@@ -2068,45 +2154,67 @@ diff -ruN a/sway/commands/synth.c b/sway/commands/synth.c
 +	struct sy_action *a;
 +	long n;
 +	double pos;
++	const struct sy_pad_model *pm = &sy_pad_models[d->exists ? d->model : 0];
 +	if (strcmp(verb, "button") == 0) {
 +		bool press = argc == 4 && strcmp(argv[3], "press") == 0;
 +		bool release = argc == 4 && strcmp(argv[3], "release") == 0;
-+		if ((!press && !release) || !sy_parse_long(argv[2], 0, SY_PAD_BUTTONS - 1, &n)) {
-+			return INVALID("usage: synth pad button 0-%d press|release", SY_PAD_BUTTONS - 1);
++		if ((!press && !release) || !sy_parse_long(argv[2], 0, SY_PAD_MAX_BUTTONS - 1, &n)) {
++			return INVALID("usage: synth pad button 0-%d press|release",
++				SY_PAD_MAX_BUTTONS - 1);
++		}
++		if (n >= (long)pm->buttons) {
++			return FAIL("the pad has %u buttons", pm->buttons);
 +		}
 +		if (press == !!(d->exists && (d->pad_btns & (1u << n)))) {
 +			return FAIL("pad button %ld is %s", n, press ? "already pressed" : "not pressed");
 +		}
 +		sy_ensure(c, kind, slot);
 +		d->pad_btns ^= 1u << n;
++		int g = sy_pad_group_of(d, (int)n, -1, -1);
++		const struct sy_pad_group_model *gm = &pm->groups[g];
++		// a mode-switch button switches its group's mode as it is pressed,
++		// and its event has the new mode (libinput)
++		if (press && gm->mode_switch && n - (long)gm->first_button < (long)gm->modes) {
++			d->pad_mode[g] = (unsigned int)(n - (long)gm->first_button);
++		}
 +		if ((a = PUSH(OP_PAD_BUTTON))) {
 +			a->code = (uint32_t)n;
 +			a->flag = press;
-+			a->id = (int32_t)d->pad_mode;
++			a->tool = g;
++			a->id = (int32_t)d->pad_mode[g];
 +		}
 +		return true;
 +	}
 +	if (strcmp(verb, "ring") == 0 || strcmp(verb, "strip") == 0) {
 +		bool ring = verb[0] == 'r';
-+		if (argc != 4 || !sy_parse_long(argv[2], 0, 0, &n) ||
++		if (argc != 4 || !sy_parse_long(argv[2], 0, 1, &n) ||
 +				!sy_parse_double(argv[3], -1, ring ? 360 : 1, &pos) ||
 +				(pos < 0 && pos != -1)) {
-+			return INVALID("usage: synth pad ring 0 ANGLE|-1 | strip 0 POS|-1");
++			return INVALID("usage: synth pad ring 0|1 ANGLE|-1 | strip 0|1 POS|-1");
++		}
++		if (n >= (long)(ring ? pm->rings : pm->strips)) {
++			return FAIL("the pad has %u %ss", ring ? pm->rings : pm->strips, verb);
 +		}
 +		sy_ensure(c, kind, slot);
++		int g = sy_pad_group_of(d, -1, ring ? (int)n : -1, ring ? -1 : (int)n);
 +		if ((a = PUSH(ring ? OP_PAD_RING : OP_PAD_STRIP))) {
 +			a->code = (uint32_t)n;
 +			a->v[0] = pos;
-+			a->id = (int32_t)d->pad_mode;
++			a->id = (int32_t)d->pad_mode[g];
 +		}
 +		return true;
 +	}
 +	if (strcmp(verb, "mode") == 0) {
-+		if (argc != 3 || !sy_parse_long(argv[2], 0, SY_PAD_MODES - 1, &n)) {
-+			return INVALID("usage: synth pad mode 0-%d", SY_PAD_MODES - 1);
++		long g = 0;
++		if ((argc != 3 && argc != 4) || !sy_parse_long(argv[2], 0, 2, &n) ||
++				(argc == 4 && !sy_parse_long(argv[3], 0, SY_PAD_GROUPS - 1, &g))) {
++			return INVALID("usage: synth pad mode 0-2 [GROUP]");
++		}
++		if (g >= (long)pm->ngroups || n >= (long)pm->groups[g].modes) {
++			return FAIL("the pad has no mode %ld in group %ld", n, g);
 +		}
 +		sy_ensure(c, kind, slot);
-+		d->pad_mode = (unsigned int)n;
++		d->pad_mode[g] = (unsigned int)n;
 +		return true;
 +	}
 +	return INVALID("usage: synth pad button|ring|strip|mode ...");
@@ -2144,7 +2252,8 @@ diff -ruN a/sway/commands/synth.c b/sway/commands/synth.c
 +}
 +
 +static const char sy_usage[] =
-+	"usage: synth add DEV [map OUTPUT] | remove|unplug DEV|all | reset | "
++	"usage: synth add DEV [map OUTPUT] | add tablet|pad [MODEL] | "
++	"remove|unplug DEV|all | reset | "
 +	"kbd|kbd2 ... | ptr|ptr2 ... | touch|touch2 ... | tablet TOOL ... | "
 +	"pad ... | lid|tabletmode on|off|toggle";
 +
