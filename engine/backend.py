@@ -6,13 +6,17 @@ client, and classifies crashes.  Two implementations:
   MockBackend     -> pure-Python, no compositor; coverage derived from ops; crashes on
                    the planted P1/P2 patterns; hangs with a stack on
                    WLFZ_MOCK_HANG<n>, and times the client out (no stack)
-                   on "wait N" with N > 1000.  Used for unit tests + CI of the
-                   engine loop without any of the other components.
+                   on "wait N" with N > 1000; reports states to
+                   --state-feedback on WLFZ_MOCK_STATE_<WORD> (a new random
+                   one every run on WLFZ_MOCK_STATE_FLAKY).  Used for unit
+                   tests + CI of the engine loop without any of the other
+                   components.
 
 All expose the same surface the worker uses:
     bk.start(); bk.env(); bk.cov_reset(); bk.cov_read()->bytes
     bk.settle()->str; bk.status()->dict|None; bk.stop()
-    bk.run_client(program_paths, result_path, timeout) -> (rc, [result dicts])
+    bk.run_client(program_paths, result_path, timeout, env=None)
+        -> (rc, [result dicts]); env: extra client environment
     bk.ubsan_scan() -> [site dicts]   (new non-fatal UBSan reports since last call)
     bk.run_client(..., on_checkpoint=f): f(i) runs when program i reaches its
         checkpoint (windows still mapped), before the client hangs up
@@ -30,6 +34,19 @@ import time
 
 from cov import MAP_SIZE, ZERO
 from harness import checkpoint
+
+MOCK_STATE_ENV = "WLFZ_STATE_OUT"
+
+
+def mock_state_features(path, prog=None):
+    """The mock's state_features: lines "OP<TAB>WORD" -> features
+    {"mock:WORD"}, and the same set as one signature."""
+    try:
+        with open(path) as f:
+            feats = {"mock:" + ln.split("\t", 1)[1].strip() for ln in f if "\t" in ln}
+    except OSError:
+        return set(), set()
+    return feats, ({"|".join(sorted(feats))} if feats else set())
 
 
 # --------------------------------------------------------------------------
@@ -107,12 +124,16 @@ class MockInstance:
         self._dead = True
 
     # the "client": interpret programs, synthesize coverage + crashes
-    def run_client(self, program_paths, result_path, timeout=8, on_checkpoint=None):
+    def run_client(self, program_paths, result_path, timeout=8, on_checkpoint=None,
+                   env=None):
         results = []
         rc = 0
+        state_out = (env or {}).get(MOCK_STATE_ENV)
         for i, p in enumerate(program_paths):
             with open(p) as f:
                 text = f.read()
+            if state_out:
+                self._states(text, state_out)
             res, flagged = self._interpret(text, os.path.basename(p))
             results.append(res)
             if on_checkpoint is not None and not flagged:
@@ -162,6 +183,17 @@ class MockInstance:
                 for r in results:
                     f.write(json.dumps(r) + "\n")
         return rc, results
+
+    def _states(self, text, path):
+        """State WORD.N for each WLFZ_MOCK_STATE_WORD, N = op count mod 5
+        (so that mutations reach new states)."""
+        import re as _re
+        nops = sum(1 for ln in text.splitlines() if ln.strip() and not ln.startswith("#"))
+        with open(path, "a") as f:
+            for i, w in enumerate(_re.findall(r"WLFZ_MOCK_STATE_(\w+)", text)):
+                if w == "FLAKY":
+                    w = "flaky%d" % self.rng.randrange(1 << 30)
+                f.write("%d\t%s.%d\n" % (i, w, nops % 5))
 
     def _interpret(self, text, name):
         ops = 0
@@ -261,8 +293,8 @@ class MockBackend:
         self.inst.stop()
         return self.inst.exit_status() if collect_exit and alive else None
 
-    def run_client(self, paths, result_path, timeout=8, on_checkpoint=None):
-        return self.inst.run_client(paths, result_path, timeout, on_checkpoint)
+    def run_client(self, paths, result_path, timeout=8, on_checkpoint=None, env=None):
+        return self.inst.run_client(paths, result_path, timeout, on_checkpoint, env=env)
 
 
 # --------------------------------------------------------------------------
@@ -337,9 +369,11 @@ class InstanceBackend:
         except Exception:
             return []
 
-    def run_client(self, paths, result_path, timeout=8, on_checkpoint=None):
+    def run_client(self, paths, result_path, timeout=8, on_checkpoint=None, env=None):
+        extra = env
         env = dict(os.environ)
         env.update(self.inst.env())
+        env.update(extra or {})
         # the client must never write into the compositor's coverage map
         env.pop("FUZZ_COV_SHM", None)
         cmd = [self.client_bin, "--result", result_path] + list(paths)

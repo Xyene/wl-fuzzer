@@ -154,6 +154,22 @@ the variant it was found on, and the finding records it: `variant` and
 config lines in `variant.txt`. `--variant V` fixes one variant for a run
 or a replay.
 
+`--state-feedback keep` also keeps a program that reaches a new
+compositor state, not only new edges. The client samples the state at
+checkpoints in each program (for sway, `GET_TREE` over IPC; see
+[targets/sway/README.md](targets/sway/README.md#tree-state-feedback)),
+the target turns each sample into a few normalized features, and a
+program with a feature no earlier program reached is re-run once and
+kept as `<id>_state.wlfz` if it reaches it again. `observe` samples and
+counts but keeps nothing for a state. `stats.json` counts `states`
+(distinct features), `state_sigs` (distinct whole samples),
+`state_kept` and `state_flaky`; `worker*/states.txt` lists the first
+5000 new features per worker. `--state-max-share F` stops keeping
+programs for a state once they are F of the corpus. Findings record
+`state_checkpoints` in `repro.json`, and `run.sh`, `minimize` and
+`triage` replay with the checkpoints on (`cmin` keeps programs for
+their edges only).
+
 Hangs land in `out/run1/hangs/<bucket>/`. When the compositor stops
 answering, the harness samples its stack with gdb before killing it
 ([harness/README.md](harness/README.md#hangs)), and the bucket is the

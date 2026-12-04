@@ -17,6 +17,12 @@ A target package may define:
                     replays the same instance
     variant_text(V) what variant V changes, as text (copied into crash,
                     hang and ubsan dirs as variant.txt)
+    STATE_ENV, state_features(path, prog)
+                    for `fuzz.py run --state-feedback`: the client's
+                    transport (target_checkpoint) records the compositor's
+                    state into the file named by env STATE_ENV, and
+                    state_features turns that file, from a run of
+                    wlfz.Program prog, into a set of feature strings
 Everything is optional: the "none" target defines nothing.
 """
 import importlib
