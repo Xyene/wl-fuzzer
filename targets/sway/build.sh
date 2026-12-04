@@ -10,8 +10,8 @@
 # where targets/sway/instance.py looks for --build VARIANT.
 #
 #   asan     ASan + UBSan, frame pointers, -fsanitize-coverage=trace-pc on
-#            sway and every subproject except pixman's c_args override (see
-#            below); every DSO links coverage/build/libcov_shim.so
+#            sway and every subproject but pixman (cc-nocov-pixman); every
+#            DSO links coverage/build/libcov_shim.so
 #   planted  asan, plus planted.patch: two known crashes, for checking that
 #            the pipeline finds and classifies crashes
 #   plain    no sanitizers, no coverage: a normal build for triage
@@ -125,18 +125,19 @@ else
   if [ -n "$FLOAT_SAN" ]; then SAN="$SAN -fsanitize=$FLOAT_SAN"; fi
   LINK="-L$COV -Wl,-rpath,$COV -Wl,--no-as-needed -lcov_shim -Wl,--as-needed"
   # a build dir set up with other float checks (none, before they were
-  # added) is set up again
+  # added), or before pixman was left uninstrumented, is set up again
   if [ -f "$B/build.ninja" ] && [ "$(cat "$B/.wlfz-float-san" 2>/dev/null)" != "$FLOAT_SAN" ]; then
     rm -rf "$B"
   fi
-  # -Dpixman:c_args does not take effect: pixman is instrumented too; the
-  # harness can swap in the plain build's libpixman (uninstrumented_pixman)
+  [ -f "$B/.wlfz-nocov-pixman" ] || rm -rf "$B"
+  # pixman without trace-pc (-Dpixman:c_args doesn't override c_args): see
+  # cc-nocov-pixman
   if [ ! -f "$B/build.ninja" ]; then
-    meson setup "$B" "$SRC" "${COMMON[@]}" \
+    CC="$HERE/cc-nocov-pixman ${CC:-cc}" meson setup "$B" "$SRC" "${COMMON[@]}" \
       -Db_sanitize=address,undefined -Db_lundef=false \
-      "-Dc_args=$SAN -fsanitize-coverage=trace-pc" "-Dc_link_args=$LINK" \
-      "-Dpixman:c_args=$SAN"
+      "-Dc_args=$SAN -fsanitize-coverage=trace-pc" "-Dc_link_args=$LINK"
     echo "$FLOAT_SAN" > "$B/.wlfz-float-san"
+    touch "$B/.wlfz-nocov-pixman"
   fi
 fi
 nice ninja -C "$B"

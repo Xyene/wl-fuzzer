@@ -524,7 +524,7 @@ the planted X1 bug.
 
 | build | what |
 |---|---|
-| `asan` | sway + wlroots, libwayland, libxkbcommon, libdrm, pixman: `-fsanitize=address,undefined,float-cast-overflow -fno-omit-frame-pointer -fsanitize-coverage=trace-pc`, every DSO links `libcov_shim.so` |
+| `asan` | sway + wlroots, libwayland, libxkbcommon, libdrm, pixman: `-fsanitize=address,undefined,float-cast-overflow -fno-omit-frame-pointer -fsanitize-coverage=trace-pc` (pixman without trace-pc), every DSO links `libcov_shim.so` |
 | `planted` | same + `planted.patch` (only `sway/desktop/xdg_shell.c`) |
 | `plain` | no coverage, no sanitizers, for triage |
 | `asan-input`, `planted-input`, `plain-input` | the same + `synth-input.patch` (see synth above) |
@@ -684,8 +684,11 @@ Results measured on the asan/planted/plain builds of sway master:
   RSS asan ~88 MB, plain ~20 MB. One testclient run + settle + cov_read:
   median 1.6 ms asan, 0.9 ms plain.
 - **pixman**: the per-subproject `-Dpixman:c_args` override does not take
-  effect (meson 1.7), so pixman is instrumented too: ~935 extra edges of
-  rendering noise and ~12 MB RSS, no measurable CPU cost.
+  effect (meson 1.7), so builds before `cc-nocov-pixman` instrumented pixman
+  too: 18480 trace-pc sites, ~935 extra edges of rendering noise whose hit
+  counts follow buffer sizes and damage, and ~12 MB RSS. `build.sh` now
+  compiles pixman through `cc-nocov-pixman`, which drops trace-pc for
+  pixman's objects only (ASan and UBSan stay). For such older builds,
   `uninstrumented_pixman=True` loads the plain build's libpixman instead.
 
 ## Seeds

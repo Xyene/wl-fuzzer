@@ -1,0 +1,21 @@
+#!/bin/bash
+# Compiler wrapper for build.sh's instrumented builds: runs the compiler
+# ("$@") as is, except that objects of the pixman subproject (-o
+# subprojects/pixman/...) are compiled without -fsanitize-coverage=trace-pc.
+# Meson applies c_args to every subproject and has no per-subproject
+# c_args. Instrumented, pixman had a quarter of all trace-pc sites, edges
+# whose hit counts follow buffer sizes and damage, not compositor logic.
+# ASan and UBSan stay on for pixman.
+prev= pix=
+for a; do
+  if [ "$prev" = -o ]; then
+    case $a in subprojects/pixman/*) pix=1 ;; esac
+  fi
+  prev=$a
+done
+if [ -n "$pix" ]; then
+  args=()
+  for a; do [ "$a" = -fsanitize-coverage=trace-pc ] || args+=("$a"); done
+  set -- "${args[@]}"
+fi
+exec "$@"
