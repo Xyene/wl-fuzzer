@@ -197,9 +197,11 @@ that holds every output's buffers; a SIGBUS in a small /dev/shm is shm
 exhaustion, not a bug.
 
 The allowlist also has `floating_modifier (none|Mod1|Mod4|Shift|Control)
-[normal|inverse]`, the `synth` commands below, and `seat seat0|seat1
-attach` of a synth device's identifier (seat config persists across
-programs).
+[normal|inverse]`, the `synth` commands below, and `seat seat0|seat1|*
+attach` of a synth device's identifier or `*`, and `seat
+seat0|seat1|* fallback true|false` (seat config persists across
+programs; `ctlgen` rarely attaches `*`, mostly to seat0 or every seat,
+so a device named for seat1 is on two seats as in multi-seat configs).
 
 ### synth: real input devices (`-input` builds)
 
@@ -299,7 +301,7 @@ appended to the config above:
 | `layout` | `workspace_layout`, `default_orientation`, `smart_gaps`, `gaps`, `smart_borders`, `hide_edge_borders [--i3]`, `default_[floating_]border`, `titlebar_padding`, `titlebar_border_thickness`, `title_align`, `popup_during_fullscreen`, `show_marks`, `font`, floating size limits, urgency hint, `client.*` colors |
 | `rules` | `for_window`, `assign`, `no_focus` on the seeds' app_ids and titles (`wlfz.w0`..`w2`), with `app_id`, `title`, `floating`, `tiling`, `con_mark`, `shell`, `urgent`, `workspace` criteria; `workspace N output ...`, `workspace N gaps`, `workspace_auto_back_and_forth` |
 | `input` | `input type:touch map_to_output`/`calibration_matrix`, `type:tablet_tool map_to_output`/`map_to_region`/`map_from_region`/`tool_mode`, `type:pointer` accel, scroll factor, natural scroll, left-handed, `type:keyboard` repeat and xkb layout/options, per-device lines for the synth devices |
-| `seats` | `seat seat0 hide_cursor`, `seat * fallback`, grouping, cursor theme size, idle inhibit, shortcuts inhibitor, pointer constraints; a second seat `seat1` with synth devices attached |
+| `seats` | `seat seat0 hide_cursor`, `seat * fallback`, grouping, cursor theme size, idle inhibit, shortcuts inhibitor, pointer constraints; a second seat `seat1` with synth devices attached, sometimes next to `seat seat0 attach *` or `seat * attach *` |
 | `outputs` | mode, scale, transform, position, subpixel, scale filter for HEADLESS-1 and for outputs `create_output` makes later (HEADLESS-2, -3), `output *` adaptive sync, `max_render_time`, tearing, bit depth |
 | `bar` | one-line `bar ID ...` settings, `swaybar_command /bin/true` |
 | `modes` | `resize` and `nav` binding modes; `Escape` returns to default |

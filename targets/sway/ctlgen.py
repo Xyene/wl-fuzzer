@@ -382,7 +382,15 @@ def gen_synth(r: random.Random) -> str:
         return r.choice(["floating_modifier " + r.choice(["Mod4", "Mod1", "none"]) + r.choice(["", " normal", " inverse"]),
                          "tiling_drag " + r.choice(["enable", "disable"])])
     if t == 32:
-        # move a device between seats (seat config persists across programs)
+        # move a device between seats (seat config persists across programs);
+        # rarely attach every device to seat0 or to all seats, next to the
+        # devices named for seat1 (multi-seat configs), or all to seat1;
+        # or change which seats take the devices no seat names
+        if r.random() < 0.1:
+            return "seat %s attach *" % r.choice(["seat0", "seat0", "*", "*", "seat1"])
+        if r.random() < 0.05:
+            return r.choice(["seat seat1 fallback false", "seat seat0 fallback true",
+                             "seat * fallback true", "seat seat1 fallback true"])
         return "seat %s attach %s" % (r.choice(["seat1", "seat1", "seat0"]), r.choice(SYNTH_IDS))
     # t == 31: resize / move via decorations, the routes that start seatops
     pre = r.choice([touch + "drag ", ptr + "drag BTN_LEFT ", ptr + "drag BTN_LEFT ", tool + "drag "])
