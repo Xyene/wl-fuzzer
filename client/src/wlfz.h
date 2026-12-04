@@ -103,6 +103,7 @@ struct run_opts {
 	bool trace;
 	FILE *result;
 	const char *policy_path;     /* ctl policy file, NULL: none */
+	bool checkpoint;             /* --checkpoint: pause before hanging up */
 };
 /* returns exit code contribution (0, 3, 4, 5) */
 int run_program(const struct program *p, const struct run_opts *o);
