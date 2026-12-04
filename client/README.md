@@ -261,7 +261,13 @@ x11 ungrab X kbd|ptr              UngrabKeyboard / UngrabPointer
 x11 warp X WINDOW X Y             WarpPointer to X,Y in WINDOW
 x11 log X                         log every event and error read on X until it
                                   disconnects
-x11 selown X SELECTION W|none     SetSelectionOwner
+x11 selown X SELECTION W|none [data=N [incr]]
+                                  SetSelectionOwner; with data=N (bytes, up to
+                                  1 MiB) X answers SelectionRequests on W as a
+                                  text source: TARGETS, TIMESTAMP, UTF8_STRING,
+                                  STRING, TEXT, text/plain[;charset=utf-8];
+                                  incr: INCR in 64 KiB chunks above 64 KiB, each
+                                  sent when the requestor deletes the property
 x11 convsel W SELECTION TARGET PROPERTY
 x11 getprop W ATOM                read a property into the result (x11.read)
 x11 getgeom W                     read the geometry into the result (x11.read)
@@ -335,10 +341,14 @@ Xwayland and the compositor, so an event can move to a neighbouring
 `sync` between runs; assert on what arrived between two ops, not on the
 exact index, where it matters.
 
+A selection owner with `data=` adds `sel` to the result: requests
+`answered` and `refused` (an unknown target, answered with property
+None) and data `bytes` sent.
+
 Not covered: passive grabs (GrabKey, GrabButton), synchronous grab modes
-and AllowEvents, XInput2, and answering SelectionRequest with data (an
-XDND or clipboard source; the XDND messages themselves can be sent with
-`msg`, XdndAware set with `prop`). Skip
+and AllowEvents, XInput2, and the XDND source side (an X window that
+starts a drag; the XDND target messages can be sent with `msg`,
+XdndAware set with `prop`). Skip
 reasons: `x11_unsupported` (client built with `X11=0`), `x11_no_display`,
 `x11_connect_failed`, `x11_already_connected`, `x11_no_conn`,
 `x11_conn_dead`, `x11_unknown_name`, `x11_name_taken`, `x11_syntax`,
