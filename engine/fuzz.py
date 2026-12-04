@@ -111,6 +111,18 @@ def x11_enabled():
     return bool(f and f())
 
 
+def x11_spec(spec):
+    """`spec` with the target's X11 build (sway: the -xwl name of the build),
+    or None when the target has no such hook or the spec names no build."""
+    f = getattr(targets.load(spec.target), "x11_build", None)
+    b = f(spec.build) if f and spec.build and not spec.root else None
+    if not b:
+        return None
+    d = {k: getattr(spec, k) for k in spec.FIELDS}
+    d["build"] = b
+    return TargetSpec(**d)
+
+
 def make_x11():
     """X11 op source for the mutator, or None (weight 0 or no X server)."""
     w = int(os.environ.get("WLFZ_X11_WEIGHT", "6"))
@@ -331,9 +343,11 @@ class Shared:
 class Worker:
     def __init__(self, wid, build, out, shared, seeds, coverage, restart_n,
                  last_k, mock, run_until, rng_seed=1234, ubsan_nonfatal=False,
-                 config_variants=False, state_checks=None, exit_reports=False):
+                 config_variants=False, state_checks=None, exit_reports=False,
+                 x11_spec=None):
         self.wid = wid
         self.config_variants = config_variants
+        self.x11_spec = x11_spec       # --x11-workers: this worker's X11 spec
         self.state_checks = state_checks
         self.exit_reports = exit_reports
         self.build = build
@@ -722,6 +736,13 @@ class Worker:
 
     def run(self):
         signal.signal(signal.SIGTERM, lambda *a: self.sh.stop.set())
+        if self.x11_spec is not None:
+            # this process only: its instances, findings (repro.json,
+            # run.sh) and mutator use the X11 build
+            set_spec(self.x11_spec)
+            self.build = self.x11_spec.build
+            self.mut.ctl = make_ctl()
+            self.mut.x11 = make_x11()
         try:
             self.boot()
             seed_progs = self._load_seeds()
@@ -1254,7 +1275,7 @@ def cmd_run(args):
         if os.path.isdir(tseeds):
             args.seeds.append(tseeds)
         xseeds = getattr(targets.load(current_spec().target), "X11_SEEDS", None)
-        if xseeds and os.path.isdir(xseeds) and x11_enabled():
+        if xseeds and os.path.isdir(xseeds) and (x11_enabled() or args.x11_workers):
             args.seeds.append(xseeds)
     out = args.out
     os.makedirs(os.path.join(out, "corpus"), exist_ok=True)
@@ -1276,6 +1297,19 @@ def cmd_run(args):
         sys.stderr.write("[engine] target %r has no state features (state_features)\n"
                          % current_spec().target)
         sys.exit(2)
+    if args.config_variant_workers is not None and not (
+            args.config_variants and 0 <= args.config_variant_workers <= workers):
+        sys.stderr.write("[engine] --config-variant-workers needs --config-variants "
+                         "and 0..%d\n" % workers)
+        sys.exit(2)
+    xspec = None
+    if args.x11_workers:
+        xspec = x11_spec(current_spec())
+        if xspec is None or x11_enabled() or not (0 < args.x11_workers <= workers):
+            sys.stderr.write("[engine] --x11-workers needs 0..%d, a build without an X server, "
+                             "and its X11 build installed with the same coverage layout "
+                             "(target x11_build)\n" % workers)
+            sys.exit(2)
     if args.config_variants:
         if current_spec().variant:
             sys.stderr.write("[engine] --config-variants and --variant exclude each other\n")
@@ -1313,7 +1347,10 @@ def cmd_run(args):
         w = Worker(wid, args.build, out, shared, args.seeds, not args.no_cov,
                    args.restart_n, args.last_k, args.mock, run_until,
                    rng_seed=args.rng_seed, ubsan_nonfatal=args.ubsan_nonfatal,
-                   config_variants=args.config_variants,
+                   config_variants=args.config_variants and (
+                       args.config_variant_workers is None
+                       or wid >= workers - args.config_variant_workers),
+                   x11_spec=xspec if wid < (args.x11_workers or 0) else None,
                    state_checks=None if args.state_checks == "none" else args.state_checks,
                    exit_reports=args.exit_reports)
         p = mp.Process(target=w.run, name="w%d" % wid)
@@ -1405,6 +1442,8 @@ def write_stats(path, shared, workers, args, final=False):
         "known_crash_buckets": getattr(args, "_known_n", 0),
         "rng_seed": getattr(args, "rng_seed", None),
         "config_variants": bool(getattr(args, "config_variants", False)),
+        "config_variant_workers": getattr(args, "config_variant_workers", None),
+        "x11_workers": getattr(args, "x11_workers", None),
         "variant": current_spec().variant,
         "workers_died": c.get("workers_died", 0),
         "state_feedback": getattr(args, "state_feedback", "off"),
@@ -1861,6 +1900,17 @@ def main():
                    help="boot every instance with a random variant from the target "
                         "(sway: config profiles), drawn from --rng-seed and recorded "
                         "in each finding's repro.json and run.sh")
+    r.add_argument("--config-variant-workers", dest="config_variant_workers", type=int,
+                   default=None, metavar="N",
+                   help="with --config-variants: only the last N workers boot variants, "
+                        "the others the plain config (default: all)")
+    r.add_argument("--x11-workers", dest="x11_workers", type=int, default=None,
+                   metavar="N",
+                   help="workers 0..N-1 fuzz the target's X11 build (sway: BUILD-xwl, "
+                        "Xwayland on) and generate x11 ops; findings record that build. "
+                        "Worker 0 primes the corpus, so the X11 seeds run with an X "
+                        "server. --config-variant-workers takes the last workers, so the "
+                        "two sets don't overlap while their sum <= --workers")
     r.add_argument("--x11-weight", dest="x11_weight", type=int, default=6,
                    help="mutator weight of x11 ops when the target runs an X server "
                         "(sway: an -xwl build or WLFZ_SWAY_XWAYLAND=1); 0: never")

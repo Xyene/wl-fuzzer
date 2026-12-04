@@ -23,6 +23,10 @@ A target package may define:
                     state into the file named by env STATE_ENV, and
                     state_features turns that file, from a run of
                     wlfz.Program prog, into a set of feature strings
+    x11_enabled()   whether instances of the spec's build run an X server
+                    (the mutator then generates `x11` ops)
+    x11_build(B)    the build B with an X server on, for `fuzz.py run
+                    --x11-workers`
 Everything is optional: the "none" target defines nothing.
 """
 import importlib
