@@ -138,8 +138,16 @@ class Mutator:
     def _op_indices(self, prog):
         return [i for i, l in enumerate(prog.lines) if l.is_op]
 
+    # share of picks that go to objects the compositor may have created
+    # (cN_IFACE_0): requests on them are otherwise never generated, but
+    # they only exist if their event came
+    SERVER_OBJ_P = 0.15
+
     def _rand_live_obj(self, st, iface=None, client=None):
         objs = st.live_objs(client=client, iface=iface)
+        srv = st.live_objs(client=client, iface=iface, server=True)
+        if srv and (not objs or self.rng.random() < self.SERVER_OBJ_P):
+            objs = srv
         return self.rng.choice(objs) if objs else None
 
     def _insert_at(self, prog, idx, line):
@@ -390,16 +398,35 @@ class Mutator:
         return reqs
 
     def m_insert_request(self, prog):
+        if self.rng.random() < self.SERVER_OBJ_P and self._insert_server_request(prog):
+            return
         at, st = self._pick_insert(prog)
-        objs = st.live_objs()
-        if not objs:
+        host = self._rand_live_obj(st)
+        if host is None:
             return self.m_bind_global(prog)
-        host = self.rng.choice(objs)
         reqs = self._live_reqs(host)
         if not reqs:
             return self.m_bind_global(prog)
         req = self.rng.choice(reqs)
         self._insert_request(prog, at, host, req, st)
+
+    def _insert_server_request(self, prog):
+        """A request on an object the compositor may have created, at the
+        end of its client's ops (they appear only after a roundtrip, so a
+        random insertion point rarely has one)."""
+        srv = self._state(prog).live_objs(server=True)
+        if not srv:
+            return False
+        host = self.rng.choice(srv)
+        at = self._client_tail(prog, host.client)
+        if at is None:
+            return False
+        st = self._state(prog, upto=at)
+        reqs = self._live_reqs(host, exclude_destructor=self.rng.random() < 0.7)
+        if host.name not in st.objs or not reqs:
+            return False
+        self._insert_request(prog, at, host, self.rng.choice(reqs), st)
+        return True
 
     def m_mutate_arg(self, prog):
         reqs = [(i, l) for i, l in enumerate(prog.lines)
@@ -461,10 +488,9 @@ class Mutator:
 
     def m_new_object_chain(self, prog):
         at, st = self._pick_insert(prog)
-        objs = st.live_objs()
-        if not objs:
+        host = self._rand_live_obj(st)
+        if host is None:
             return self.m_bind_global(prog)
-        host = self.rng.choice(objs)
         news = [(r, ai, tgt) for (r, ai, tgt) in self.model.new_id_requests(host.iface or "")
                 if r.get("since", 1) <= host.version]
         if not news:
