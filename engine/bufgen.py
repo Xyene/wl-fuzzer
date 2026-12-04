@@ -221,6 +221,12 @@ class UploadFailGen:
             self._attach(s, surf, first)
             s.req("%s.commit" % surf)
             s.roundtrip()
+            # ack the configure that mapping sends (the tiled size), as a
+            # client does; until then sway's transaction keeps the window
+            # out of the scene, so the pointer can't enter it
+            s.req("%s.ack_configure" % xs, "u:$ev!:%s.configure.0" % xs)
+            s.req("%s.commit" % surf)
+            s.roundtrip()
         return surf, xs
 
     def _attach(self, s, surf, buf, damage_buffer=True):
@@ -298,7 +304,7 @@ class UploadFailGen:
         elif role == "cursor":
             seat = s.bind("seat", "wl_seat", 9)
             vpm = s.bind("vpm", "zwlr_virtual_pointer_manager_v1", 2)
-            moves = s.n("vp")
+            moves = s.n("vptr")
             s.req("%s.create_virtual_pointer" % vpm, "o:" + seat, "new:" + moves)
             s.roundtrip()
             ptr = s.n("ptr")
