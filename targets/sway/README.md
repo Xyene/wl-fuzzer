@@ -51,6 +51,16 @@ per type, replies, parse errors, reconnects) go to `ipcsub.json` in the
 instance dir and are in `inst.ipcsub_stats` after `stop()`; with
 `WLFZ_SWAY_IPCSUB_LOG=FILE` each instance appends them to FILE.
 
+Session locks don't outlive the program that made them: a program whose
+lock client exits while locked leaves an abandoned lock, and the instance
+would stay locked for every later program. After a program that uses
+`ext_session_lock_manager_v1`, the instance locks and at once unlocks
+before the next one (`lockreset.py`, as a restarted screen locker replaces
+an abandoned lock; off with `WLFZ_SWAY_LOCK_RESET=0`). The engine's backend
+and `harness/repro.py` both call the `before_program` / `program_done`
+hooks, and the backend runs a multi-program replay one client per program,
+as fuzzing does, so the hooks run between them there too.
+
 ## ctl
 
 `ctl "CMD"` is an IPC `RUN_COMMAND`, one connection per program, 2 s reply
