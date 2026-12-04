@@ -97,12 +97,20 @@ class State:
 
     def __init__(self):
         self.clients: set[str] = set()
+        # connected clients that sent something the compositor kills a
+        # connection for (raw garbage, a bind of a version it lacks): what
+        # follows on them is skipped by the client, so nothing is
+        # generated there
+        self.doomed: set[str] = set()
         self.objs: dict[str, Obj] = {}
+
+    def usable_clients(self):
+        return sorted(self.clients - self.doomed)
 
     def live_objs(self, client=None, iface=None):
         out = []
         for o in self.objs.values():
-            if not o.alive:
+            if not o.alive or o.client in self.doomed:
                 continue
             if client and o.client != client:
                 continue
@@ -123,12 +131,17 @@ def analyze(prog: Program, model: Model, upto: int | None = None) -> State:
         f = line.fields
         try:
             if k == "connect" and f:
+                if f[0] not in st.clients:      # else skip:already_connected
+                    st.doomed.discard(f[0])
                 st.clients.add(f[0])
             elif k == "disconnect" and f:
                 st.clients.discard(f[0])
+                st.doomed.discard(f[0])
                 for o in st.objs.values():
                     if o.client == f[0]:
                         o.alive = False
+            elif k == "raw" and f and f[0] in st.clients:
+                st.doomed.add(f[0])
             elif k in ("bind", "bind!") and len(f) >= 4:
                 client, name, iface_spec, ver = f[0], f[1], f[2], f[3]
                 iface = iface_spec.split("@", 1)[0]
@@ -136,7 +149,14 @@ def analyze(prog: Program, model: Model, upto: int | None = None) -> State:
                     v = int(ver)
                 except ValueError:
                     v = 1
+                if client not in st.clients:        # skip:no_client
+                    continue
+                g = model.globals.get(iface)
+                if k == "bind" and g:               # the client clamps it
+                    v = min(max(v, 1), g)
                 st.objs[name] = Obj(name, client, iface, v)
+                if k == "bind!" and g and not 1 <= v <= g:
+                    st.doomed.add(client)
             elif k == "req" and f:
                 _apply_req(st, model, line)
             elif k == "name" and len(f) == 2 and f[1].startswith("o:$ev:"):
@@ -148,20 +168,49 @@ def analyze(prog: Program, model: Model, upto: int | None = None) -> State:
                 iface = evd["args"][int(idx)].get("interface") if evd else None
                 if host:
                     st.objs[f[0]] = Obj(f[0], host.client, iface, host.version)
-            elif k == "rawreq":
-                for nm in names_defined(line):
-                    # untyped new via rawreq: best effort
-                    st.objs.setdefault(nm, Obj(nm, _client_of(st, line), None, 1))
+            elif k == "rawreq" and len(f) >= 2:
+                _apply_rawreq(st, model, line)
         except Exception:
             pass
     return st
 
 
-def _client_of(st, line):
-    # resolve client owning the first object referenced
-    for o in st.objs.values():
-        pass
-    return "c0"
+def _apply_rawreq(st, model, line):
+    """rawreq HOST OPCODE ARGS / rawreq cN#ID ...: new objects as the
+    client creates them (new:NAME:IFACE:VER, or typed from the opcode's
+    request on a known host), on the host's client."""
+    f = line.fields
+    if "#" in f[0]:
+        host, client = None, f[0].split("#", 1)[0]
+        if client not in st.clients:                # skip:no_client
+            return
+    else:
+        host = st.objs.get(f[0])
+        client = host.client if host else "c0"
+    spec = None
+    it = model.iface(host.iface) if host and host.iface else None
+    if it:
+        try:
+            opc = int(f[1], 0)
+        except ValueError:
+            opc = -1
+        spec = next((r for r in it.requests if r["opcode"] == opc), None)
+    for j, t in enumerate(f[2:]):
+        if not t.startswith("new:"):
+            continue
+        parts = t.split(":")
+        nm = parts[1]
+        if len(parts) >= 4:
+            try:
+                v = int(parts[3])
+            except ValueError:
+                v = 1
+            st.objs[nm] = Obj(nm, client, parts[2], v)
+            continue
+        iface = None
+        if spec and j < len(spec["args"]) and spec["args"][j]["type"] == "new_id":
+            iface = spec["args"][j].get("interface")
+        st.objs[nm] = Obj(nm, client, iface, host.version if host else 1)
 
 
 def _apply_req(st, model, line):
