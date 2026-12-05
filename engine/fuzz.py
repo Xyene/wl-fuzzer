@@ -181,7 +181,8 @@ def make_proto(model):
         return None
     t = targets.load(current_spec().target)
     return ProtoGen(weight=w, globals=model.globals, input=getattr(t, "proto_input", None),
-                    x11=x11_enabled())
+                    x11=x11_enabled(), xfer=os.environ.get("WLFZ_X11_XFER") == "1",
+                    kill=os.environ.get("WLFZ_X11_KILL") == "1")
 
 
 def state_hooks(mock, force=False):
@@ -1852,6 +1853,7 @@ def write_stats(path, shared, workers, args, final=False):
         "x11_kills_back": c.get("x11_kills_back", 0),  # server back within the op
         "x11_kills_client": c.get("x11_kills_client", 0),  # XKillClient on a program's client
         "x11_struct": bool(getattr(args, "x11_struct", False)),
+        "x11_xfer": bool(getattr(args, "x11_xfer", False)),
         "target_restarts": c.get("target_restarts", 0),  # reboots the target asked for
         "txn_weight": getattr(args, "txn_weight", 0),
         "proto_weight": getattr(args, "proto_weight", 0),
@@ -2432,6 +2434,16 @@ def main():
                         "override-redirect changes, reparenting into and out of other "
                         "clients' windows, XEmbed embedders and tray icons (off: the "
                         "x11 ops generated before these existed)")
+    r.add_argument("--x11-xfer", dest="x11_xfer", action="store_true",
+                   help="protocol flows (--proto-weight) also stress data transfers "
+                        "across Xwayland: X11 selection owners that stall or exit "
+                        "mid-INCR, slow Wayland readers, child-window requestors, "
+                        "CLIPBOARD and PRIMARY on one window, property changes "
+                        "mid-transfer, a source-less drag after X11 focus and two "
+                        "seats with data-control readers; each such program checks "
+                        "its transfers (`xfercheck`: xfer:short, xfer:noeof, "
+                        "xfer:fd_leak_recv, xfer:fd_leak_send, xfer:xwin_leak state "
+                        "findings). Off: the flows generated before these existed")
     r.add_argument("--txn-weight", dest="txn_weight", type=int, default=0,
                    help="mutator weight of slow configure acks (engine/txngen.py): a "
                         "toplevel acks late, only its newest configure, never, or "
@@ -2494,6 +2506,7 @@ def main():
     os.environ["WLFZ_UPLOAD_FAIL_WEIGHT"] = str(getattr(args, "upload_fail_weight", 0))
     os.environ["WLFZ_X11_KILL"] = "1" if getattr(args, "x11_kill", False) else "0"
     os.environ["WLFZ_X11_STRUCT"] = "1" if getattr(args, "x11_struct", False) else "0"
+    os.environ["WLFZ_X11_XFER"] = "1" if getattr(args, "x11_xfer", False) else "0"
     os.environ["WLFZ_TXN_WEIGHT"] = str(getattr(args, "txn_weight", 0))
     os.environ["WLFZ_PROTO_WEIGHT"] = str(getattr(args, "proto_weight", 0))
     os.environ["WLFZ_STATE_FB"] = getattr(args, "state_feedback", "off")

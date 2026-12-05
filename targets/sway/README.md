@@ -518,6 +518,26 @@ Off by default. It is on for `*-xwl` builds (`build.json` has
   icons docking in a client that owns `_NET_SYSTEM_TRAY_S0`, then
   withdrawn, destroyed, or back on the root when the tray goes. Seeds:
   `seeds-xwl/xwl_tray_dock`, `xwl_adopt_release`, `xwl_or_flip`.
+- `--x11-xfer` (off by default; without it the generated programs are
+  the same as before it existed, `engine/test_flags_off.py`; needs
+  `--proto-weight` and an `-input` build) adds protocol flows that move
+  data across Xwayland's selection bridges as slow and dying clients
+  do (`engine/protogen.py`: `xfer`, `xnodrag`, `xseat`): X owners that
+  stop answering or exit after K INCR chunks (`selown ... stall=K` /
+  `exit=K`), give up the selection, destroy their window or close
+  mid-transfer; Wayland readers that read their pipe only later
+  (`h:pipe_w_slow` until `drain`); X requestors reading from a child
+  window, CLIPBOARD and PRIMARY on one window, retitled mid-transfer,
+  or gone before the end; a Wayland drag without a source right after
+  an X window had the focus; and two seats (`seat seat1 attach`, the
+  second pointer clicking an X window) with a data-control client
+  reading each seat's selection (`wl_seat@1`), the owner closing or,
+  with `--x11-kill`, the X server dying. These programs carry
+  `xfercheck`, so the client checks their transfers and `--state-checks`
+  reports `xfer:short`, `xfer:noeof`, `xfer:fd_leak_recv`,
+  `xfer:fd_leak_send` and `xfer:xwin_leak` (checks `xfer_*`; see the
+  client README). Seeds:
+  `seeds-xwl-xfer` (`tests/test_xwl_live.py xfer`).
 - `sweeps/gen_sweep.py --x11` adds X states (an override-redirect window
   holding the keyboard over a layout or on an empty workspace, a menu, a
   managed X window, a locked session over a grabbing window) and X

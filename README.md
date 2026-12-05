@@ -213,7 +213,9 @@ a tablet tool's cursor set by `wp_cursor_shape_v1` and `set_cursor`,
 X11 workers the clipboard and primary selection both ways across
 Xwayland (with INCR) and a Wayland drag over an X window. The input comes
 from the target (sway: `synth`, so `-input` builds); flows that need it
-are left out without it.
+are left out without it. `--x11-xfer` adds data transfers across
+Xwayland by slow and dying clients, checked by the client (state
+findings `xfer:*`; see [targets/sway/README.md](targets/sway/README.md)).
 
 `--state-feedback keep` also keeps a program that reaches a new
 compositor state, not only new edges. The client samples the state at

@@ -29,6 +29,26 @@ flow, done the way real clients do it:
            answers XdndStatus, converts XdndSelection and sends
            XdndFinished
 
+With xfer (fuzz.py --x11-xfer), X11 workers also get these; each but
+xnodrag checks its data transfers (`xfercheck`):
+
+  xfer     data transfers across Xwayland as slow or dying clients do
+           them. An X owner (`selown ... data=N [incr] [stall=K|exit=K]`:
+           it stops answering, or exits, after K INCR chunks) read by a
+           Wayland client whose pipe may only be read later (`h:pipe_w_slow`
+           until `drain`), the owner giving up the selection, destroying
+           its window or closing mid-transfer. Or a Wayland source read by
+           an X client from a child window, CLIPBOARD and PRIMARY on one
+           window at once, the window's title changing mid-transfer, the
+           requestor going away before the end
+  xnodrag  a Wayland client starts a drag without a source (a drag within
+           the client) right after an X window had the focus
+  xseat    two seats (`seat seat1 attach`, a second keyboard and pointer):
+           an X owner, a click on another X window with the second seat,
+           the owner going away (with --x11-kill, the X server dying),
+           then a data-control client reading the selection of each seat
+           (`wl_seat@1`)
+
 Input comes from the target (`proto_input(action, *args)` -> a ctl command,
 or None when the build can't synthesize input; see targets/sway/protocmds.py);
 flows that need input are only generated when it can. Windows that get input
@@ -99,6 +119,19 @@ TOOLS = ["pen", "brush", "pencil", "airbrush", "lens"]
 # cursor shapes of wp_cursor_shape_device_v1 v1 (1..34) and v2 (35, 36)
 SHAPES_V1 = list(range(1, 35))
 SHAPES_V2 = [35, 36]
+
+# (kind, weight, clients needed, needs input, X connections needed, globals)
+XFER_KINDS = [
+    ("xfer", 12, 1, True, 1, ["wl_data_device_manager", "wl_seat", "wl_compositor",
+                             "xdg_wm_base", "wl_shm"]),
+    ("xnodrag", 2, 1, True, 1, ["wl_data_device_manager", "wl_seat", "wl_compositor",
+                                "xdg_wm_base", "wl_shm"]),
+    ("xseat", 2, 1, True, 2, ["wl_seat"]),
+]
+# what an X selection owner holds: a page, INCR (wlroots reads more than
+# 64 KiB in chunks), a document filling a 64 KiB pipe and more
+XFER_SIZES = [4000, 65535, 70000, 150000, 300000]
+DATA_CONTROL = [("zwlr_data_control_manager_v1", 2), ("ext_data_control_manager_v1", 1)]
 
 _X11_CONNECT_RE = re.compile(r"^x[0-3]$")
 
@@ -196,19 +229,21 @@ class Win:
 
 
 class ProtoGen:
-    def __init__(self, weight=0, globals=None, input=None, x11=False):
+    def __init__(self, weight=0, globals=None, input=None, x11=False, xfer=False, kill=False):
         self.weight = weight
         self.gl = dict(globals or {})
         self._inp = input
         self.x11 = x11
+        self.xfer = xfer
+        self.kill = kill
 
     def has_input(self):
         return bool(self._inp and self._inp("touch_up"))
 
     def kinds(self, nfree=4, nxfree=4):
         out = []
-        for name, w, ncl, inp, x, gls in KINDS:
-            if ncl > nfree or (inp and not self.has_input()) or (x and (not self.x11 or nxfree < 1)):
+        for name, w, ncl, inp, x, gls in KINDS + (XFER_KINDS if self.xfer else []):
+            if ncl > nfree or (inp and not self.has_input()) or (x and (not self.x11 or nxfree < x)):
                 continue
             if all(g in self.gl for g in gls):
                 out.append((name, w))
@@ -748,3 +783,277 @@ class ProtoGen:
                 s.x11("destroy", xw)      # the target goes away before finishing
             s.x11("sync", x)
         s.rt(c)
+
+    # -- data transfers across Xwayland (xfer) --------------------------------
+
+    def _xwin(self, s, x, base, focus=True):
+        """A mapped X toplevel of connection x (focused: wlroots gives an X
+        client the selection only while an X window has the focus)."""
+        w = s.n(base)
+        s.x11("connect", x)
+        s.x11("create", x, w, "root", 0, 0, s.rng.choice([300, 640]), s.rng.choice([200, 480]))
+        s.x11("map", w)
+        s.x11("sync", x)
+        if focus:
+            s.x11("focus", w)
+            s.x11("sync", x)
+        return w
+
+    def _wl_sel_client(self, s, c, ddm=True, psm=False):
+        """A Wayland client with a keyboard and data devices -> (seat, kbd,
+        {"CLIPBOARD": (manager, device), "PRIMARY": ...})."""
+        s.add("connect", c)
+        seat = s.bind(c, "seat", "wl_seat", 9)
+        devs = {}
+        if ddm:
+            devs["CLIPBOARD"] = (s.bind(c, "ddm", "wl_data_device_manager", 3), s.n("dd"))
+        if psm:
+            devs["PRIMARY"] = (s.bind(c, "psm", "zwp_primary_selection_device_manager_v1", 1),
+                               s.n("pd"))
+        s.rt(c)
+        kbd = s.n("kbd")
+        s.req("%s.get_keyboard" % seat, "new:" + kbd)
+        for sel, (dm, dd) in devs.items():
+            s.req("%s.get_device" % dm if sel == "PRIMARY" else "%s.get_data_device" % dm,
+                  "new:" + dd, "o:" + seat)
+        return seat, kbd, devs
+
+    def _xfer(self, s, free, xfree):
+        s.add("xfercheck")
+        s.ctl("add", "kbd")
+        if s.rng.random() < 0.5:
+            self._xfer_x2w(s, free[0], xfree[0])
+        else:
+            self._xfer_w2x(s, free[0], xfree[0])
+
+    def _xfer_x2w(self, s, c, x):
+        """An X owner read by a Wayland client: the owner may stop
+        answering or exit mid-INCR, give up the selection, destroy its
+        window or close; the reader may leave its pipe unread until it
+        has painted (`drain`)."""
+        rng = s.rng
+        prim = "zwp_primary_selection_device_manager_v1" in self.gl and rng.random() < 0.3
+        sel = "PRIMARY" if prim else "CLIPBOARD"
+        xw = self._xwin(s, x, "xw")
+        # what the owner does: answers in full (to a slow reader, or one
+        # that reads as it comes), stops answering or exits mid-transfer
+        # (stall=, exit=), or goes away itself (below)
+        plan = rng.choice(["full", "full", "stop", "stop", "goes"])
+        size = rng.choice(XFER_SIZES[2:] if plan == "full" else XFER_SIZES)
+        incr = size > 65536 and rng.random() < 0.85
+        opts = ["data=%d" % size] + (["incr"] if incr else [])
+        stops = plan == "stop"
+        if stops:
+            k = rng.randint(0, 2) if incr else 0
+            opts.append("%s=%d" % (rng.choice(["stall", "exit"]), k))
+        s.x11("selown", x, sel, xw, *opts)
+        s.x11("sync", x)
+        s.x11("sync", x)
+        _, _, devs = self._wl_sel_client(s, c, ddm=not prim, psm=prim)
+        self._window(s, c, "selw", full=False)   # takes the focus: gets the selection
+        s.rt(c)
+        _, dd = devs[sel]
+        off = s.n("off")
+        s.add("name", off, "o:$ev:%s.selection.0" % dd)
+        slow = rng.random() < (0.7 if plan == "full" else 0.4)
+        s.req("%s.receive" % off, sq(rng.choice(TEXT_MIMES)),
+              "h:pipe_w_slow" if slow else "h:pipe_w")
+        s.rt(c)
+        # a slow reader reads after a few frames: meanwhile the owner
+        # (whose events are read at its syncs) sends what the pipe takes
+        for _ in range(rng.randint(3, 8) if slow else rng.randint(1, 6)):
+            s.x11("sync", x)
+            s.rt(c)
+        # a hung owner does nothing more; one that exits does it itself
+        if plan == "goes":
+            r = rng.random()
+            if r < 0.25:
+                s.x11("selown", x, sel, "none")
+            elif r < 0.5:
+                s.x11("destroy", xw)
+            elif r < 0.85 or not self.kill:
+                s.x11("disconnect", x)
+            else:
+                s.x11("killclient", x, xw)
+            s.x11("sync", x)
+            s.rt(c)
+        if slow:
+            s.wait(rng.choice([10, 50, 200]))
+            s.add("drain")
+            for _ in range(rng.randint(2, 5)):
+                s.x11("sync", x)
+                s.rt(c)
+        s.req("%s.destroy" % off)
+        s.rt(c)
+
+    def _xfer_w2x(self, s, c, x):
+        """A Wayland source read by an X client: from a child window (a
+        toolkit's hidden selection window), CLIPBOARD and PRIMARY at once
+        on one window, the window's title changing mid-transfer, the
+        requestor going away before the end."""
+        rng = s.rng
+        both = "zwp_primary_selection_device_manager_v1" in self.gl and rng.random() < 0.4
+        prim = not both and "zwp_primary_selection_device_manager_v1" in self.gl \
+            and rng.random() < 0.2
+        _, kbd, devs = self._wl_sel_client(s, c, ddm=not prim, psm=both or prim)
+        self._window(s, c, "selw", full=False)
+        size = rng.choice(XFER_SIZES[:1] + [65536] + XFER_SIZES[2:])
+        s.add("sendsize", c, size)
+        for sel, (dm, dd) in sorted(devs.items()):
+            src = s.n("src" + sel[0])
+            s.req("%s.create_source" % dm if sel == "PRIMARY" else "%s.create_data_source" % dm,
+                  "new:" + src)
+            for m in rng.sample(MIMES[:5], rng.randint(1, 3)):
+                s.req("%s.offer" % src, sq(m))
+            s.req("%s.set_selection" % dd, "o:" + src, "u:$ev:%s.enter.0" % kbd)
+        s.rt(c)
+        xw = self._xwin(s, x, "xw")
+        req = xw
+        if rng.random() < 0.4:
+            req = s.n("ch")
+            s.x11("create", x, req, xw, 5, 5, 20, 20)
+            if rng.random() < 0.7:
+                s.x11("map", req)
+            s.x11("sync", x)
+        sels = sorted(devs)
+        props = {sel: s.n("P" + sel[0]) for sel in sels}
+        tgt = rng.choice(["UTF8_STRING", "UTF8_STRING", "STRING", "TEXT",
+                          "text/plain;charset=utf-8"])
+        for sel in sels:
+            s.x11("convsel", req, sel, tgt, props[sel])
+        s.x11("sync", x)
+        s.rt(c)
+        s.x11("sync", x)
+        n = rng.randint(1, 7)
+        gone = rng.randint(0, n) if rng.random() < 0.25 else -1
+        for i in range(n):
+            for sel in sels:
+                s.x11("getprop", req, props[sel])
+            if rng.random() < 0.2:
+                # the requestor's title changes while it reads (a terminal
+                # showing the pasted command)
+                title = sq("wlfz %s %d" % (s.p, i))
+                if rng.random() < 0.5:
+                    s.x11("prop", xw, "_NET_WM_NAME", "UTF8_STRING", 8, title)
+                else:
+                    s.x11("prop", req, "WM_NAME", "STRING", 8, title)
+                s.x11("sync", x)
+            if i == gone:
+                r = rng.random()
+                if r < 0.4 and req != xw:
+                    s.x11("destroy", req)
+                elif r < 0.7:
+                    s.x11("destroy", xw)
+                else:
+                    s.x11("disconnect", x)
+                s.x11("sync", x)
+                s.rt(c)
+                break
+            for sel in sels:
+                s.x11("delprop", req, props[sel])
+            s.x11("sync", x)
+            s.rt(c)
+            s.x11("sync", x)
+        s.rt(c)
+        s.x11("sync", x)
+
+    def _xnodrag(self, s, free, xfree):
+        """A drag without a source (within the client), started by a
+        Wayland client right after an X window had the focus."""
+        rng = s.rng
+        c, x = free[0], xfree[0]
+        touch = rng.random() < 0.3
+        dev = "touch" if touch else "ptr"
+        s.ctl("add", dev)
+        self._xwin(s, x, "xw")
+        s.add("connect", c)
+        seat = s.bind(c, "seat", "wl_seat", 9)
+        ddm = s.bind(c, "ddm", "wl_data_device_manager", 3)
+        s.rt(c)
+        inp = s.n(dev)
+        s.req("%s.%s" % (seat, "get_touch" if touch else "get_pointer"), "new:" + inp)
+        dd = s.n("dd")
+        s.req("%s.get_data_device" % ddm, "new:" + dd, "o:" + seat)
+        w = self._window(s, c, "dw")
+        if touch:
+            s.ctl("touch_down", ("focused", "content"))
+        else:
+            s.ctl("ptr_move", ("focused", "content"))
+            s.ctl("ptr_press")
+        s.rt(c, 2)
+        icon = "o:null"
+        if rng.random() < 0.3:
+            isurf, _ = self._icon(s, c, "icon", 32)
+            icon = "o:" + isurf
+        serial = "u:$ev:%s.%s.0" % (inp, "down" if touch else "button")
+        s.req("%s.start_drag" % dd, "o:null", "o:" + w.surf, icon, serial)
+        s.rt(c)
+        move = "touch_motion" if touch else "ptr_move"
+        # the X window mapped first: it is view 0
+        for _ in range(rng.randint(0, 2)):
+            s.ctl(move, ("view", rng.choice([0, 1]), rng.choice(["content", "center"])))
+        s.ctl("touch_up" if touch else "ptr_release")
+        s.x11("sync", x)
+        s.rt(c)
+
+    def _xseat(self, s, free, xfree):
+        """Two seats: an X owner on the first, a click on another X window
+        with the second seat's pointer, the owner going away (or the X
+        server dying), then a data-control client reading each seat's
+        selection."""
+        rng = s.rng
+        c, xa, xb = free[0], xfree[0], xfree[1]
+        s.add("xfercheck")
+        for d in ("kbd", "ptr", "kbd2", "ptr2"):
+            s.ctl("add", d)
+        for d in rng.sample(["ptr_1", "kbd_1"], rng.randint(1, 2)):
+            s.ctl("seat_attach", "seat1", d)
+        sel = "PRIMARY" if rng.random() < 0.2 else "CLIPBOARD"
+        wa = self._xwin(s, xa, "xa")
+        s.x11("selown", xa, sel, wa, "data=%d" % rng.choice(XFER_SIZES[:3]))
+        s.x11("sync", xa)
+        s.x11("sync", xa)
+        wb = self._xwin(s, xb, "xb", focus=False)
+        s.wait(50)
+        s.x11("sync", xb)
+        s.ctl("ptr2_click", ("view", 1, "center"))
+        s.x11("sync", xb)
+        s.x11("sync", xa)
+        if rng.random() < 0.5:
+            s.x11("disconnect", xb)
+        else:
+            s.x11("destroy", wb)
+            s.x11("sync", xb)
+        r = rng.random()
+        if r < 0.4 and self.kill:
+            s.wait(100)
+            s.x11("sync", xa)
+            s.x11("killserver", rng.choice(["kill", "segv"]))
+        elif r < 0.6:
+            s.x11("disconnect", xa)
+        elif r < 0.75:
+            s.x11("selown", xa, sel, "none")
+            s.x11("sync", xa)
+        dcs = [(g, v) for g, v in DATA_CONTROL if g in self.gl]
+        if not dcs:
+            return
+        iface, ver = rng.choice(dcs)
+        s.add("connect", c)
+        seats = []
+        for i in (0, 1):
+            seats.append(s.n("s%d" % i))
+            s.add("bind", c, seats[-1], "wl_seat@%d" % i, min(9, self.gl["wl_seat"]))
+        dcm = s.bind(c, "dcm", iface, ver)
+        s.rt(c)
+        devs = []
+        for i, st in enumerate(seats):
+            dcd = s.n("dcd%d" % i)
+            s.req("%s.get_data_device" % dcm, "new:" + dcd, "o:" + st)
+            devs.append(dcd)
+        s.rt(c, 2)
+        ev = "primary_selection" if sel == "PRIMARY" else "selection"
+        for i, dcd in enumerate(devs):
+            off = s.n("dco%d" % i)
+            s.add("name", off, "o:$ev:%s.%s.0" % (dcd, ev))
+            s.req("%s.receive" % off, sq(rng.choice(TEXT_MIMES)), "h:pipe_w")
+        s.rt(c, 2)
