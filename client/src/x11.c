@@ -33,6 +33,8 @@ bool x11_xfer_owner(int id, bool *intact, int64_t *gone_ms)
 }
 int64_t x11_xfer_all_gone(void) { return -1; }
 bool x11_xfer_orphaned(void) { return false; }
+bool x11_xfer_full(void) { return false; }
+void x11_xfer_refresh(int64_t deadline_ms) { (void)deadline_ms; }
 bool x11_xfer_server_changed(void) { return false; }
 int x11_xfer_base(void) { return -1; }
 int x11_xfer_windows(int64_t deadline_ms) { (void)deadline_ms; return -1; }
@@ -131,8 +133,9 @@ struct x11_incr {
 };
 
 /* `xfercheck` (x11_xfer_*): every selown to a window of the program, for
- * the data transfer checks: whether it still owns the selection, when it
- * went away (its connection closed, or its window was destroyed) and the
+ * the data transfer checks: whether it still owns the selection (its
+ * window may be destroyed, by it or with another client's parent), when
+ * it went away (its connection closed) and the
  * window manager's requests (the requestor is not a window of the
  * program: Xwayland's XWM) it has not finished answering */
 #define X11_MAX_OWNERS 16
@@ -192,7 +195,7 @@ static struct {
 	/* stall= / exit=: owners that stopped, connections to close */
 	unsigned sel_stalled, sel_exited, exit_mask;
 	/* xfercheck */
-	bool xcheck;
+	bool xcheck, owners_full;
 	struct x11_owner owners[X11_MAX_OWNERS];
 	int nowners;
 	int xwin_base;          /* transfer-sized windows at the first connect, or -1 */
@@ -340,21 +343,34 @@ static void x11_note_error(int ci, const xcb_generic_error_t *e)
 	x11_log(ci, "Error %s major=%u minor=%u", k + 6, e->major_code, e->minor_code);
 }
 
-/* the owners of connection ci went away (w: its window w was destroyed;
- * none: the connection closed) */
-static void x11_owners_gone(int ci, xcb_window_t w)
+/* the owners of connection ci went away: the connection closed */
+static void x11_owners_gone(int ci)
 {
 	for (int i = 0; i < x11g.nowners; i++) {
 		struct x11_owner *o = &x11g.owners[i];
-		if (o->conn != ci || o->gen != x11g.conn[ci].gen)
-			continue;
-		if (w != XCB_WINDOW_NONE)
-			o->disturbed = true;
-		if (o->gone || (w != XCB_WINDOW_NONE && o->win != w))
+		if (o->conn != ci || o->gen != x11g.conn[ci].gen || o->gone)
 			continue;
 		o->gone = true;
 		o->gone_owned = o->owned;
 		o->gone_ms = x11_now_ms();
+	}
+}
+
+/* connection ci destroyed its window w: its owners are disturbed, and
+ * an owner of w lost the selection (the X server gives it to None) while
+ * its client lives on and may still answer, as after `selown none` */
+static void x11_owners_destroyed(int ci, xcb_window_t w)
+{
+	for (int i = 0; i < x11g.nowners; i++) {
+		struct x11_owner *o = &x11g.owners[i];
+		if (o->gone)
+			continue;
+		if (o->conn == ci && o->gen == x11g.conn[ci].gen)
+			o->disturbed = true;
+		if (o->win == w) {
+			o->owned = false;
+			o->disturbed = true;
+		}
 	}
 }
 
@@ -364,14 +380,14 @@ static void x11_mark_dead(int ci)
 	if (!c->dead)
 		x11g.dead_mask |= 1u << ci;
 	c->dead = true;
-	x11_owners_gone(ci, XCB_WINDOW_NONE);
+	x11_owners_gone(ci);
 }
 
 /* close connection ci and free its slot */
 static void x11_free_conn(int ci)
 {
 	struct x11_conn *c = &x11g.conn[ci];
-	x11_owners_gone(ci, XCB_WINDOW_NONE);
+	x11_owners_gone(ci);
 	xcb_disconnect(c->c);
 	c->c = NULL;
 	c->used = c->dead = false;
@@ -2291,7 +2307,9 @@ enum x11_result x11_exec(const char *cmd, size_t len, int64_t deadline, const ch
 			for (int i = 0; i < x11g.nowners; i++)
 				if (x11g.owners[i].sel == sel)
 					x11g.owners[i].owned = false;
-			if (w != XCB_WINDOW_NONE && x11g.nowners < X11_MAX_OWNERS) {
+			if (w != XCB_WINDOW_NONE && x11g.nowners >= X11_MAX_OWNERS)
+				x11g.owners_full = true;        /* untracked: no checks */
+			else if (w != XCB_WINDOW_NONE) {
 				owner = x11g.nowners++;
 				x11g.owners[owner] = (struct x11_owner){
 					.conn = ci, .gen = x11g.conn[ci].gen, .win = w, .sel = sel,
@@ -2322,7 +2340,7 @@ enum x11_result x11_exec(const char *cmd, size_t len, int64_t deadline, const ch
 			xcb_unmap_window(c, w);
 		else {
 			xcb_destroy_window(c, w);
-			x11_owners_gone(ci, w);
+			x11_owners_destroyed(ci, w);
 		}
 		return x11_sent(ci, why);
 	}
@@ -2494,6 +2512,40 @@ bool x11_xfer_orphaned(void)
 			return true;
 	}
 	return false;
+}
+
+bool x11_xfer_full(void)
+{
+	return x11g.owners_full;
+}
+
+/* ask the X server who owns each tracked owner's selection: an owner
+ * whose window went away by another hand (destroyed with a parent of
+ * another client's, by that client or its exit) or whose selection was
+ * taken lost it, though nothing the program did on its connection says
+ * so */
+void x11_xfer_refresh(int64_t deadline)
+{
+	if (!x11g.xcheck || !x11g.nowners)
+		return;
+	int ci = 0;
+	while (ci < X11_MAX_CONN && (!x11g.conn[ci].used || x11g.conn[ci].dead))
+		ci++;
+	if (ci == X11_MAX_CONN)
+		return;
+	xcb_connection_t *c = x11g.conn[ci].c;
+	unsigned int seq[X11_MAX_OWNERS];
+	for (int i = 0; i < x11g.nowners; i++)
+		seq[i] = xcb_get_selection_owner(c, x11g.owners[i].sel).sequence;
+	for (int i = 0; i < x11g.nowners; i++) {
+		struct x11_owner *o = &x11g.owners[i];
+		xcb_get_selection_owner_reply_t *r = x11_reply_by(c, seq[i], deadline);
+		if (r && !o->gone && o->owned && r->owner != o->win) {
+			o->owned = false;
+			o->disturbed = true;
+		}
+		free(r);
+	}
 }
 
 bool x11_xfer_server_changed(void)

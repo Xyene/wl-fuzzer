@@ -96,8 +96,8 @@ CHECKS = {
                    "owner's text, while that owner still owned the selection and "
                    "answered in full"),
     "xfer_noeof": ("client", "a Wayland client reading an X11 selection had no EOF a "
-                   "second after the owner went away (its client closed, or its "
-                   "window was destroyed)"),
+                   "second after the owner's client closed while it owned the "
+                   "selection"),
     "xfer_fd_leak_recv": ("client", "once the program's clients were gone, the "
                           "compositor still had one of their receive pipes open"),
     "xfer_fd_leak_send": ("client", "once the program's clients were gone, the "

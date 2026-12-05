@@ -1,0 +1,53 @@
+# wlfz v1
+# xfer: the X11 owner of a 300000-byte selection hangs after the first
+# INCR chunk, then its window is destroyed while its client lives on: it
+# lost the selection, but nothing in the protocol ends the transfer it
+# began, so the reader may wait (no finding; no checks after the program)
+# xfer-skipped: orphaned
+xfercheck
+ctl "synth add kbd"
+x11 connect x0
+x11 create x0 xw root 0 0 640 480
+x11 map xw
+x11 sync x0
+x11 focus xw
+x11 sync x0
+x11 selown x0 CLIPBOARD xw data=300000 incr stall=1
+x11 sync x0
+x11 sync x0
+connect c1
+bind c1 seat wl_seat 9
+bind c1 ddm wl_data_device_manager 3
+roundtrip c1
+req seat.get_keyboard new:kbd
+req ddm.get_data_device new:dd o:seat
+bind c1 comp wl_compositor 6
+bind c1 shm wl_shm 1
+bind c1 wm xdg_wm_base 5
+req comp.create_surface new:selw
+req wm.get_xdg_surface new:selw_xs o:selw
+req selw_xs.get_toplevel new:selw_tl
+req selw.commit
+roundtrip c1
+req selw_xs.ack_configure u:$ev!:selw_xs.configure.0
+req shm.create_pool new:pool h:shm:16777216:80 i:16777216
+req pool.create_buffer new:selw_b0 i:0 i:200 i:150 i:10240 u:1
+req selw.attach o:selw_b0 i:0 i:0
+req selw.damage_buffer i:0 i:0 i:200 i:150
+req selw.commit
+roundtrip c1
+roundtrip c1
+name off o:$ev:dd.selection.0
+req off.receive s:"text/plain;charset=utf-8" h:pipe_w
+roundtrip c1
+x11 sync x0
+roundtrip c1
+x11 sync x0
+roundtrip c1
+x11 destroy xw
+x11 sync x0
+roundtrip c1
+x11 sync x0
+roundtrip c1
+x11 sync x0
+roundtrip c1

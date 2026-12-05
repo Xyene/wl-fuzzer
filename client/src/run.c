@@ -158,7 +158,7 @@ struct ctx {
 	int nxfer;
 	uint64_t data_sent, data_received;
 	/* xfercheck */
-	bool xcheck, fd_receive, xfer_full;
+	bool xcheck, xfer_full;
 	struct rpipe rp[MAX_XFER_FDS];
 	int nrp;
 	ino_t ino[MAX_XFER_INO];        /* the transfers' pipes (rp, send fds) */
@@ -1063,6 +1063,8 @@ static void rp_eof(struct ctx *x, int i)
 	struct rpipe *r = &x->rp[i];
 	int64_t gone;
 	r->eof = true;
+	if (r->owner >= 0)
+		x11_xfer_refresh(now_ms() + 200);
 	if (r->owner >= 0 && !x11_xfer_owner(r->owner, &r->intact, &gone))
 		r->intact = false;
 }
@@ -1123,7 +1125,8 @@ static void xfer_close_all(struct ctx *x)
 	x->nxfer = 0;
 }
 
-static int make_fd(struct ctx *x, const struct arg *t, const char **why)
+/* receive: the fd goes to a receive request (xfercheck follows its pipe) */
+static int make_fd(struct ctx *x, const struct arg *t, bool receive, const char **why)
 {
 	int fd = -1, p[2];
 	*why = "fd_error";
@@ -1196,7 +1199,7 @@ static int make_fd(struct ctx *x, const struct arg *t, const char **why)
 					x->xfer_full = true;
 			} else {
 				x->xfer[xi].hold = t->fdk == FD_PIPE_W_SLOW;
-				if (x->xcheck && x->fd_receive)
+				if (x->xcheck && receive)
 					x->xfer[xi].rp = rp_new(x, p[0]);
 			}
 		}
@@ -1807,12 +1810,12 @@ static int op_req(struct ctx *x, const struct op *op)
 	}
 	/* create fds last so skips above have no side effects; xfercheck
 	 * follows the pipes given to a receive */
-	x->fd_receive = !strcmp(op->reqname, "receive");
+	bool receive = !strcmp(op->reqname, "receive");
 	for (int i = 0, j = 0; j < mm->nargs; j++) {
 		if (mm->args[j].type != 'h')
 			continue;
 		const char *why;
-		int fd = make_fd(x, &op->args[j], &why);
+		int fd = make_fd(x, &op->args[j], receive, &why);
 		if (fd < 0) {
 			for (int k = 0; k < i; k++)
 				close(wa[fdarg[k]].h);
@@ -1827,7 +1830,6 @@ static int op_req(struct ctx *x, const struct op *op)
 							   newver, flags, wa);
 	for (int i = 0; i < nfd; i++)
 		close(wa[fdarg[i]].h);
-	x->fd_receive = false;
 	ev_consume(x, op);
 	if (x->xcheck && !strncmp(op->reqname, "set_", 4)) {
 		/* a Wayland selection: the WM takes it from the X11 owners */
@@ -2106,7 +2108,7 @@ static int op_rawreq(struct ctx *x, const struct op *op)
 			if (t->fdk == FD_CLOSED)
 				break;
 			const char *why;
-			int fd = make_fd(x, t, &why);
+			int fd = make_fd(x, t, mm && !strcmp(mm->name, "receive"), &why);
 			if (fd < 0)
 				fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
 			if (fd >= 0)
@@ -2444,6 +2446,8 @@ static void xfer_check_live(struct ctx *x)
 		struct timespec ts = {0, 5 * 1000000};
 		nanosleep(&ts, NULL);
 	}
+	/* who owns what now, for noeof below and orphaned after */
+	x11_xfer_refresh(now_ms() + 200);
 	int64_t now = now_ms();
 	for (int i = 0; i < x->nrp; i++) {
 		const struct rpipe *r = &x->rp[i];
@@ -2792,6 +2796,10 @@ int run_program(const struct program *p, const struct run_opts *ro)
 	bool xcheck = x->xcheck;
 	if (xcheck && (x->timed_out || x->connect_failed)) {
 		x->xfer_skip = "timeout";
+		xcheck = false;
+	} else if (xcheck && (x->xfer_full || x11_xfer_full())) {
+		/* more pipes or owners than followed */
+		x->xfer_skip = "full";
 		xcheck = false;
 	} else if (xcheck && now_ms() - x->start > XFER_LATE_MS) {
 		x->xfer_skip = "late";
