@@ -147,6 +147,14 @@ assert p.wait(timeout=5) == 0
 PYEOF
 step $? "interactive chunked stdin + live mark sync"
 
+# 3f. sendsize hold parses and rejects invalid trailing token
+printf 'connect c0\nsendsize c0 65536 hold\ndrain\n' > $OUT/shold.wlfz
+$BIN --result $OUT/shold.jsonl $OUT/shold.wlfz 2>$OUT/shold.err; rc=$?
+step $([ $rc = 0 ] && grep -q '"skipped": \[\]' $OUT/shold.jsonl && grep -q '"protocol_errors": \[\]' $OUT/shold.jsonl && ! grep -q "ERROR: AddressSanitizer\|runtime error:\|LeakSanitizer" $OUT/shold.err && echo 0 || echo 1) "sendsize hold + drain (exit $rc)"
+printf 'connect c0\nsendsize c0 65536 bogus\n' > $OUT/sholdbad.wlfz
+$BIN --result $OUT/sholdbad.jsonl $OUT/sholdbad.wlfz 2>/dev/null; rc=$?
+step $([ $rc = 2 ] && grep -q '"parse_error": "line 2' $OUT/sholdbad.jsonl && echo 0 || echo 1) "bad sendsize trailing token -> exit 2 (got $rc)"
+
 # 4. compositor gone -> exit 3
 WAYLAND_DISPLAY=wayland-nonexistent $BIN --result $OUT/nc.jsonl examples/xdg_toplevel_shm.wlfz 2>/dev/null; rc=$?
 step $([ $rc = 3 ] && grep -q '"connect_failed": true' $OUT/nc.jsonl && echo 0 || echo 1) "connect failure -> exit 3 (got $rc)"

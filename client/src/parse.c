@@ -603,9 +603,11 @@ static int parse_op(struct pstate *ps, struct op *op, char **t, int n)
 	if (!strcmp(k, "sendsize")) {
 		op->kind = OP_SENDSIZE;
 		int64_t b;
-		if (n != 3 || !parse_num(t[2], 0, MAX_SEND_BYTES, &b))
-			return perr(ps, "sendsize cN BYTES (0..%d)", MAX_SEND_BYTES);
+		if ((n != 3 && !(n == 4 && !strcmp(t[3], "hold"))) ||
+		    !parse_num(t[2], 0, MAX_SEND_BYTES, &b))
+			return perr(ps, "sendsize cN BYTES [hold] (0..%d)", MAX_SEND_BYTES);
 		op->ms = (int)b;
+		op->bang = n == 4;
 		return parse_client(ps, t[1], &op->client);
 	}
 	if (!strcmp(k, "bind") || !strcmp(k, "bind!")) {
