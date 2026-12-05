@@ -1,0 +1,32 @@
+# wlfz v1
+# xwl/tray_dock: an XEmbed system tray (owner of _NET_SYSTEM_TRAY_S0, MANAGER announced) and a tray icon of another client that docks: the tray reparents it into its window (save-set) and maps it; then the tray's connection closes and the icon is back on the root, mapped, and managed
+x11 connect x0
+x11 create x0 t0 root 0 0 200 24
+x11 prop t0 _NET_WM_NAME UTF8_STRING 8 s:"wlfz-tray"
+x11 map t0
+x11 sync x0
+x11 selown x0 _NET_SYSTEM_TRAY_S0 t0
+x11 msg x0 root MANAGER to=root mask=notify 0 a:_NET_SYSTEM_TRAY_S0 w:t0 0 0
+x11 connect x1
+x11 create x1 i0 root 0 0 22 22
+x11 prop i0 _XEMBED_INFO _XEMBED_INFO 32 0 1
+x11 prop i0 WM_CLASS STRING 8 s:"applet\x00WlfzApplet\x00"
+x11 msg x1 t0 _NET_SYSTEM_TRAY_OPCODE to=t0 mask=none 0 0 w:i0 0 0
+x11 sync x1
+x11 reparent i0 t0 0 0 by=x0 save
+x11 msg x0 i0 _XEMBED to=i0 mask=none 0 0 0 w:t0 0
+x11 sync x0
+x11 map i0
+x11 sync x1
+wait 50
+x11 sync x1
+ctl "[title=^wlfz-tray$] mark --add t1"
+ctl "[class=^WlfzApplet$] mark --add t2"
+x11 getprop i0 WM_STATE
+x11 disconnect x0
+x11 sync x1
+wait 100
+x11 sync x1
+ctl "[class=^WlfzApplet$] mark --add t3"
+x11 getprop i0 WM_STATE
+x11 getgeom i0

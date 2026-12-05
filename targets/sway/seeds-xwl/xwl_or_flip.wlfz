@@ -1,0 +1,39 @@
+# wlfz v1
+# xwl/or_flip: a managed window made override-redirect while unmapped and mapped again (a toolkit reusing it as a popup), then back to a managed window; then made override-redirect while mapped and configured (the ConfigureNotify carries it), unmapped and mapped
+x11 connect x0
+x11 create x0 w0 root 0 0 640 480
+x11 prop w0 _NET_WM_NAME UTF8_STRING 8 s:"wlfz-flip"
+x11 map w0
+x11 sync x0
+wait 50
+x11 sync x0
+ctl "[title=^wlfz-flip$] mark --add f1"
+x11 unmap w0
+x11 attr w0 or=1
+x11 configure w0 x=100 y=100 w=200 h=150
+x11 map w0
+x11 sync x0
+wait 50
+x11 sync x0
+ctl "[title=^wlfz-flip$] mark --add f2"
+x11 getgeom w0
+x11 unmap w0
+x11 attr w0 or=0
+x11 map w0
+x11 sync x0
+wait 50
+x11 sync x0
+ctl "[title=^wlfz-flip$] mark --add f3"
+x11 getprop w0 WM_STATE
+x11 attr w0 or=1
+x11 configure w0 x=50 y=50
+x11 sync x0
+x11 unmap w0
+x11 map w0
+x11 sync x0
+wait 50
+x11 sync x0
+ctl "[title=^wlfz-flip$] mark --add f4"
+x11 getgeom w0
+x11 destroy w0
+x11 sync x0

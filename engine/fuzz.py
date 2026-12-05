@@ -152,7 +152,9 @@ def make_x11():
     w = int(os.environ.get("WLFZ_X11_WEIGHT", "6"))
     inp = os.environ.get("WLFZ_X11_INPUT") == "1"
     kill = os.environ.get("WLFZ_X11_KILL") == "1"
-    return X11Gen(weight=w, input=inp, kill=kill) if w > 0 and x11_enabled() else None
+    struct = os.environ.get("WLFZ_X11_STRUCT") == "1"
+    return X11Gen(weight=w, input=inp, kill=kill, structure=struct) \
+        if w > 0 and x11_enabled() else None
 
 
 def make_upload(model):
@@ -1845,6 +1847,7 @@ def write_stats(path, shared, workers, args, final=False):
         "x11_kills_young": c.get("x11_kills_young", 0),  # skipped: server too young
         "x11_kills_back": c.get("x11_kills_back", 0),  # server back within the op
         "x11_kills_client": c.get("x11_kills_client", 0),  # XKillClient on a program's client
+        "x11_struct": bool(getattr(args, "x11_struct", False)),
         "target_restarts": c.get("target_restarts", 0),  # reboots the target asked for
         "txn_weight": getattr(args, "txn_weight", 0),
         "proto_weight": getattr(args, "proto_weight", 0),
@@ -2419,6 +2422,12 @@ def main():
                         "X windows are mapped; the compositor restarts Xwayland and "
                         "programs go on with new X clients (off: none); also "
                         "XKillClient on the programs' own X clients (xkill)")
+    r.add_argument("--x11-struct", dest="x11_struct", action="store_true",
+                   help="x11 ops also include window structure sequences: size hints "
+                        "with ConfigureRequests, configure storms around map/unmap, "
+                        "override-redirect changes, reparenting into and out of other "
+                        "clients' windows, XEmbed embedders and tray icons (off: the "
+                        "x11 ops generated before these existed)")
     r.add_argument("--txn-weight", dest="txn_weight", type=int, default=0,
                    help="mutator weight of slow configure acks (engine/txngen.py): a "
                         "toplevel acks late, only its newest configure, never, or "
@@ -2480,6 +2489,7 @@ def main():
     os.environ["WLFZ_X11_INPUT"] = "1" if getattr(args, "x11_input", False) else "0"
     os.environ["WLFZ_UPLOAD_FAIL_WEIGHT"] = str(getattr(args, "upload_fail_weight", 0))
     os.environ["WLFZ_X11_KILL"] = "1" if getattr(args, "x11_kill", False) else "0"
+    os.environ["WLFZ_X11_STRUCT"] = "1" if getattr(args, "x11_struct", False) else "0"
     os.environ["WLFZ_TXN_WEIGHT"] = str(getattr(args, "txn_weight", 0))
     os.environ["WLFZ_PROTO_WEIGHT"] = str(getattr(args, "proto_weight", 0))
     os.environ["WLFZ_STATE_FB"] = getattr(args, "state_feedback", "off")

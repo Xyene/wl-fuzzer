@@ -25,11 +25,24 @@ of its windows, by xkill on a connection of its own, by another client,
 or by itself) and is usually started again. With kill=False it draws
 what it drew before.
 
+With structure=True (fuzz.py --x11-struct), STRUCT_P of its mutations
+add a window-structure sequence of a real client: WM_NORMAL_HINTS (min,
+max, base and increment sizes) then ConfigureRequests in and out of
+them; configure storms before map and around unmap/map; override-redirect
+changes (ChangeWindowAttributes) followed by a remap, a configure or
+both; a client's managed window adopted into another client's window
+(tabbed, a Qt container: `reparent ... by=X save`) and released, or the
+embedder dying with it in its save-set; a window created inside another
+client's window (xterm -into, mpv --wid) and detached; an XEmbed tray
+(a `_NET_SYSTEM_TRAY_S0` owner, MANAGER, a dock request, the icon
+reparented, EMBEDDED_NOTIFY) and the tray or icon going away. With
+structure=False it draws what it drew before.
+
 Values are those an X client can put on the wire: sizes and positions stay
 within X11's CARD16/INT16, and the generator prefers ordinary values (a
 640x480 window, min size 200x100) over edge ones (0, 65535, min > max).
 
-    g = X11Gen(weight=6, input=False, kill=False)
+    g = X11Gen(weight=6, input=False, kill=False, structure=False)
     g.mutate(prog, rng)           # one change to a Program, in place
     g.snippet(rng, st) -> [Line]  # a coherent sequence
 """
@@ -53,6 +66,11 @@ KILLCLIENT_P = 0.04
 MAX_KILLCLIENTS = 2
 # xkill's connection
 XKILL_CONNS = ["x3", "x2"]
+# structure=True: share of mutations that add a window-structure
+# sequence, and the waits (ms) a program may have before the sequences
+# use round trips only (a program has 5 s)
+STRUCT_P = 0.2
+STRUCT_WAIT_MS = 1000
 
 WINDOW_TYPES = ["NORMAL", "DIALOG", "UTILITY", "TOOLBAR", "SPLASH", "MENU",
                 "DROPDOWN_MENU", "POPUP_MENU", "TOOLTIP", "NOTIFICATION", "COMBO",
@@ -99,16 +117,61 @@ def _pos(rng):
 
 
 class XState:
-    """X names a program has created up to some line."""
+    """X names a program has created up to some line.
+
+    With track=True (structure=True) it also follows what the X server
+    does to windows: reparenting (a reparented window is a toplevel only
+    under the root), a destroyed window's descendants, a closed
+    connection's windows, and its save-set (windows of other clients
+    inside its windows go back to the root). track=False keeps what
+    it computed before, which the generator's draws depend on."""
 
     def __init__(self):
         self.conns = []          # connected, in order
         self.windows = []        # (name, conn, toplevel)
         self.destroyed = set()
         self.taken = set()       # window names anywhere in the program
+        self.ovr = set()         # override-redirect now (create or, attr)
+        self.io = set()          # InputOnly
+        self.parent = {}         # window -> parent name (track)
+        self.saved = {}          # window -> connection whose save-set has it
+
+    def _set_top(self, w, top):
+        self.windows = [(n, c, top if n == w else t) for n, c, t in self.windows]
+
+    def _below(self, w):
+        """w's descendants."""
+        out, todo = set(), [w]
+        while todo:
+            p = todo.pop()
+            for n, _c, _t in self.windows:
+                if self.parent.get(n) == p and n not in out:
+                    out.add(n)
+                    todo.append(n)
+        return out
+
+    def destroy(self, w):
+        self.destroyed.add(w)
+        self.destroyed.update(self._below(w))
+
+    def close(self, conn):
+        """conn's connection closes: windows of its save-set inside its
+        windows go back to the root, then its windows go."""
+        if conn in self.conns:
+            self.conns.remove(conn)
+        mine = [n for n, c, _t in self.windows if c == conn]
+        inside = set()
+        for w in mine:
+            inside |= self._below(w)
+        for w in inside:
+            if self.saved.get(w) == conn and self.owner(w) != conn:
+                self.parent[w] = "root"
+                self._set_top(w, True)
+        for w in mine:
+            self.destroy(w)
 
     @classmethod
-    def of(cls, prog, upto=None):
+    def of(cls, prog, upto=None, track=False):
         st = cls()
         for i, l in enumerate(prog.lines):
             if l.kind != "x11" or not l.fields:
@@ -121,11 +184,30 @@ class XState:
             if f[0] == "connect" and len(f) == 2 and f[1] not in st.conns:
                 st.conns.append(f[1])
             elif f[0] == "disconnect" and len(f) == 2 and f[1] in st.conns:
-                st.conns.remove(f[1])
+                if track:
+                    st.close(f[1])
+                else:
+                    st.conns.remove(f[1])
             elif f[0] == "create" and len(f) >= 8:
                 st.windows.append((f[2], f[1], f[3] == "root"))
+                st.parent[f[2]] = f[3]
+                if "or" in f[8:]:
+                    st.ovr.add(f[2])
+                if "io" in f[8:]:
+                    st.io.add(f[2])
+            elif track and f[0] == "reparent" and len(f) >= 5:
+                st.parent[f[1]] = f[2]
+                st._set_top(f[1], f[2] == "root")
+                by = [x[3:] for x in f[5:] if x.startswith("by=")]
+                if by and "save" in f[5:]:
+                    st.saved[f[1]] = by[0]
+            elif f[0] == "attr" and len(f) == 3 and f[2] in ("or=0", "or=1"):
+                (st.ovr.add if f[2] == "or=1" else st.ovr.discard)(f[1])
             elif f[0] == "destroy" and len(f) == 2:
-                st.destroyed.add(f[1])
+                if track:
+                    st.destroy(f[1])
+                else:
+                    st.destroyed.add(f[1])
             elif f[0] == "killserver":
                 # the X server is gone (the client frees every connection
                 # and forgets the windows); a new one takes new clients
@@ -135,7 +217,9 @@ class XState:
                 # the client that created the window is gone, with its
                 # windows
                 v = st.owner(f[2])
-                if v in st.conns:
+                if v in st.conns and track:
+                    st.close(v)
+                elif v in st.conns:
                     st.conns.remove(v)
                     st.destroyed.update(w for w, c, _t in st.windows if c == v)
         return st
@@ -165,10 +249,12 @@ def X(*fields):
 
 
 class X11Gen:
-    def __init__(self, weight=6, input=False, kill=False):
+    def __init__(self, weight=6, input=False, kill=False, structure=False):
         self.weight = weight
         self.input = input
         self.kill = kill
+        self.structure = structure
+        self._wait_ok = True     # structure: the program may wait more
 
     # ---- properties -------------------------------------------------------
 
@@ -353,6 +439,11 @@ class X11Gen:
         out.append(X("create", conn, name, parent, _pos(rng) if kind == "popup" else 0,
                      _pos(rng) if kind == "popup" else 0, _size(rng), _size(rng), *flags))
         st.windows.append((name, conn, parent == "root"))
+        if kind == "popup":
+            st.ovr.add(name)
+        elif kind == "io":
+            st.io.add(name)
+        st.parent[name] = parent
         if kind == "dialog":
             out.append(X("prop", name, "_NET_WM_WINDOW_TYPE", "ATOM", 32,
                          "a:_NET_WM_WINDOW_TYPE_DIALOG"))
@@ -498,7 +589,386 @@ class X11Gen:
             out += self.window_snippet(rng, st)
         return out
 
+    # ---- window structure (structure=True) --------------------------------
+
+    def _settle(self, rng, conn, ms=50):
+        """Let the compositor act on what came before (its view mapped or
+        unmapped): a wait, while the program has time for it, and a round
+        trip."""
+        out = []
+        if self._wait_ok and rng.random() < 0.7:
+            out.append(Line("wait", [str(ms)]))
+        out.append(X("sync", conn))
+        return out
+
+    def _conn(self, st, out, name):
+        if name not in st.conns:
+            out.append(X("connect", name))
+            st.conns.append(name)
+        return name
+
+    def _managed(self, st, conn=None):
+        """Live toplevels that are not override-redirect (of conn)."""
+        return [w for w in st.live(toplevel=True) if w not in st.ovr and
+                w not in st.io and (conn is None or st.owner(w) == conn)]
+
+    def _new_top(self, rng, st, out, conn, w, h, title=None, mapped=True, wtype=None):
+        """A new managed toplevel of conn: create, a title, map, sync."""
+        name = st.new_name()
+        st.taken.add(name)
+        out.append(X("create", conn, name, "root", 0, 0, w, h))
+        st.windows.append((name, conn, True))
+        st.parent[name] = "root"
+        if title:
+            out.append(X("prop", name, "_NET_WM_NAME", "UTF8_STRING", 8, sval(title)))
+        if wtype:
+            out.append(X("prop", name, "_NET_WM_WINDOW_TYPE", "ATOM", 32,
+                         "a:_NET_WM_WINDOW_TYPE_" + wtype))
+        if mapped:
+            out += [X("map", name), X("sync", conn)]
+        return name
+
+    def _pick_top(self, rng, st, out, conn=None, mapped=True):
+        """A managed toplevel (of conn): an existing one or a new one."""
+        tops = self._managed(st, conn)
+        if tops and rng.random() < 0.6:
+            return rng.choice(tops)
+        if conn is None:
+            conn = self._conn(st, out, st.conns[0] if st.conns else CONNS[0])
+        return self._new_top(rng, st, out, conn, rng.choice([300, 400, 640]),
+                             rng.choice([200, 300, 480]), mapped=mapped)
+
+    def size_hints(self, rng):
+        """WM_NORMAL_HINTS words of a real client and the (min, max, base,
+        inc) they say: a terminal (base + cells), a fixed-size dialog, a
+        window with a minimum, or a video player keeping its aspect."""
+        kind = rng.choice(["term", "term", "fixed", "min", "min", "aspect"])
+        base, inc, mx = (0, 0), (1, 1), None
+        flags = 16 | 8                                  # PMinSize, PSize
+        if kind == "term":
+            base = rng.choice([(4, 4), (2, 19), (22, 22)])
+            inc = rng.choice([(6, 13), (8, 16), (10, 20), (7, 15)])
+            mn = (base[0] + inc[0], base[1] + inc[1])
+            flags |= 64 | 256                           # PResizeInc, PBaseSize
+        elif kind == "fixed":
+            mn = mx = (rng.choice([300, 400, 450]), rng.choice([150, 200, 320]))
+            flags |= 32
+        else:
+            mn = (rng.choice([100, 200, 320, 640]), rng.choice([50, 100, 240, 480]))
+            if rng.random() < 0.4:
+                mx = (rng.choice([800, 1280, 1920]), rng.choice([600, 800, 1080]))
+                flags |= 32
+        asp = (0, 0, 0, 0)
+        if kind == "aspect":
+            asp = rng.choice([(16, 9, 16, 9), (4, 3, 16, 9), (1, 1, 1, 1)])
+            flags |= 128
+        if rng.random() < 0.2:
+            flags |= rng.choice([1, 2, 4, 512])         # US/P position, gravity
+        m = mx or (0, 0)
+        words = [flags, 0, 0, 640, 480, mn[0], mn[1], m[0], m[1], inc[0], inc[1],
+                 *asp, base[0], base[1], rng.choice([1, 1, 5, 10])]
+        return words, mn, mx, base, inc
+
+    def _hint_sizes(self, rng, mn, mx, base, inc):
+        """Sizes a client asks for under these hints: in bounds, cells of a
+        terminal, under the minimum, over the maximum."""
+        r = rng.random()
+        if r < 0.3 and inc != (1, 1):
+            return (base[0] + inc[0] * rng.choice([80, 100, 132]),
+                    base[1] + inc[1] * rng.choice([24, 25, 50]))
+        if r < 0.5:
+            return (max(1, mn[0] - rng.choice([1, 50, mn[0] - 1])),
+                    max(1, mn[1] - rng.choice([1, 20, mn[1] - 1])))
+        if r < 0.65 and mx:
+            return mx[0] + rng.choice([1, 100]), mx[1] + rng.choice([1, 100])
+        hi = mx or (1920, 1080)
+        return (rng.randint(mn[0], max(mn[0], hi[0])),
+                rng.randint(mn[1], max(mn[1], hi[1])))
+
+    def hints_snippet(self, rng, st):
+        """Size hints, then ConfigureRequests in and out of them (the hints
+        set before map, or changed while mapped as a terminal does on a
+        font change)."""
+        out = []
+        words, mn, mx, base, inc = self.size_hints(rng)
+        premap = rng.random() < 0.5
+        if premap:
+            conn = self._conn(st, out, st.conns[0] if st.conns else CONNS[0])
+            w = self._new_top(rng, st, out, conn, 640, 480, mapped=False)
+        else:
+            w = self._pick_top(rng, st, out)
+        out.append(X("prop", w, "WM_NORMAL_HINTS", "WM_SIZE_HINTS", 32, *words))
+        conn = st.owner(w)
+        if premap:
+            sz = self._hint_sizes(rng, mn, mx, base, inc)
+            out += [X("configure", w, "w=%d" % sz[0], "h=%d" % sz[1]), X("map", w)]
+            out += self._settle(rng, conn)
+        for _ in range(rng.randint(1, 4)):
+            sz = self._hint_sizes(rng, mn, mx, base, inc)
+            f = ["w=%d" % sz[0], "h=%d" % sz[1]]
+            if rng.random() < 0.3:
+                f = ["x=%d" % _pos(rng), "y=%d" % _pos(rng)] + f
+            out.append(X("configure", w, *f))
+            if rng.random() < 0.4:
+                out.append(X("sync", conn))
+        if rng.random() < 0.3:
+            out.append(X("getgeom", w))
+        out.append(X("sync", conn))
+        return out
+
+    def storm_snippet(self, rng, st):
+        """Many ConfigureRequests in a row, without waiting for the WM: a
+        window animating its size or position (games, Wine, a toolkit
+        settling its layout), mixed with unmap and map, from before the
+        first map or while mapped."""
+        out = []
+        premap = rng.random() < 0.35
+        if premap:
+            conn = self._conn(st, out, st.conns[0] if st.conns else CONNS[0])
+            w = self._new_top(rng, st, out, conn, 640, 480, mapped=False)
+        else:
+            w = self._pick_top(rng, st, out)
+            conn = st.owner(w)
+        x, y = rng.choice([(0, 0), (100, 100), (300, 200)])
+        ww, hh = rng.choice([(640, 480), (400, 300), (800, 600)])
+        dx, dy = rng.choice([(0, 0), (10, 10), (-5, 3), (40, 0)])
+        dw, dh = rng.choice([(0, 0), (16, 9), (-10, -10), (100, 60)])
+        mapped = not premap
+        for i in range(rng.randint(3, 10)):
+            x, y = x + dx, y + dy
+            ww, hh = max(1, ww + dw), max(1, hh + dh)
+            f = []
+            if dx or dy or rng.random() < 0.3:
+                f += ["x=%d" % x, "y=%d" % y]
+            if dw or dh or not f:
+                f += ["w=%d" % ww, "h=%d" % hh]
+            if rng.random() < 0.1:
+                f.append("bw=%d" % rng.choice([0, 1, 2]))
+            if rng.random() < 0.08:
+                f.append("stack=" + rng.choice(["above", "below"]))
+            out.append(X("configure", w, *f))
+            r = rng.random()
+            if r < 0.15 or (premap and i == 1):
+                out.append(X("unmap" if mapped else "map", w))
+                mapped = not mapped
+            elif r < 0.2:
+                out.append(X("sync", conn))
+        if not mapped and rng.random() < 0.7:
+            out.append(X("map", w))
+        out += self._settle(rng, conn)
+        if rng.random() < 0.3:
+            out.append(X("getgeom", w))
+        return out
+
+    def orflip_snippet(self, rng, st):
+        """override-redirect changed on a window (ChangeWindowAttributes),
+        as toolkits reuse a window as a popup or back: the WM learns of it
+        only from the next map, configure or reparent, so one follows."""
+        out = []
+        ors = [w for w in st.live(toplevel=True) if w in st.ovr and w not in st.io]
+        if ors and rng.random() < 0.35:
+            w = rng.choice(ors)
+        else:
+            w = self._pick_top(rng, st, out)
+            out += self._settle(rng, st.owner(w))
+        conn = st.owner(w)
+        for _ in range(rng.choice([1, 1, 1, 2, 3])):
+            v = "or=0" if w in st.ovr else "or=1"
+            r = rng.random()
+            if r < 0.6:
+                # the usual way: unmapped while it changes
+                out += [X("unmap", w), X("attr", w, v)]
+                if rng.random() < 0.5:
+                    out.append(X("configure", w, "x=%d" % _pos(rng), "y=%d" % _pos(rng),
+                                 "w=%d" % rng.choice([150, 200, 640]),
+                                 "h=%d" % rng.choice([100, 300, 480])))
+                out.append(X("map", w))
+            elif r < 0.85:
+                # while mapped: the next ConfigureNotify carries it
+                out += [X("attr", w, v), X("configure", w, "x=%d" % _pos(rng),
+                                           "y=%d" % _pos(rng))]
+                if rng.random() < 0.5:
+                    out += [X("unmap", w), X("map", w)]
+            else:
+                out += [X("attr", w, v), X("unmap", w), X("map", w)]
+            (st.ovr.add if v == "or=1" else st.ovr.discard)(w)
+            out += self._settle(rng, conn)
+        return out
+
+    def adopt_snippet(self, rng, st):
+        """A client's managed window adopted into another client's window
+        (tabbed, a Qt window container, an XEmbed embedder), which adds it
+        to its save-set; then released to the root, or the embedder goes
+        away with it inside."""
+        out = []
+        a = self._conn(st, out, CONNS[0])
+        b = self._conn(st, out, CONNS[1])
+        if rng.random() < 0.5:
+            a, b = b, a
+        e = self._pick_top(rng, st, out, conn=a)
+        c = self._pick_top(rng, st, out, conn=b) if rng.random() < 0.8 else None
+        if c is None:
+            # an override-redirect popup (old Java and Wine reparent those)
+            c = st.new_name()
+            st.taken.add(c)
+            out += [X("create", b, c, "root", _pos(rng), _pos(rng), 200, 150, "or"),
+                    X("map", c), X("sync", b)]
+            st.windows.append((c, b, True))
+            st.parent[c] = "root"
+            st.ovr.add(c)
+        out += self._settle(rng, b, 100)
+        save = rng.random() < 0.7
+        # a sync on the embedder's connection: b's next requests come
+        # after the reparent (requests of two clients are not ordered)
+        out += [X("reparent", c, e, 0, rng.choice([0, 20]), "by=" + a,
+                  *(["save"] if save else [])), X("sync", a)]
+        if rng.random() < 0.6:
+            out.append(X("configure", c, "w=%d" % rng.choice([300, 640]),
+                         "h=%d" % rng.choice([200, 460])))
+        if rng.random() < 0.3:
+            out.append(X("prop", c, "_XEMBED_INFO", "_XEMBED_INFO", 32, 0, 1))
+        out.append(X("sync", a))
+        out += self._settle(rng, b)
+        r = rng.random()
+        if r < 0.35:
+            # released (tabbed's detach, the embedder quitting cleanly)
+            out += [X("reparent", c, "root", _pos(rng), _pos(rng), "by=" + a), X("sync", a)]
+            if rng.random() < 0.5:
+                out.append(X("map", c))
+            out += self._settle(rng, b)
+        elif r < 0.65:
+            # the embedder dies: with a save-set, c goes back to the root
+            # and is mapped
+            if self.kill and rng.random() < 0.5:
+                out.append(X("killclient", b, e))
+            out.append(X("disconnect", a))
+            st.conns.remove(a)
+            st.destroyed.update(w for w, cc, _t in st.windows if cc == a)
+            if not save:
+                st.destroyed.add(c)
+            out += self._settle(rng, b, 100)
+        elif r < 0.8:
+            # the embedder's window goes, c with it (a save-set is only
+            # for a closing connection)
+            out += [X("destroy", e), X("sync", a)]
+            st.destroyed.update((e, c))
+            out += self._settle(rng, b)
+        elif r < 0.9:
+            out += [X(rng.choice(["unmap", "destroy"]), c), X("sync", b)]
+        return out
+
+    def into_snippet(self, rng, st):
+        """A client creating its window inside another client's window
+        (xterm -into, st -w, mpv --wid), then resized with it, detached to
+        the root, or gone with the embedder."""
+        out = []
+        a = self._conn(st, out, CONNS[0])
+        b = self._conn(st, out, CONNS[1])
+        if rng.random() < 0.5:
+            a, b = b, a
+        e = self._pick_top(rng, st, out, conn=a)
+        out += self._settle(rng, a)
+        c = st.new_name()
+        st.taken.add(c)
+        out.append(X("create", b, c, e, 0, 0, rng.choice([300, 640]), rng.choice([200, 480])))
+        st.windows.append((c, b, False))
+        st.parent[c] = e
+        if rng.random() < 0.5:
+            out.append(X("prop", c, "_XEMBED_INFO", "_XEMBED_INFO", 32, 0, 1))
+        if rng.random() < 0.4:
+            out.append(X("prop", c, "WM_NAME", "STRING", 8, sval("embedded")))
+        out += [X("map", c), X("sync", b)]
+        r = rng.random()
+        if r < 0.35:
+            ww, hh = rng.choice([(800, 600), (320, 240), (1, 1)])
+            out += [X("configure", e, "w=%d" % ww, "h=%d" % hh),
+                    X("configure", c, "w=%d" % ww, "h=%d" % hh), X("sync", a)]
+        elif r < 0.6:
+            # detached: now a child of the root, mapped, so the WM gets a
+            # MapRequest for it
+            out += [X("reparent", c, "root", _pos(rng), _pos(rng)), X("sync", b)]
+        elif r < 0.8:
+            out += [X("disconnect", a)] if rng.random() < 0.5 else [X("destroy", e)]
+            if out[-1].fields[0] == "disconnect":
+                st.conns.remove(a)
+                st.destroyed.update(w for w, cc, _t in st.windows if cc == a)
+            st.destroyed.update((e, c))
+            out.append(X("sync", b))
+        out += self._settle(rng, b)
+        return out
+
+    def tray_snippet(self, rng, st):
+        """An XEmbed system tray (a client owning _NET_SYSTEM_TRAY_S0) and a
+        tray icon of another client docking in it, then the icon
+        withdrawn, gone, or the tray dying with the icon in its save-set
+        (the icon is back on the root, mapped: a 22x22 window to manage)."""
+        out = []
+        a = self._conn(st, out, CONNS[0])
+        b = self._conn(st, out, CONNS[1])
+        if rng.random() < 0.5:
+            a, b = b, a
+        t = self._new_top(rng, st, out, a, rng.choice([200, 400]), rng.choice([22, 24, 32]),
+                          title="tray", wtype=rng.choice(["DOCK", "DOCK", "NORMAL"]),
+                          mapped=False)
+        if rng.random() < 0.5:
+            out.append(X("prop", t, "_NET_SYSTEM_TRAY_ORIENTATION", "CARDINAL", 32, 0))
+        out += [X("map", t), X("sync", a),
+                X("selown", a, "_NET_SYSTEM_TRAY_S0", t),
+                X("msg", a, "root", "MANAGER", "to=root", "mask=notify",
+                  0, "a:_NET_SYSTEM_TRAY_S0", "w:" + t, 0, 0)]
+        i = st.new_name()
+        st.taken.add(i)
+        sz = rng.choice([16, 22, 22, 24, 48])
+        out += [X("create", b, i, "root", 0, 0, sz, sz),
+                X("prop", i, "_XEMBED_INFO", "_XEMBED_INFO", 32, 0, rng.choice([1, 1, 0])),
+                X("prop", i, "WM_CLASS", "STRING", 8, sval("applet\x00Applet\x00")),
+                X("msg", b, t, "_NET_SYSTEM_TRAY_OPCODE", "to=" + t, "mask=none",
+                  0, 0, "w:" + i, 0, 0),
+                X("sync", b)]
+        st.windows.append((i, b, True))
+        st.parent[i] = "root"
+        out += [X("reparent", i, t, rng.choice([0, 22]), 0, "by=" + a, "save"),
+                X("msg", a, i, "_XEMBED", "to=" + i, "mask=none", 0, 0, 0, "w:" + t, 0),
+                X("sync", a), X("map", i)]
+        out += self._settle(rng, b, 100)
+        r = rng.random()
+        if r < 0.4:
+            # the tray dies (crashes: xkill, or its connection closes)
+            if self.kill and rng.random() < 0.5:
+                out.append(X("killclient", b, t))
+            out.append(X("disconnect", a))
+            st.conns.remove(a)
+            st.destroyed.update(w for w, cc, _t in st.windows if cc == a)
+            out += self._settle(rng, b, 100)
+            if rng.random() < 0.5:
+                out.append(X("getprop", i, "WM_STATE"))
+        elif r < 0.55:
+            # the icon asks to be hidden: the tray unmaps it
+            out += [X("prop", i, "_XEMBED_INFO", "_XEMBED_INFO", 32, 0, 0),
+                    X("unmap", i), X("sync", b)]
+        elif r < 0.7:
+            out += [X("destroy", i), X("sync", b)]
+            st.destroyed.add(i)
+        elif r < 0.8:
+            # the icon's program exits
+            out.append(X("disconnect", b))
+            st.conns.remove(b)
+            st.destroyed.update(w for w, cc, _t in st.windows if cc == b)
+            out += self._settle(rng, a)
+        elif r < 0.9:
+            # the tray gives up the selection (another tray replaces it)
+            out += [X("selown", a, "_NET_SYSTEM_TRAY_S0", "none"), X("sync", a)]
+        return out
+
+    def struct_snippet(self, rng, st):
+        kind = rng.choice(["hints", "hints", "storm", "storm", "orflip", "orflip",
+                           "adopt", "adopt", "into", "tray", "tray"])
+        return getattr(self, kind + "_snippet")(rng, st)
+
     # ---- program mutation -------------------------------------------------
+
+    def _state(self, prog, upto):
+        return XState.of(prog, upto=upto, track=self.structure)
 
     def _insert_point(self, rng, prog, after=None):
         idxs = [i for i, l in enumerate(prog.lines) if l.is_op]
@@ -516,21 +986,30 @@ class X11Gen:
                 < MAX_KILLS:
             # after the X lines, so that their windows are up
             at = self._insert_point(rng, prog, after=xl[-1] if xl else None)
-            prog.lines[at:at] = self.kill_snippet(rng, XState.of(prog, upto=at))
+            prog.lines[at:at] = self.kill_snippet(rng, self._state(prog, upto=at))
             return
         if self.kill and rng.random() < KILLCLIENT_P and \
                 sum(1 for i in xl if prog.lines[i].fields[:1] == ["killclient"]) \
                 < MAX_KILLCLIENTS:
             at = self._insert_point(rng, prog, after=xl[-1] if xl else None)
-            st = XState.of(prog, upto=at)
+            st = self._state(prog, upto=at)
             if len(st.windows) < MAX_WINDOWS:
                 prog.lines[at:at] = self.killclient_snippet(rng, st)
+                return
+        if self.structure and rng.random() < STRUCT_P:
+            at = self._insert_point(rng, prog, after=xl[-1] if xl and rng.random() < 0.7
+                                    else None)
+            st = self._state(prog, upto=at)
+            if len(st.windows) + 3 <= MAX_WINDOWS:
+                self._wait_ok = sum(int(l.fields[0]) for l in prog.lines if l.kind == "wait"
+                                    and l.fields and l.fields[0].isdigit()) < STRUCT_WAIT_MS
+                prog.lines[at:at] = self.struct_snippet(rng, st)
                 return
         r = rng.random()
         if not xl or r < 0.3:
             # a new window somewhere after the last X line (or anywhere)
             at = self._insert_point(rng, prog, after=xl[-1] if xl and rng.random() < 0.7 else None)
-            st = XState.of(prog, upto=at)
+            st = self._state(prog, upto=at)
             if len(st.windows) >= MAX_WINDOWS:
                 return
             prog.lines[at:at] = self.window_snippet(rng, st)
@@ -538,7 +1017,7 @@ class X11Gen:
         if r < 0.8:
             # behaviour on existing windows, after they exist
             at = self._insert_point(rng, prog, after=rng.choice(xl))
-            st = XState.of(prog, upto=at)
+            st = self._state(prog, upto=at)
             prog.lines[at:at] = self.single(rng, st)
             return
         if r < 0.92:
@@ -546,7 +1025,7 @@ class X11Gen:
             return
         # a sync after a random X line
         i = rng.choice(xl)
-        st = XState.of(prog, upto=i + 1)
+        st = self._state(prog, upto=i + 1)
         if st.conns:
             prog.lines.insert(i + 1, X("sync", rng.choice(st.conns)))
 
@@ -555,7 +1034,7 @@ class X11Gen:
         same window, or change one numeric value in it."""
         l = prog.lines[i]
         f = l.fields
-        st = XState.of(prog, upto=i)
+        st = self._state(prog, upto=i)
         if f and f[0] == "prop" and len(f) >= 2:
             prog.lines[i] = self.prop_line(rng, f[1], st)
         elif f and f[0] == "msg" and len(f) >= 3 and f[1] in CONNS + ["x2", "x3"]:
@@ -564,6 +1043,12 @@ class X11Gen:
             prog.lines[i] = self.configure_line(rng, f[1], st)
         elif f and f[0] == "killserver" and len(f) == 2:
             l.set_field(1, "segv" if f[1] == "kill" else "kill")
+        elif f and f[0] == "attr" and len(f) == 3:
+            l.set_field(2, "or=0" if f[2] == "or=1" else "or=1")
+        elif self.structure and f and f[0] == "reparent" and len(f) >= 5 and \
+                rng.random() < 0.5:
+            # the other parent: root or another window
+            l.set_field(2, rng.choice(["root"] + [w for w in st.live() if w != f[1]]))
         elif self.input and f and f[0] == "warp" and len(f) == 5:
             l.set_field(rng.choice([3, 4]), str(rng.choice(WARP + POS)))
         elif f and f[0] == "create" and len(f) >= 8:
