@@ -11,11 +11,13 @@
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
 #include <wayland-client-core.h>
 #include <xkbcommon/xkbcommon.h>
+#include <dirent.h>
 #include "target.h"
 #include "wlfz.h"
 #include "x11.h"
@@ -100,6 +102,37 @@ struct client {
 struct xfer {
 	int fd;
 	int left, off;
+	bool hold;              /* h:pipe_w_slow: not read until `drain` */
+	int rp;                 /* xfercheck: its ctx.rp, or -1 */
+};
+
+/* `xfercheck`: what each receive pipe's reader got, for the checks at
+ * the end of the program (xfer_check_live, xfer_check_post). An X11
+ * owner's text starts with a header (x11.c, X11_SEL_HDR) naming the
+ * owner and the size it sends. */
+#define XFER_HDR 32
+#define MAX_XFER_INO 128
+/* readers drain and owners answer for at least XFER_SETTLE_MS, longer
+ * (at most XFER_LIVE_MS) while a reader's owner went away less than
+ * XFER_NOEOF_MS ago; then a reader without EOF that long after its
+ * owner went away is a finding. After the clients are gone, the
+ * compositor has XFER_POST_MS to close the transfers' pipes and destroy
+ * their X windows. A program that ran past XFER_LATE_MS is not checked
+ * (the client must finish well before the engine's timeout). */
+#define XFER_SETTLE_MS 300
+#define XFER_NOEOF_MS 1000
+#define XFER_LIVE_MS 1500
+#define XFER_POST_MS 1000
+#define XFER_LATE_MS 3500
+struct rpipe {
+	ino_t ino;
+	uint64_t got;
+	bool eof;
+	char hdr[XFER_HDR + 1];
+	int hdrn;
+	int owner;              /* from the header, or -1 */
+	uint32_t want;
+	bool intact;            /* its owner, as it was at EOF (x11_xfer_owner) */
 };
 
 struct htent { char *key; struct obj *o; };
@@ -124,6 +157,17 @@ struct ctx {
 	struct xfer xfer[MAX_XFER_FDS];
 	int nxfer;
 	uint64_t data_sent, data_received;
+	/* xfercheck */
+	bool xcheck, fd_receive, xfer_full;
+	struct rpipe rp[MAX_XFER_FDS];
+	int nrp;
+	ino_t ino[MAX_XFER_INO];        /* the transfers' pipes (rp, send fds) */
+	int nino;
+	ino_t wino[MAX_XFER_INO];       /* send fds: pipes the program writes */
+	int nwino;
+	pid_t comp_pid;
+	const char *xfer_skip;
+	int n_short, n_noeof, n_fd_held, n_fd_held_send, xwin_base, xwin_end;
 	/* the newest h:listen_sock's address, for connect cN sec */
 	struct sockaddr_un sec_addr;
 	socklen_t sec_addrlen;
@@ -396,6 +440,7 @@ static struct obj *find_by_id(struct ctx *x, int ci, uint32_t id)
 
 static bool xfer_add(struct ctx *x, int fd, int left);
 static void xfer_pump(struct ctx *x);
+static void xfer_note_send(struct ctx *x, int fd);
 
 static int dispatcher(const void *data, void *target, uint32_t opcode,
 		      const struct wl_message *msg, union wl_argument *args);
@@ -608,18 +653,22 @@ static int dispatcher(const void *data, void *target, uint32_t opcode,
 	 * client writes BYTES into the fd (from xfer_pump, non-blocking) and
 	 * then closes it, as a real clipboard source does; else just closes */
 	int keep_h = -1;
-	if (c && c->sendsize > 0 && o && o->meta && mm && !strcmp(mm->name, "send") &&
+	bool is_send = o && o->meta && mm && !strcmp(mm->name, "send") &&
 	    (!strcmp(o->meta->name, "wl_data_source") ||
 	     !strcmp(o->meta->name, "zwp_primary_selection_source_v1") ||
 	     !strcmp(o->meta->name, "zwlr_data_control_source_v1") ||
 	     !strcmp(o->meta->name, "ext_data_control_source_v1")) &&
-	    msg->signature[strcspn(msg->signature, "h")] == 'h') {
+	    msg->signature[strcspn(msg->signature, "h")] == 'h';
+	if (is_send) {
 		int hi = 0;
 		for (const char *s = msg->signature; *s && *s != 'h'; s++)
 			if (!((*s >= '0' && *s <= '9') || *s == '?'))
 				hi++;
-		if (hi < MAX_ARGS && args[hi].h >= 0 && xfer_add(x, args[hi].h, c->sendsize))
-			keep_h = hi;
+		if (hi < MAX_ARGS && args[hi].h >= 0) {
+			xfer_note_send(x, args[hi].h);
+			if (c && c->sendsize > 0 && xfer_add(x, args[hi].h, c->sendsize))
+				keep_h = hi;
+		}
 	}
 
 	/* fds are ours to close; new_id proxies get our dispatcher */
@@ -946,8 +995,76 @@ static bool xfer_add(struct ctx *x, int fd, int left)
 	int fl = fcntl(fd, F_GETFL);
 	if (fl >= 0)
 		fcntl(fd, F_SETFL, fl | O_NONBLOCK);
-	x->xfer[x->nxfer++] = (struct xfer){.fd = fd, .left = left};
+	x->xfer[x->nxfer++] = (struct xfer){.fd = fd, .left = left, .rp = -1};
 	return true;
+}
+
+static void ino_add(ino_t *set, int *n, ino_t ino)
+{
+	for (int i = 0; i < *n; i++)
+		if (set[i] == ino)
+			return;
+	if (*n < MAX_XFER_INO)
+		set[(*n)++] = ino;
+}
+
+static bool ino_has(const ino_t *set, int n, ino_t ino)
+{
+	for (int i = 0; i < n; i++)
+		if (set[i] == ino)
+			return true;
+	return false;
+}
+
+/* xfercheck: a send fd of one of the program's sources */
+static void xfer_note_send(struct ctx *x, int fd)
+{
+	struct stat st;
+	if (!x->xcheck || fstat(fd, &st) < 0 || !S_ISFIFO(st.st_mode))
+		return;
+	if (x->nino >= MAX_XFER_INO || x->nwino >= MAX_XFER_INO)
+		x->xfer_full = true;
+	ino_add(x->ino, &x->nino, st.st_ino);
+	ino_add(x->wino, &x->nwino, st.st_ino);
+}
+
+/* xfercheck: follow the read end fd of a receive pipe; its index or -1 */
+static int rp_new(struct ctx *x, int fd)
+{
+	struct stat st;
+	if (x->nrp >= MAX_XFER_FDS || x->nino >= MAX_XFER_INO || fstat(fd, &st) < 0) {
+		x->xfer_full = true;
+		return -1;
+	}
+	x->rp[x->nrp] = (struct rpipe){.ino = st.st_ino, .owner = -1};
+	ino_add(x->ino, &x->nino, st.st_ino);
+	return x->nrp++;
+}
+
+static void rp_got(struct ctx *x, int i, const char *b, size_t n)
+{
+	struct rpipe *r = &x->rp[i];
+	r->got += n;
+	for (size_t k = 0; k < n && r->hdrn < XFER_HDR; k++)
+		r->hdr[r->hdrn++] = b[k];
+	if (r->hdrn == XFER_HDR && r->owner < 0 && r->hdr[XFER_HDR - 1] == '\n') {
+		int id;
+		unsigned want;
+		r->hdr[XFER_HDR] = '\0';
+		if (sscanf(r->hdr, "wlfz-xsel owner=%2d size=%7u", &id, &want) == 2 && id >= 0) {
+			r->owner = id;
+			r->want = want;
+		}
+	}
+}
+
+static void rp_eof(struct ctx *x, int i)
+{
+	struct rpipe *r = &x->rp[i];
+	int64_t gone;
+	r->eof = true;
+	if (r->owner >= 0 && !x11_xfer_owner(r->owner, &r->intact, &gone))
+		r->intact = false;
 }
 
 /* move data on every transfer fd without blocking: called before each
@@ -958,6 +1075,8 @@ static void xfer_pump(struct ctx *x)
 	for (int i = 0; i < x->nxfer; i++) {
 		struct xfer *f = &x->xfer[i];
 		bool done = false;
+		if (f->hold)
+			continue;
 		for (int round = 0; round < 16 && !done; round++) {
 			ssize_t n;
 			if (f->left > 0) {
@@ -977,10 +1096,15 @@ static void xfer_pump(struct ctx *x)
 					break;
 			} else {
 				n = read(f->fd, buf, sizeof buf);
-				if (n > 0)
+				if (n > 0) {
 					x->data_received += (uint64_t)n;
+					if (f->rp >= 0)
+						rp_got(x, f->rp, buf, (size_t)n);
+				}
 				done = n == 0 || (n < 0 && errno != EINTR && errno != EAGAIN &&
 						  errno != EWOULDBLOCK);
+				if (n == 0 && f->rp >= 0)
+					rp_eof(x, f->rp);
 				if (n < 0)
 					break;
 			}
@@ -1054,6 +1178,7 @@ static int make_fd(struct ctx *x, const struct arg *t, const char **why)
 		return open("/dev/null", O_RDWR | O_CLOEXEC);
 	case FD_PIPE_R:
 	case FD_PIPE_W:
+	case FD_PIPE_W_SLOW:
 		if (pipe2(p, O_CLOEXEC | O_NONBLOCK) < 0)
 			return -1;
 		if (t->fdk == FD_PIPE_R) {
@@ -1061,9 +1186,20 @@ static int make_fd(struct ctx *x, const struct arg *t, const char **why)
 			return p[0];
 		}
 		/* the write end goes to a data offer's receive (or the like):
-		 * read what arrives, as the receiving client would */
-		if (!xfer_add(x, p[0], -1))
-			keep_fd(x, p[0]);
+		 * read what arrives, as the receiving client would; a slow
+		 * reader (h:pipe_w_slow) only from `drain` on */
+		{
+			int xi = x->nxfer;
+			if (!xfer_add(x, p[0], -1)) {
+				keep_fd(x, p[0]);
+				if (x->xcheck)
+					x->xfer_full = true;
+			} else {
+				x->xfer[xi].hold = t->fdk == FD_PIPE_W_SLOW;
+				if (x->xcheck && x->fd_receive)
+					x->xfer[xi].rp = rp_new(x, p[0]);
+			}
+		}
 		return p[1];
 	case FD_LISTEN_SOCK: {
 		fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
@@ -1306,6 +1442,13 @@ static int op_connect(struct ctx *x, const struct op *op)
 	c->connected = true;
 	c->d = d;
 	c->fd = wl_display_get_fd(d);
+	if (x->xcheck && !x->comp_pid && !op->sec) {
+		/* xfercheck: whose fds to look at after the program */
+		struct ucred cr;
+		socklen_t cl = sizeof cr;
+		if (getsockopt(c->fd, SOL_SOCKET, SO_PEERCRED, &cr, &cl) == 0)
+			x->comp_pid = cr.pid;
+	}
 	c->gen = gen;
 	c->next_raw_id = RAW_ID_BASE;
 	char nm[32];
@@ -1662,7 +1805,9 @@ static int op_req(struct ctx *x, const struct op *op)
 		add_skip(x, "too_big");
 		return 1;
 	}
-	/* create fds last so skips above have no side effects */
+	/* create fds last so skips above have no side effects; xfercheck
+	 * follows the pipes given to a receive */
+	x->fd_receive = !strcmp(op->reqname, "receive");
 	for (int i = 0, j = 0; j < mm->nargs; j++) {
 		if (mm->args[j].type != 'h')
 			continue;
@@ -1682,7 +1827,20 @@ static int op_req(struct ctx *x, const struct op *op)
 							   newver, flags, wa);
 	for (int i = 0; i < nfd; i++)
 		close(wa[fdarg[i]].h);
+	x->fd_receive = false;
 	ev_consume(x, op);
+	if (x->xcheck && !strncmp(op->reqname, "set_", 4)) {
+		/* a Wayland selection: the WM takes it from the X11 owners */
+		const char *in = o->meta->name;
+		bool dc = !strcmp(in, "zwlr_data_control_device_v1") ||
+			  !strcmp(in, "ext_data_control_device_v1");
+		if ((dc || !strcmp(in, "wl_data_device")) && !strcmp(op->reqname, "set_selection"))
+			x11_xfer_displace("CLIPBOARD");
+		else if ((dc && !strcmp(op->reqname, "set_primary_selection")) ||
+			 (!strcmp(in, "zwp_primary_selection_device_v1") &&
+			  !strcmp(op->reqname, "set_selection")))
+			x11_xfer_displace("PRIMARY");
+	}
 	if (x->lock_obj) {
 		if (is_lock && !strcmp(op->reqname, "unlock_and_destroy"))
 			x->lock_obj = NULL;
@@ -2229,9 +2387,180 @@ static int op_wait(struct ctx *x, const struct op *op)
 	return past_deadline(x) ? 2 : 0;
 }
 
+/* drain: from now on, slow readers (h:pipe_w_slow) read like the others */
+static int op_drain(struct ctx *x)
+{
+	for (int i = 0; i < x->nxfer; i++)
+		x->xfer[i].hold = false;
+	xfer_pump(x);
+	return 0;
+}
+
+/* xfercheck, at the end of the program, before X11 hangs up: let every
+ * reader drain while the owners answer, then
+ *   short: a reader got EOF before all of an owner's text, while that
+ *          owner still owned the selection, answered in full and
+ *          nothing had happened to its connection or windows;
+ *   noeof: a reader has no EOF XFER_NOEOF_MS after the owner its data
+ *          came from went away while owning the selection; a reader
+ *          without data, after every owner went away and one of them,
+ *          owning the selection, left a window manager's request
+ *          unfinished (and the program doesn't write that pipe) */
+static int64_t rp_gone(struct ctx *x, int i)
+{
+	const struct rpipe *r = &x->rp[i];
+	bool intact;
+	int64_t gone;
+	if (r->owner >= 0)
+		return x11_xfer_owner(r->owner, &intact, &gone) ? gone : -1;
+	if (r->got || ino_has(x->wino, x->nwino, r->ino))
+		return -1;
+	return x11_xfer_all_gone();
+}
+
+static void xfer_check_live(struct ctx *x)
+{
+	for (int i = 0; i < x->nxfer; i++)
+		x->xfer[i].hold = false;
+	int64_t t0 = now_ms(), cap = t0 + XFER_LIVE_MS;
+	for (;;) {
+		xfer_pump(x);
+		x11_xfer_pump(cap);
+		xfer_pump(x);
+		int64_t end = t0 + XFER_SETTLE_MS;
+		bool open = false;
+		for (int i = 0; i < x->nrp; i++) {
+			if (x->rp[i].eof)
+				continue;
+			open = true;
+			int64_t g = rp_gone(x, i);
+			if (g >= 0 && g + XFER_NOEOF_MS + 20 > end)
+				end = g + XFER_NOEOF_MS + 20;
+		}
+		if (end > cap)
+			end = cap;
+		if (!open || now_ms() >= end)
+			break;
+		struct timespec ts = {0, 5 * 1000000};
+		nanosleep(&ts, NULL);
+	}
+	int64_t now = now_ms();
+	for (int i = 0; i < x->nrp; i++) {
+		const struct rpipe *r = &x->rp[i];
+		if (r->eof && r->owner >= 0 && r->got < r->want && r->intact) {
+			x->n_short++;
+			trace("    xfercheck: pipe %d got %llu of owner %d's %u bytes\n", i,
+			      (unsigned long long)r->got, r->owner, r->want);
+		}
+		int64_t g = r->eof || x->xfer_full ? -1 : rp_gone(x, i);
+		trace("    xfercheck: pipe %d: %llu bytes%s, owner %d (%u bytes), gone %lld ms ago\n",
+		      i, (unsigned long long)r->got, r->eof ? ", EOF" : "", r->owner, r->want,
+		      g >= 0 ? (long long)(now - g) : -1LL);
+		if (g >= 0 && now - g >= XFER_NOEOF_MS) {
+			x->n_noeof++;
+			trace("    xfercheck: pipe %d (%llu bytes) open %lld ms after its owner went\n",
+			      i, (unsigned long long)r->got, (long long)(now - g));
+		}
+	}
+}
+
+/* how many fds of the compositor are the program's transfer pipes, or -1 */
+static int comp_held(struct ctx *x)
+{
+	char path[64], ln[64];
+	snprintf(path, sizeof path, "/proc/%ld/fd", (long)x->comp_pid);
+	DIR *d = opendir(path);
+	if (!d)
+		return -1;
+	int n = 0;
+	x->n_fd_held_send = 0;
+	struct dirent *e;
+	while ((e = readdir(d))) {
+		char fp[320];
+		snprintf(fp, sizeof fp, "%s/%s", path, e->d_name);
+		ssize_t l = readlink(fp, ln, sizeof ln - 1);
+		unsigned long ino;
+		if (l <= 0)
+			continue;
+		ln[l] = '\0';
+		if (sscanf(ln, "pipe:[%lu]", &ino) == 1 && ino_has(x->ino, x->nino, (ino_t)ino)) {
+			n++;
+			x->n_fd_held_send += ino_has(x->wino, x->nwino, (ino_t)ino);
+		}
+	}
+	closedir(d);
+	return n;
+}
+
+/* xfercheck, once the program's clients (Wayland and X11) are gone:
+ *   fd_leak_recv, fd_leak_send: the compositor still has one of the
+ *              program's receive pipes, or of its sources' send pipes,
+ *              open after XFER_POST_MS;
+ *   xwin_leak: the X server has more transfer-sized windows (x11.c,
+ *              x11_xfer_windows) than at the program's first X11
+ *              connect, after XFER_POST_MS (not when the X server or
+ *              its WM was killed: another server, other windows) */
+static void xfer_check_post(struct ctx *x)
+{
+	int64_t end = now_ms() + XFER_POST_MS;
+	if (x11_xfer_orphaned()) {
+		x->xfer_skip = "orphaned";
+		trace("    xfercheck: an X11 owner lost the selection with a request unfinished\n");
+		return;
+	}
+	bool fd_wait = x->comp_pid > 0 && x->nino > 0;
+	int base = x11_xfer_base();
+	bool win_wait = base >= 0 && !x11_xfer_server_changed();
+	x->xwin_base = base >= 0 ? base : -1;
+	for (;;) {
+		if (fd_wait) {
+			x->n_fd_held = comp_held(x);
+			fd_wait = x->n_fd_held > 0;
+		}
+		if (win_wait) {
+			/* the last count the X server answered */
+			int n = x11_xfer_windows(now_ms() + 300);
+			if (n >= 0)
+				x->xwin_end = n;
+			win_wait = n < 0 || n > base;
+		}
+		if ((!fd_wait && !win_wait) || now_ms() >= end)
+			break;
+		struct timespec ts = {0, 25 * 1000000};
+		nanosleep(&ts, NULL);
+	}
+	if (x->n_fd_held > 0)
+		trace("    xfercheck: the compositor has %d transfer pipes open\n", x->n_fd_held);
+	if (win_wait && x->xwin_end > base)
+		trace("    xfercheck: %d transfer-sized X windows, %d before\n", x->xwin_end, base);
+}
+
+static void xfer_json(struct ctx *x, struct jbuf *b)
+{
+	jb_fmt(b, ", \"xfer\": {\"pipes\": %d, \"faults\": [", x->nrp);
+	bool first = true;
+#define XF(cond, name) do { if (cond) { jb_fmt(b, "%s\"%s\"", first ? "" : ", ", name); \
+		first = false; } } while (0)
+	bool xwin = x->xwin_base >= 0 && x->xwin_end > x->xwin_base && !x11_xfer_server_changed();
+	XF(x->n_short, "short");
+	XF(x->n_noeof, "noeof");
+	XF(x->n_fd_held > x->n_fd_held_send, "fd_leak_recv");
+	XF(x->n_fd_held_send > 0, "fd_leak_send");
+	XF(xwin, "xwin_leak");
+#undef XF
+	jb_fmt(b, "], \"short\": %d, \"noeof\": %d, \"fd_held\": %d, \"fd_held_send\": %d, "
+	       "\"xwin\": [%d, %d]", x->n_short, x->n_noeof, x->n_fd_held, x->n_fd_held_send,
+	       x->xwin_base, x->xwin_end);
+	if (x->xfer_skip) {
+		jb_raw(b, ", \"skipped\": ");
+		jb_cstr(b, x->xfer_skip);
+	}
+	jb_raw(b, "}");
+}
+
 static const char *op_names[] = {
 	"connect", "disconnect", "bind", "req", "rawreq", "raw", "roundtrip", "dispatch", "ctl", "wait",
-	"x11", "name", "sendsize",
+	"x11", "name", "sendsize", "drain", "xfercheck",
 };
 
 /* ---- program driver ---- */
@@ -2298,6 +2627,8 @@ static void write_result(struct ctx *x, const struct program *p, FILE *out)
 	if (x->data_sent || x->data_received)
 		jb_fmt(&b, ", \"data\": {\"sent\": %llu, \"received\": %llu}",
 		       (unsigned long long)x->data_sent, (unsigned long long)x->data_received);
+	if (x->xcheck)
+		xfer_json(x, &b);
 	if (x11_used()) {
 		static char xj[131072];
 		x11_result_json(xj, sizeof xj);
@@ -2357,6 +2688,13 @@ int run_program(const struct program *p, const struct run_opts *ro)
 	jb_init(&x->lockleak);
 	target_program_begin();
 	x11_program_begin();
+	for (int i = 0; i < p->nops; i++)
+		if (p->ops[i].kind == OP_XFERCHECK)
+			x->xcheck = true;
+	if (x->xcheck) {
+		x11_xfer_enable();
+		x->xwin_base = x->xwin_end = -1;
+	}
 	{
 		int nsync = 0;
 		for (int i = 0; i < p->nops; i++)
@@ -2408,6 +2746,8 @@ int run_program(const struct program *p, const struct run_opts *ro)
 		case OP_X11: r = op_x11(x, op); break;
 		case OP_NAME: r = op_name(x, op); break;
 		case OP_SENDSIZE: r = op_sendsize(x, op); break;
+		case OP_DRAIN: r = op_drain(x); break;
+		case OP_XFERCHECK: r = 0; break;
 		}
 		if (r != 1 && !x->connect_failed)
 			x->ops_executed++;
@@ -2446,12 +2786,28 @@ int run_program(const struct program *p, const struct run_opts *ro)
 	 * fresh connection still gets a sync reply, report timeout but exit 0 */
 	if (x->timed_out && compositor_alive(x, 1000, false) == 1)
 		x->responsive = true;
-	/* X connections: a bounded final sync, then hang up */
+	/* xfercheck: readers drain while the X11 owners still answer; the
+	 * watchdog gets the checks' time on top */
 	x11_set_op(p->nops);
+	bool xcheck = x->xcheck;
+	if (xcheck && (x->timed_out || x->connect_failed)) {
+		x->xfer_skip = "timeout";
+		xcheck = false;
+	} else if (xcheck && now_ms() - x->start > XFER_LATE_MS) {
+		x->xfer_skip = "late";
+		xcheck = false;
+	}
+	if (xcheck) {
+		alarm((XFER_LIVE_MS + XFER_POST_MS) / 1000 + 3);
+		xfer_check_live(x);
+	}
+	/* X connections: a bounded final sync, then hang up */
 	x11_program_end(now_ms() + (x->timed_out ? 100 : 500));
 	xfer_close_all(x);
 	for (int ci = 0; ci < MAX_CLIENTS; ci++)
 		teardown_client(x, ci);
+	if (xcheck)
+		xfer_check_post(x);
 	alarm(0);
 	write_result(x, p, ro->result);
 

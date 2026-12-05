@@ -1,0 +1,73 @@
+# wlfz v1
+# xfer: an X client reads a 200000-byte Wayland CLIPBOARD selection (INCR)
+# from a child window, as toolkits with a hidden selection window do: the
+# transfer goes to its end, and the bridge closes the source's pipe
+# xfer-buggy: fd_leak_send
+xfercheck
+ctl "synth add kbd"
+connect c1
+sendsize c1 200000
+bind c1 seat wl_seat 9
+bind c1 ddm wl_data_device_manager 3
+bind c1 psm zwp_primary_selection_device_manager_v1 1
+roundtrip c1
+req seat.get_keyboard new:kbd
+req ddm.get_data_device new:dd o:seat
+req psm.get_device new:pd o:seat
+bind c1 comp wl_compositor 6
+bind c1 shm wl_shm 1
+bind c1 wm xdg_wm_base 5
+req comp.create_surface new:selw
+req wm.get_xdg_surface new:selw_xs o:selw
+req selw_xs.get_toplevel new:selw_tl
+req selw.commit
+roundtrip c1
+req selw_xs.ack_configure u:$ev!:selw_xs.configure.0
+req shm.create_pool new:pool h:shm:16777216:80 i:16777216
+req pool.create_buffer new:selw_b0 i:0 i:200 i:150 i:10240 u:1
+req selw.attach o:selw_b0 i:0 i:0
+req selw.damage_buffer i:0 i:0 i:200 i:150
+req selw.commit
+roundtrip c1
+roundtrip c1
+req ddm.create_data_source new:src
+req src.offer s:"text/plain;charset=utf-8"
+req dd.set_selection o:src u:$ev:kbd.enter.0
+req psm.create_source new:psrc
+req psrc.offer s:"text/plain;charset=utf-8"
+req pd.set_selection o:psrc u:$ev:kbd.enter.0
+roundtrip c1
+x11 connect x0
+x11 create x0 xw root 0 0 640 480
+x11 map xw
+x11 sync x0
+x11 focus xw
+x11 sync x0
+x11 create x0 ch xw 5 5 20 20
+x11 map ch
+x11 sync x0
+x11 convsel ch CLIPBOARD UTF8_STRING P1
+x11 sync x0
+roundtrip c1
+x11 sync x0
+x11 getprop ch P1
+x11 delprop ch P1
+x11 sync x0
+roundtrip c1
+x11 sync x0
+x11 getprop ch P1
+x11 delprop ch P1
+x11 sync x0
+roundtrip c1
+x11 sync x0
+x11 getprop ch P1
+x11 delprop ch P1
+x11 sync x0
+roundtrip c1
+x11 sync x0
+x11 getprop ch P1
+x11 delprop ch P1
+x11 sync x0
+roundtrip c1
+x11 sync x0
+x11 getprop ch P1

@@ -125,14 +125,14 @@ def lint(path):
                         if names[ref][2] and c and names[ref][2] != c:
                             errs.append((ln, f"cross-client ref {ref}"))
                 elif p == "h":
-                    if not re.match(r"h:(shm:\d+(:[0-9a-fA-F]{2})?|shm_ro:\d+|keymap|devnull|pipe_r|pipe_w|closed)$", a):
+                    if not re.match(r"h:(shm:\d+(:[0-9a-fA-F]{2})?|shm_ro:\d+|keymap|devnull|pipe_r|pipe_w|pipe_w_slow|closed)$", a):
                         errs.append((ln, f"bad handle {a}"))
             if r["type"] == "destructor":
                 names[obj] = (iface, ver, c, True)
         elif op in ("roundtrip", "dispatch"):
             if t[1] not in clients:
                 errs.append((ln, f"{op} on unconnected {t[1]}"))
-        elif op in ("ctl", "wait", "raw"):
+        elif op in ("ctl", "wait", "raw", "drain", "xfercheck"):
             pass
         else:
             errs.append((ln, f"unknown op {op}"))

@@ -94,7 +94,7 @@ def repro(spec, programs, settle_timeout=2.0,
     inst.collect_exit = exit_report
     names = getattr(targets.load(spec.target), "state_check_names", None) \
         if state_checks else None
-    lock_on = bool(state_checks) and (names is None or "lock_leak" in names(state_checks))
+    client_checks = (None if names is None else names(state_checks)) if state_checks else None
 
     def check(phase):
         v = checkpoint.violations(inst, phase, state_checks)
@@ -120,10 +120,8 @@ def repro(spec, programs, settle_timeout=2.0,
                 inst.program_done([prog])
             entry["settle"] = inst.settle(timeout=settle_timeout)
             res = entry.get("result")
-            leaks = sorted({"lock:leak(%s)" % e
-                            for r in (res if isinstance(res, list) else [res]) if isinstance(r, dict)
-                            for e in (r.get("lock_leaks") or [])})
-            if state_checks and leaks and lock_on:
+            leaks = checkpoint.client_violations(res, client_checks) if state_checks else []
+            if state_checks and leaks:
                 out["state"].append({"program_index": len(out["client"]), "phase": "client",
                                      "violations": leaks})
             if state_checks and entry["settle"] == "ok" and inst.status() is None:

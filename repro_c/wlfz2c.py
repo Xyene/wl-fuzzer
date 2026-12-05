@@ -244,6 +244,9 @@ def parse_arg(tok):
         if v in simple:
             a.fdk = v
             return a
+        if v == "pipe_w_slow":      # the runtime never reads a pipe_w either
+            a.fdk = "pipe_w"
+            return a
         ro = v.startswith("shm_ro:")
         if ro or v.startswith("shm:"):
             a.fdk = "shm_ro" if ro else "shm"
@@ -341,6 +344,9 @@ def parse_program(path):
             elif k == "wait":
                 op.kind = "wait"
                 op.ms = min(parse_num(toks[1], 0, 1 << 30), 100)
+            elif k in ("drain", "xfercheck"):
+                # the client's transfer checks: nothing to do here
+                op.kind = "note"
             else:
                 raise ParseError("unknown op %r" % k)
         except ParseError:
@@ -616,6 +622,8 @@ class Transpiler:
             L.append("\trt_dispatch(%d);%s" % (op.client, src))
         elif op.kind == "wait":
             L.append("\trt_wait(%d);%s" % (op.ms, src))
+        elif op.kind == "note":
+            L.append("\t/* (wlfz-client only) */%s" % src)
         elif op.kind == "ctl":
             L.append("\trt_ctl(%s);%s" % (c_str(op.cmd), src))
         elif op.kind == "x11":

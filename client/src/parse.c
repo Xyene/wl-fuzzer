@@ -384,6 +384,7 @@ static int parse_arg(struct pstate *ps, const char *t, struct arg *a)
 		static const struct { const char *n; enum fd_kind k; } simple[] = {
 			{"keymap", FD_KEYMAP}, {"devnull", FD_DEVNULL}, {"pipe_r", FD_PIPE_R},
 			{"pipe_w", FD_PIPE_W}, {"closed", FD_CLOSED}, {"listen_sock", FD_LISTEN_SOCK},
+			{"pipe_w_slow", FD_PIPE_W_SLOW},
 		};
 		for (size_t i = 0; i < sizeof simple / sizeof simple[0]; i++)
 			if (!strcmp(v, simple[i].n)) {
@@ -564,6 +565,14 @@ static int parse_op(struct pstate *ps, struct op *op, char **t, int n)
 		}
 		op->bytes = (uint8_t *)s;
 		op->nbytes = strlen(s);
+		return 0;
+	}
+	if (!strcmp(k, "drain") || !strcmp(k, "xfercheck")) {
+		/* drain: slow readers (h:pipe_w_slow) read from now on;
+		 * xfercheck: check the program's data transfers at its end */
+		op->kind = k[0] == 'd' ? OP_DRAIN : OP_XFERCHECK;
+		if (n != 1)
+			return perr(ps, "%s takes no arguments", k);
 		return 0;
 	}
 	if (!strcmp(k, "wait")) {

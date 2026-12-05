@@ -90,6 +90,21 @@ CHECKS = {
     # seen by wlfz-client (its lock_leaks), not over IPC: lock:leak(EVENT)
     "lock_leak": ("client", "a client got input while another client's session "
                   "lock was in effect"),
+    # seen by wlfz-client in programs with `xfercheck` (its xfer.faults):
+    # xfer:FAULT
+    "xfer_short": ("client", "a Wayland client read EOF before all of an X11 selection "
+                   "owner's text, while that owner still owned the selection and "
+                   "answered in full"),
+    "xfer_noeof": ("client", "a Wayland client reading an X11 selection had no EOF a "
+                   "second after the owner went away (its client closed, or its "
+                   "window was destroyed)"),
+    "xfer_fd_leak_recv": ("client", "once the program's clients were gone, the "
+                          "compositor still had one of their receive pipes open"),
+    "xfer_fd_leak_send": ("client", "once the program's clients were gone, the "
+                          "compositor still had one of their sources' send pipes open"),
+    "xfer_xwin_leak": ("client", "once the program's clients were gone, the X server "
+                       "had more 10x10 transfer windows than when the program "
+                       "started"),
 }
 
 DEFAULT = frozenset(CHECKS)

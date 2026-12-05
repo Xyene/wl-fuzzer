@@ -52,6 +52,7 @@ from reqstats import ReqStats, merge as rq_merge, atomic_json
 import targets
 from harness.targetspec import TargetSpec
 from harness.classify import hang_stack_sig
+from harness.checkpoint import client_violations
 
 PROTOCOLS = os.path.join(REPO, "client", "build", "protocols.json")
 REPRO_PY = os.path.join(REPO, "harness", "repro.py")
@@ -898,22 +899,23 @@ class Worker:
 
     # --- one execution; returns (bucketed|None, rc, status)
     def lock_violations(self, results):
-        """The client's lock_leaks: input a client got while another
-        client's session lock was in effect, as state violations: the
-        client sees them on any compositor, so a target without named
-        checks always gets them; one with them, if lock_leak is on."""
+        """The client's own checks, as state violations: lock_leaks (input
+        a client got while another client's session lock was in effect)
+        as lock:leak(EVENT), and xfer faults (`xfercheck`: data
+        transfers cut short, readers left without EOF, the compositor
+        keeping transfer pipes or X windows) as xfer:FAULT. The client
+        sees them on any compositor, so a target without named checks
+        always gets them; one with them, those named (lock_leak,
+        xfer_FAULT)."""
         if not self.state_checks:
             return []
-        if not hasattr(self, "_lock_on"):
+        if not hasattr(self, "_client_checks"):
             fn = getattr(targets.load(current_spec().target), "state_check_names", None)
             try:
-                self._lock_on = fn is None or "lock_leak" in fn(self.state_checks)
+                self._client_checks = None if fn is None else fn(self.state_checks)
             except ValueError:
-                self._lock_on = False
-        if not self._lock_on:
-            return []
-        return sorted({"lock:leak(%s)" % e for r in results or [] if isinstance(r, dict)
-                       for e in (r.get("lock_leaks") or [])})
+                self._client_checks = frozenset()
+        return client_violations(results, self._client_checks)
 
     def exec_prog(self, prog):
         path = os.path.join(self.work, "cur.wlfz")
@@ -1550,7 +1552,9 @@ class Worker:
             rp = os.path.join(self.work, "rep.jsonl")
             cb = (lambda _i: seen.update(self.bk.state_check("checkpoint", checks))) \
                 if mode == "state" else None
-            rc, res = self.bk.run_client(paths, rp, timeout=12 + len(paths) // 4,
+            # a program with `xfercheck` may take 3 s more (its checks)
+            nx = sum(1 for p in progs if any(l.kind == "xfercheck" for l in p.lines))
+            rc, res = self.bk.run_client(paths, rp, timeout=12 + len(paths) // 4 + 3 * nx,
                                          on_checkpoint=cb, env=self.replay_env)
             if mode == "state":
                 seen.update(self.lock_violations(res))

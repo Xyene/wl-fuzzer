@@ -36,4 +36,30 @@ void x11_set_op(int op_index);
 /* print logged events to stderr, like the client's --trace */
 void x11_set_trace(bool on);
 
+/* `xfercheck` (see run.c): owners' text gets a header naming the owner
+ * and its size, and the owners are followed (x11_xfer_owner) */
+void x11_xfer_enable(void);
+/* read and serve every live connection's events, without waiting */
+void x11_xfer_pump(int64_t deadline_ms);
+/* owner id (from a header): *intact if it answers in full and nothing
+ * about it changed; *gone_ms when it went away owning the selection, or
+ * -1. False: no such owner. */
+bool x11_xfer_owner(int id, bool *intact, int64_t *gone_ms);
+/* when every owner is gone (none replaced with a window manager's
+ * request unfinished): the newest time one went away owning the
+ * selection, else -1 */
+int64_t x11_xfer_all_gone(void);
+/* killserver or killwm ran */
+bool x11_xfer_server_changed(void);
+/* whether an owner lost the selection with a window manager's request
+ * unfinished (then no transfer check after the program: that request
+ * may never end) */
+bool x11_xfer_orphaned(void);
+/* transfer-sized windows: at the first connect (-2 none yet, -1 failed),
+ * and counted now on a fresh connection (-1 failed) */
+int x11_xfer_base(void);
+int x11_xfer_windows(int64_t deadline_ms);
+/* a Wayland client set selection SEL ("CLIPBOARD" or "PRIMARY") */
+void x11_xfer_displace(const char *sel);
+
 #endif

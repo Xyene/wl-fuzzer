@@ -2,7 +2,9 @@
 """State checks and exit reports in the engine loop, on the MockBackend:
 a lasting violation (WLFZ_MOCK_STATE) and one seen only at the checkpoint
 (WLFZ_MOCK_CPSTATE) and input during another client's session lock
-(WLFZ_MOCK_LOCK, the client's lock_leaks) become confirmed, minimized buckets under state/; an
+(WLFZ_MOCK_LOCK, the client's lock_leaks) and a data transfer fault
+(WLFZ_MOCK_XFER_noeof, the client's xfer faults) become confirmed,
+minimized buckets under state/; an
 ASan report at exit (WLFZ_MOCK_EXIT) becomes a confirmed crash bucket of
 kind exit; --state-checks none and --no-exit-reports turn them off."""
 import json
@@ -37,7 +39,8 @@ def campaign(extra):
     seeds = os.path.join(tmp, "seeds")
     os.makedirs(seeds)
     for name, marker in (("st", "WLFZ_MOCK_STATE1"), ("cp", "WLFZ_MOCK_CPSTATE2"),
-                         ("ex", "WLFZ_MOCK_EXIT3"), ("lk", "WLFZ_MOCK_LOCK4")):
+                         ("ex", "WLFZ_MOCK_EXIT3"), ("lk", "WLFZ_MOCK_LOCK4"),
+                         ("xf", "WLFZ_MOCK_XFER_noeof")):
         with open(os.path.join(seeds, name + ".wlfz"), "w") as f:
             f.write(prog(marker, name))
     out = os.path.join(tmp, "out")
@@ -65,8 +68,9 @@ sigs = {r["stack_sig"]: (d, r) for d, r in state.values()}
 check("state_lasting_bucket", "state|tree:mock1(state)" in sigs, list(sigs))
 check("state_checkpoint_bucket", "state|tree:mock2(cpstate)" in sigs, list(sigs))
 check("state_lock_bucket", "state|lock:leak(wl_keyboard.key4)" in sigs, list(sigs))
+check("state_xfer_bucket", "state|xfer:noeof" in sigs, list(sigs))
 for sig in ("state|tree:mock1(state)", "state|tree:mock2(cpstate)",
-            "state|lock:leak(wl_keyboard.key4)"):
+            "state|lock:leak(wl_keyboard.key4)", "state|xfer:noeof"):
     if sig not in sigs:
         continue
     d, r = sigs[sig]

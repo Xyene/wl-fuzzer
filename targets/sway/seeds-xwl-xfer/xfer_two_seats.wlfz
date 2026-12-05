@@ -1,0 +1,47 @@
+# wlfz v1
+# xfer: two seats (seat1 gets the second pointer and keyboard); an X11 owner,
+# the second pointer clicks another X window, which closes; a data-control
+# client reads the selection of each seat
+xfercheck
+ctl "synth add kbd"
+ctl "synth add ptr"
+ctl "synth add kbd2"
+ctl "synth add ptr2"
+ctl "seat seat1 attach 0:0:wlfz_synth_ptr_1"
+ctl "seat seat1 attach 0:0:wlfz_synth_kbd_1"
+x11 connect x0
+x11 create x0 xw root 0 0 640 480
+x11 map xw
+x11 sync x0
+x11 focus xw
+x11 sync x0
+x11 selown x0 CLIPBOARD xw data=1000
+x11 sync x0
+x11 sync x0
+x11 connect x1
+x11 create x1 xb root 0 0 640 480
+x11 map xb
+x11 sync x1
+wait 50
+x11 sync x1
+ctl "synth ptr2 click BTN_LEFT @view:1:center"
+x11 sync x1
+x11 sync x0
+x11 disconnect x1
+wait 100
+x11 sync x0
+connect c1
+bind c1 s0 wl_seat@0 9
+bind c1 s1 wl_seat@1 9
+bind c1 dcm zwlr_data_control_manager_v1 2
+roundtrip c1
+req dcm.get_data_device new:dcd0 o:s0
+req dcm.get_data_device new:dcd1 o:s1
+roundtrip c1
+roundtrip c1
+name off0 o:$ev:dcd0.selection.0
+name off1 o:$ev:dcd1.selection.0
+req off0.receive s:"text/plain;charset=utf-8" h:pipe_w
+req off1.receive s:"text/plain;charset=utf-8" h:pipe_w
+roundtrip c1
+roundtrip c1
