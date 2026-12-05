@@ -967,7 +967,8 @@ class Worker:
             k = k.get("kill") if isinstance(k, dict) else None
             if isinstance(k, dict):
                 self.bump(x11_kills=k.get("server", 0) + k.get("wm", 0),
-                          x11_kills_young=k.get("young", 0), x11_kills_back=k.get("back", 0))
+                          x11_kills_young=k.get("young", 0), x11_kills_back=k.get("back", 0),
+                          x11_kills_client=k.get("client", 0))
         return bucketed, rc, state, status, results
 
     def _checkpoint(self, _i):
@@ -1843,6 +1844,7 @@ def write_stats(path, shared, workers, args, final=False):
         "x11_kills": c.get("x11_kills", 0),            # X server / WM kills done
         "x11_kills_young": c.get("x11_kills_young", 0),  # skipped: server too young
         "x11_kills_back": c.get("x11_kills_back", 0),  # server back within the op
+        "x11_kills_client": c.get("x11_kills_client", 0),  # XKillClient on a program's client
         "target_restarts": c.get("target_restarts", 0),  # reboots the target asked for
         "txn_weight": getattr(args, "txn_weight", 0),
         "proto_weight": getattr(args, "proto_weight", 0),
@@ -2415,7 +2417,8 @@ def main():
                    help="x11 ops also kill the X server (SIGSEGV or SIGKILL, as when "
                         "Xwayland crashes) or its window manager (XKillClient) while "
                         "X windows are mapped; the compositor restarts Xwayland and "
-                        "programs go on with new X clients (off: none)")
+                        "programs go on with new X clients (off: none); also "
+                        "XKillClient on the programs' own X clients (xkill)")
     r.add_argument("--txn-weight", dest="txn_weight", type=int, default=0,
                    help="mutator weight of slow configure acks (engine/txngen.py): a "
                         "toplevel acks late, only its newest configure, never, or "

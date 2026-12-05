@@ -1,0 +1,32 @@
+# wlfz v1
+# xwl/killclient: xkill (a client of its own) kills the client of one of two mapped windows: that client's connection dies and its view goes, the other stays; the killed client starts again and is managed
+x11 connect x0
+x11 create x0 w0 root 0 0 640 480
+x11 prop w0 _NET_WM_NAME UTF8_STRING 8 s:"wlfz-kc-stays"
+x11 map w0
+x11 connect x1
+x11 create x1 w1 root 0 0 640 480
+x11 prop w1 _NET_WM_NAME UTF8_STRING 8 s:"wlfz-kc-killed"
+x11 map w1
+x11 sync x0
+x11 sync x1
+wait 50
+x11 sync x0
+ctl "[title=^wlfz-kc-killed$] mark --add k1"
+x11 connect x3
+x11 killclient x3 w1
+x11 disconnect x3
+x11 sync x0
+wait 20
+x11 sync x0
+ctl "[title=^wlfz-kc-killed$] mark --add k2"
+ctl "[title=^wlfz-kc-stays$] mark --add k3"
+x11 connect x1
+x11 create x1 w2 root 0 0 640 480
+x11 prop w2 _NET_WM_NAME UTF8_STRING 8 s:"wlfz-kc-again"
+x11 map w2
+x11 sync x1
+wait 50
+x11 sync x1
+ctl "[title=^wlfz-kc-again$] mark --add k4"
+x11 getprop w2 WM_STATE
