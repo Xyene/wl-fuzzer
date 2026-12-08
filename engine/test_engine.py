@@ -515,5 +515,59 @@ m_lim._prune_client_death(p_m, d_map2, mode="move")
 op_kinds = [l.kind for l in p_m.lines if l.is_op]
 check("died_move_puts_kill_at_tail", op_kinds[-1] == "raw")
 
+# invalid-enum model helpers and m_invalid_enum mutator
+enum_model = Model({
+    "interfaces": {
+        "wp_test": {
+            "version": 2, "protocol": "test_proto",
+            "requests": [
+                {"name": "set_mode", "opcode": 0, "since": 1, "type": None,
+                 "args": [{"name": "mode", "type": "uint", "interface": None,
+                           "allow_null": False, "enum": "wp_test.mode"}]},
+                {"name": "set_flags", "opcode": 1, "since": 1, "type": None,
+                 "args": [{"name": "flags", "type": "uint", "interface": None,
+                           "allow_null": False, "enum": "wp_test.flags"}]},
+            ],
+            "events": [],
+        },
+    },
+    "enums": {
+        "wp_test.mode": {"a": 1, "b": 2, "c": 3},
+        "wp_test.flags": {"f0": 1, "f1": 2},
+    },
+    "enum_meta": {
+        "wp_test.mode": {
+            "protocol": "test_proto", "bitfield": False,
+            "entries": [{"name": "a", "value": 1, "since": 1},
+                        {"name": "b", "value": 2, "since": 1},
+                        {"name": "c", "value": 3, "since": 2}],
+        },
+        "wp_test.flags": {
+            "protocol": "test_proto", "bitfield": True,
+            "entries": [{"name": "f0", "value": 1, "since": 1},
+                        {"name": "f1", "value": 2, "since": 2}],
+        },
+    },
+    "globals": {"wp_test": 2},
+})
+rng_e = random.Random(42)
+bad_modes_v1 = {enum_model.invalid_enum_value("wp_test.mode", rng_e, "wp_test", 1, "test_proto")
+                for _ in range(40)}
+check("invalid_enum_v1_valid_excluded", 1 not in bad_modes_v1 and 2 not in bad_modes_v1)
+check("invalid_enum_v1_includes_future_or_zero", bool({0, 3} & bad_modes_v1))
+bad_flags_v1 = [enum_model.invalid_enum_value("wp_test.flags", rng_e, "wp_test", 1, "test_proto")
+                for _ in range(40)]
+check("invalid_bitfield_v1_unknown_bits", all((v & ~1) != 0 for v in bad_flags_v1))
+check("enum_allowlisted_layer_v3", enum_model.enum_allowlisted(
+    "zwlr_layer_surface_v1", "set_keyboard_interactivity", "keyboard_interactivity", 3))
+check("enum_not_allowlisted_layer_v4", not enum_model.enum_allowlisted(
+    "zwlr_layer_surface_v1", "set_keyboard_interactivity", "keyboard_interactivity", 4))
+m_en = Mutator(enum_model, rng=random.Random(7))
+p_en = Program.parse("# wlfz v1\nconnect c0\nbind c0 t wp_test 1\nreq t.set_mode u:1\n")
+m_en.m_invalid_enum(p_en)
+mode_vals = [int(l.fields[1][2:]) for l in p_en.lines if l.kind == "req" and l.fields[0] == "t.set_mode"]
+check("m_invalid_enum_mutates_to_invalid", bool(mode_vals) and any(v not in (1, 2) for v in mode_vals))
+check("m_invalid_enum_adds_roundtrip", any(l.kind == "roundtrip" for l in p_en.lines))
+
 print("\n%d passed, %d failed" % (PASS, FAIL))
 sys.exit(1 if FAIL else 0)

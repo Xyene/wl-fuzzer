@@ -110,6 +110,7 @@ class Mutator:
             (2,  self.m_rawreq_garbage),
             (1,  self.m_raw_bytes),            # pure garbage — lowest
             (1 if ctl else 0, self.m_time_wait),
+            (2,  self.m_invalid_enum),         # deliberate invalid enum/bitfield
             # last, so that weight 0 draws exactly what it drew before
             (txn.weight if txn else 0, self.m_txn),
             (proto.weight if proto else 0, self.m_proto),
@@ -254,7 +255,8 @@ class Mutator:
 
     # -- argument token synthesis ------------------------------------------
 
-    def _arg_token(self, arg, st, client, host_ver=1, pre=None, prog=None):
+    def _arg_token(self, arg, st, client, host_ver=1, pre=None, prog=None,
+                   host_iface=None, req_name=None):
         """Produce a type-correct argument token for a request arg spec.
 
         An object arg is a live object of its interface on `client`; the
@@ -265,17 +267,35 @@ class Mutator:
         valid token: don't emit the request)."""
         t = arg["type"]
         enum = arg.get("enum")
+        it = self.model.iface(host_iface) if host_iface else None
+        hproto = it.protocol if it else None
         if t == "int":
             if enum:
-                vals = self.model.enum_values(enum)
-                if vals and self.rng.random() < 0.7:
+                allow = (host_iface and req_name and
+                         self.model.enum_allowlisted(host_iface, req_name, arg.get("name", ""), host_ver))
+                r = self.rng.random()
+                if not allow and r < 0.10:
+                    bad = self.model.invalid_enum_value(enum, self.rng, host_iface, host_ver,
+                                                        hproto, signed=True)
+                    if bad is not None:
+                        return "i:%d" % bad
+                vals = self.model.enum_values(enum, host_iface, host_ver, hproto)
+                if vals and r < 0.85:
                     return "i:%d" % self.rng.choice(vals)
             return "i:%d" % self.rng.choice(BOUNDARY_INTS)
         if t == "uint":
             if enum:
-                vals = self.model.enum_values(enum)
-                if vals and self.rng.random() < 0.7:
-                    return "u:%d" % self.rng.choice(vals)
+                allow = (host_iface and req_name and
+                         self.model.enum_allowlisted(host_iface, req_name, arg.get("name", ""), host_ver))
+                r = self.rng.random()
+                if not allow and r < 0.10:
+                    bad = self.model.invalid_enum_value(enum, self.rng, host_iface, host_ver,
+                                                        hproto, signed=False)
+                    if bad is not None:
+                        return "u:%d" % (bad & 0xffffffff)
+                vals = self.model.enum_values(enum, host_iface, host_ver, hproto)
+                if vals and r < 0.85:
+                    return "u:%d" % (self.rng.choice(vals) & 0xffffffff)
             return "u:%d" % self.rng.choice(BOUNDARY_UINTS)
         if t == "fixed":
             return "f:%s" % self.rng.choice(["0", "1", "1.25", "-1", "256", "-0.5", "100000"])
@@ -356,7 +376,8 @@ class Mutator:
                     gi = self.rng.choice(list(self.model.globals.items())) if self.model.globals else ("wl_output", 1)
                     fields.append("new:%s:%s:%d" % (nm, gi[0], gi[1]))
             else:
-                tok = self._arg_token(a, st, host.client, host.version, pre=pre, prog=prog)
+                tok = self._arg_token(a, st, host.client, host.version, pre=pre, prog=prog,
+                                      host_iface=host.iface, req_name=req["name"])
                 if tok is None:
                     return None
                 fields.append(tok)
@@ -521,10 +542,35 @@ class Mutator:
         ai = self.rng.choice(cand)
         tok = line.fields[ai]
         k = tok.split(":", 1)[0]
-        if k == "i":
-            line.set_field(ai, "i:%d" % self._int_near(tok[2:], BOUNDARY_INTS))
-        elif k == "u":
-            line.set_field(ai, "u:%d" % max(0, self._int_near(tok[2:], BOUNDARY_UINTS)))
+        if k in ("i", "u"):
+            # If this arg has a protocol enum, mutate between valid and deliberate
+            # invalid enum values (just-out-of-range, random u32, unknown bits).
+            if line.kind == "req" and "." in line.fields[0]:
+                st = self._state(prog, upto=i)
+                obj_nm, req_nm = line.fields[0].split(".", 1)
+                host = st.objs.get(obj_nm)
+                it = self.model.iface(host.iface) if host and host.iface else None
+                r = it.req_by_name.get(req_nm) if it else None
+                if r and ai - 1 < len(r["args"]) and r["args"][ai - 1].get("enum"):
+                    spec = r["args"][ai - 1]
+                    en = spec["enum"]
+                    signed = (k == "i")
+                    allow = self.model.enum_allowlisted(host.iface, req_nm, spec["name"], host.version)
+                    if not allow and self.rng.random() < 0.5:
+                        bad = self.model.invalid_enum_value(en, self.rng, host.iface,
+                                                            host.version, it.protocol, signed=signed)
+                        if bad is not None:
+                            line.set_field(ai, ("%s:%d" % (k, bad if signed else (bad & 0xffffffff))))
+                            return
+                    vals = self.model.enum_values(en, host.iface, host.version, it.protocol)
+                    if vals:
+                        v = self.rng.choice(vals)
+                        line.set_field(ai, "%s:%d" % (k, v if signed else (v & 0xffffffff)))
+                        return
+            if k == "i":
+                line.set_field(ai, "i:%d" % self._int_near(tok[2:], BOUNDARY_INTS))
+            else:
+                line.set_field(ai, "u:%d" % max(0, self._int_near(tok[2:], BOUNDARY_UINTS)))
         elif k == "f":
             line.set_field(ai, "f:%s" % self.rng.choice(["7", "0", "-1", "100000", "1.5"]))
         elif k == "s":
@@ -1060,6 +1106,87 @@ class Mutator:
         if not parts or len(parts) > self.ctl.chain_max:
             return False
         return all(any(p.fullmatch(c.strip(" ")) for p in self.ctl.allow) for c in parts)
+
+    def m_invalid_enum(self, prog):
+        """Deliberately send a request with an invalid enum or bitfield value
+        (just-out-of-range, future-version entry, unknown bitfield bit, or
+        random u32) followed by a roundtrip, to exercise the invalid-enum
+        conformance oracle on all workers."""
+        # 1) Prefer mutating an existing enum-bearing request near the tail
+        existing = []
+        for i, l in enumerate(prog.lines):
+            if l.kind != "req" or not l.fields or "." not in l.fields[0]:
+                continue
+            if not any(f.startswith(("i:", "u:")) for f in l.fields[1:]):
+                continue
+            st_i = self._state(prog, upto=i)
+            obj_nm, req_nm = l.fields[0].split(".", 1)
+            host = st_i.objs.get(obj_nm)
+            it = self.model.iface(host.iface) if host and host.iface else None
+            r = it.req_by_name.get(req_nm) if it else None
+            if r and host.alive and host.client not in st_i.doomed:
+                for ai, a in enumerate(r["args"]):
+                    if a.get("enum") and ai + 1 < len(l.fields):
+                        k = l.fields[ai + 1].split(":", 1)[0]
+                        if k in ("i", "u") and not self.model.enum_allowlisted(
+                                host.iface, req_nm, a["name"], host.version):
+                            existing.append((i, l, ai + 1, a, host, it))
+
+        if existing and self.rng.random() < 0.55:
+            # bias toward later ops so a conformant disconnect leaves little dead tail
+            i, l, field_idx, a, host, it = existing[-1] if self.rng.random() < 0.6 else self.rng.choice(existing)
+            signed = a["type"] == "int"
+            bad = self.model.invalid_enum_value(a["enum"], self.rng, host.iface,
+                                                host.version, it.protocol, signed=signed)
+            if bad is not None:
+                l.set_field(field_idx, "%s:%d" % ("i" if signed else "u",
+                                                  bad if signed else (bad & 0xffffffff)))
+                # ensure a roundtrip follows on this client
+                has_rt = any(nl.kind == "roundtrip" and nl.fields == [host.client]
+                             for nl in prog.lines[i + 1:])
+                if not has_rt:
+                    prog.lines.insert(i + 1, Line("roundtrip", [host.client]))
+                return
+
+        # 2) Otherwise insert a request with an invalid enum arg at the client tail
+        st_end = self._state(prog)
+        cands = []
+        for o in st_end.live_objs():
+            it = self.model.iface(o.iface) if o.iface else None
+            if not it:
+                continue
+            for r in it.requests:
+                if r.get("since", 1) > o.version:
+                    continue
+                eargs = [(ai, a) for ai, a in enumerate(r["args"])
+                         if a.get("enum") and a["type"] in ("int", "uint")
+                         and not self.model.enum_allowlisted(o.iface, r["name"], a["name"], o.version)]
+                if eargs:
+                    cands.append((o, it, r, eargs))
+        if not cands:
+            return
+        host, it, req, eargs = self.rng.choice(cands)
+        at = self._client_tail(prog, host.client)
+        if at is None:
+            return
+        st = self._state(prog, upto=at)
+        if host.name not in st.objs or not st.objs[host.name].alive:
+            return
+        pre = []
+        line = self._build_request_line(host, req, st, prog, pre=pre)
+        if line is None:
+            return
+        ai, a = self.rng.choice(eargs)
+        signed = a["type"] == "int"
+        bad = self.model.invalid_enum_value(a["enum"], self.rng, host.iface,
+                                            host.version, it.protocol, signed=signed)
+        if bad is None:
+            return
+        line.set_field(ai + 1, "%s:%d" % ("i" if signed else "u",
+                                          bad if signed else (bad & 0xffffffff)))
+        ins = pre + [line, Line("roundtrip", [host.client])]
+        for off, l in enumerate(ins):
+            prog.lines.insert(at + off, l)
 
     # -- from-scratch generator --------------------------------------------
 

@@ -33,12 +33,22 @@ class Interface:
         return [r for r in self.requests if r.get("type") == "destructor"]
 
 
+# Requests whose XML spec permits ignoring/clamping invalid enum values,
+# or legacy pre-enum boolean arguments (max_ver: 0 = all versions).
+ENUM_ALLOWLIST = {
+    ("zwlr_layer_surface_v1", "set_keyboard_interactivity", "keyboard_interactivity"): 3,
+    ("wl_shell_surface", "set_fullscreen", "method"): 0,
+    ("zwp_fullscreen_shell_v1", "present_surface", "method"): 0,
+}
+
+
 class Model:
     def __init__(self, data):
         self.raw = data
         self.interfaces = {n: Interface(n, d)
                            for n, d in data.get("interfaces", {}).items()}
         self.enums = data.get("enums", {})
+        self.enum_meta = data.get("enum_meta", {})
         self.globals = data.get("globals", {})
         # interface -> list of request-name producing a new_id of each iface
         self._factories = None
@@ -51,9 +61,116 @@ class Model:
     def iface(self, name):
         return self.interfaces.get(name)
 
-    def enum_values(self, enum_ref):
-        d = self.enums.get(enum_ref)
-        return list(d.values()) if d else []
+    def enum_allowlisted(self, iface_name, req_name, arg_name, version=1):
+        mv = ENUM_ALLOWLIST.get((iface_name, req_name, arg_name))
+        if mv is None:
+            return False
+        return mv == 0 or version <= mv
+
+    def resolve_enum(self, enum_ref, host_iface=None):
+        if not enum_ref:
+            return None
+        if "." in enum_ref:
+            return enum_ref
+        if host_iface:
+            return "%s.%s" % (host_iface, enum_ref)
+        return enum_ref
+
+    def enum_info(self, enum_ref, host_iface=None):
+        key = self.resolve_enum(enum_ref, host_iface)
+        if not key:
+            return None
+        em = self.enum_meta.get(key)
+        if em is not None:
+            return em
+        d = self.enums.get(key)
+        if d is None:
+            return None
+        iname = key.split(".", 1)[0]
+        it = self.interfaces.get(iname)
+        return {
+            "protocol": it.protocol if it else None,
+            "bitfield": False,
+            "entries": [{"name": k, "value": v, "since": 1} for k, v in d.items()],
+        }
+
+    def enum_values(self, enum_ref, host_iface=None, version=None, host_proto=None):
+        em = self.enum_info(enum_ref, host_iface)
+        if not em:
+            return []
+        same_proto = (version is not None and host_proto and em.get("protocol")
+                      and host_proto == em.get("protocol"))
+        vals = [e["value"] for e in em.get("entries", [])
+                if not same_proto or e.get("since", 1) <= version]
+        return vals or [e["value"] for e in em.get("entries", [])]
+
+    def invalid_enum_value(self, enum_ref, rng, host_iface=None, version=None,
+                           host_proto=None, signed=False):
+        """Synthesize an enum/bitfield value invalid for the bound version:
+        just-out-of-range, future-version entry, unknown bitfield bit, or random u32."""
+        em = self.enum_info(enum_ref, host_iface)
+        if not em or not em.get("entries"):
+            return None
+        entries = em["entries"]
+        same_proto = (version is not None and host_proto and em.get("protocol")
+                      and host_proto == em.get("protocol"))
+        valid_ents = [e for e in entries if not same_proto or e.get("since", 1) <= version]
+        future_ents = [e for e in entries if same_proto and e.get("since", 1) > version]
+
+        if em.get("bitfield"):
+            mask = 0
+            for e in valid_ents:
+                mask |= (e["value"] & 0xffffffff)
+            if mask == 0xffffffff:
+                return None
+            # lowest unknown bit
+            low_bit = 1
+            while low_bit <= 0x80000000 and (mask & low_bit):
+                low_bit <<= 1
+            cands = [low_bit, (mask | low_bit) & 0xffffffff]
+            for fe in future_ents:
+                fv = fe["value"] & 0xffffffff
+                if fv & ~mask:
+                    cands.append(fv)
+            # random unknown bit / random u32 with unknown bits
+            rbit = 1 << rng.randint(0, 31)
+            if rbit & ~mask:
+                cands.append(rbit)
+            ru32 = (rng.getrandbits(32) & ~mask) or low_bit
+            cands.append(ru32)
+            cands.append(0xffffffff & ~mask or low_bit)
+            return rng.choice(cands)
+
+        valid_vals = {e["value"] for e in valid_ents}
+        cands = []
+        if valid_vals:
+            lo, hi = min(valid_vals), max(valid_vals)
+            # just-out-of-range
+            for v in (hi + 1, hi + 2, lo - 1):
+                if v not in valid_vals and (signed or v >= 0):
+                    if -0x80000000 <= v <= 0xffffffff:
+                        cands.append(v)
+            if 0 not in valid_vals:
+                cands.append(0)
+            if signed and -1 not in valid_vals:
+                cands.append(-1)
+            # gap inside range
+            if hi - lo <= 64:
+                gaps = [v for v in range(max(0, lo), hi) if v not in valid_vals]
+                if gaps:
+                    cands.append(rng.choice(gaps))
+        for fe in future_ents:
+            if fe["value"] not in valid_vals:
+                cands.append(fe["value"])
+        # random u32 / i32 not in valid_vals
+        for _ in range(4):
+            rv = rng.randint(-0x80000000, 0x7fffffff) if signed else rng.getrandbits(32)
+            if rv not in valid_vals:
+                cands.append(rv)
+                break
+        if (0x7fffffff if signed else 0xffffffff) not in valid_vals:
+            cands.append(0x7fffffff if signed else 0xffffffff)
+        return rng.choice(cands) if cands else None
 
     def new_id_requests(self, iface_name):
         """Requests on iface that create a new_id, -> (req, arg_index, target_iface)."""

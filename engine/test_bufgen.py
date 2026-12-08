@@ -164,7 +164,7 @@ BASE = Program.parse(open(os.path.join(HERE, "..", "client", "examples",
                                        "xdg_toplevel_shm.wlfz")).read())
 # sha256 of the 300 programs the other mutators make from this seed
 # (m_upload_fail never draws at weight 0; a change to them changes it)
-BEFORE = "1eb4aa5fac72db2697210addf0de6629e09702ce814cdd6bb3fcd319cdea92e8"
+BEFORE = "574c5dd989927963eded38723fc1a07227e5c5750a6bf3b4d37dc3be3db71fcc"
 for upload in (None, UploadFailGen(weight=0, globals=MODEL.globals)):
     m = Mutator(MODEL, None, corpus=[], rng=random.Random(7), upload=upload)
     h = hashlib.sha256("\n".join(m.mutate(BASE).serialize()
