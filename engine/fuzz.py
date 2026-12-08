@@ -1812,6 +1812,9 @@ class Worker:
         spec = spec or self.spec()
         progs = " ".join("programs/%03d.wlfz" % i for i in range(nprogs))
         flag = " --ubsan-nonfatal" if getattr(self, "ubsan_nonfatal", False) else ""
+        # the client's state checkpoints (GET_TREE) ran, so replay them too
+        env = "".join("%s=%s " % (k, shlex.quote(v))
+                      for k, v in (getattr(self, "replay_env", None) or {}).items())
         if kind == "state":
             flag += " --state-checks %s" % shlex.quote(self.state_checks or "all")
         elif kind == "exit":
@@ -1819,9 +1822,6 @@ class Worker:
         elif kind == "leak":
             flag += " --exit-report"
             env = "WLFZ_LSAN=1 " + env
-        # the client's state checkpoints (GET_TREE) ran, so replay them too
-        env = "".join("%s=%s " % (k, shlex.quote(v))
-                      for k, v in (getattr(self, "replay_env", None) or {}).items())
         sh = ("#!/bin/bash\n# Reproduce via the harness. Run from this crash dir.\n"
               "cd \"$(dirname \"$0\")\"\n"
               "%sexec python3 %s %s%s --json repro_out.json %s\n" % (
