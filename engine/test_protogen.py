@@ -103,7 +103,7 @@ def main():
     check("all kinds available with sway globals, input and X11",
           sorted(kinds) == sorted(k[0] for k in protogen.KINDS), kinds)
     check("no input: no input kinds",
-          sorted(k for k, _ in ProtoGen(2, GL, None, True).kinds()) == ["fixes", "secctx"])
+          sorted(k for k, _ in ProtoGen(2, GL, None, True).kinds()) == ["fixes", "outmgr", "secctx"])
     check("no X11: no X11 kinds",
           not {"xsel", "xdnd"} & {k for k, _ in ProtoGen(2, GL, INPUT, False).kinds()})
     gx = ProtoGen(weight=2, globals=GL, input=INPUT, x11=True, xfer=True, kill=True)
