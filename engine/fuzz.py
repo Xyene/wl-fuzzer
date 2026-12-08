@@ -271,9 +271,9 @@ def prog_sha(prog):
 
 
 def load_known(dirs):
-    """--known DIR...: DIR is a crashes/ or hangs/ dir (*/repro.json) or a
-    ubsan/ dir (*/site.json) from earlier runs. Returns (bucket_keys,
-    ubsan_keys, info). Only confirmed crash buckets and confirmed hang
+    """--known DIR...: DIR is a crashes/, hangs/ or state/ dir (*/repro.json)
+    or a ubsan/ dir (*/site.json) from earlier runs. Returns (bucket_keys,
+    ubsan_keys, info). Only confirmed crash/state buckets and confirmed hang
     buckets with a stack_sig are preloaded (a hang keyed by its program
     cannot match another program). Unreadable / half-written entries are
     skipped (a live campaign may be writing them)."""
@@ -1700,8 +1700,19 @@ def cmd_run(args):
                              "(instance_variant)\n" % current_spec().target)
             sys.exit(2)
     shared = Shared(workers)
-    # --known: count these buckets/sites but never re-confirm/minimize them
-    kc, ku, kinfo = load_known(args.known)
+    # --known: count these buckets/sites but never re-confirm/minimize them.
+    # Also preload confirmed buckets already in <out>/{crashes,hangs,state}
+    # when resuming into an existing out dir (just as ubsan/ is preloaded),
+    # so restarting a campaign never re-confirms or re-minimizes its own
+    # findings even if the caller omits --known <out>/state.
+    known_dirs = list(args.known or [])
+    seen_dirs = {os.path.realpath(d) for d in known_dirs}
+    for sub in ("crashes", "hangs", "state"):
+        sd = os.path.join(out, sub)
+        if os.path.isdir(sd) and os.path.realpath(sd) not in seen_dirs:
+            known_dirs.append(sd)
+            seen_dirs.add(os.path.realpath(sd))
+    kc, ku, kinfo = load_known(known_dirs)
     for h in kc:
         shared.seen_sigs[h] = "confirmed"
     for k in ku:
@@ -2369,7 +2380,7 @@ def main():
     r.add_argument("--rng-seed", dest="rng_seed", type=int, default=None,
                    help="worker w uses Random(seed + w); default from os.urandom")
     r.add_argument("--known", action="append", default=[], metavar="DIR",
-                   help="crashes/, hangs/ or ubsan/ dir of an earlier run; its confirmed "
+                   help="crashes/, hangs/, state/ or ubsan/ dir of an earlier run; its confirmed "
                         "buckets are counted in hits.json but never re-recorded (repeatable)")
     r.add_argument("--ubsan-nonfatal", dest="ubsan_nonfatal", action="store_true",
                    help="UBSan halt_on_error=0; record UBSan sites under <out>/ubsan/")

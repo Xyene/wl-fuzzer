@@ -99,6 +99,37 @@ if ex:
     check("exit_run_sh", "--exit-report" in open(os.path.join(d, "run.sh")).read())
 check("stats_state", stats.get("state", 0) >= 2 and stats.get("state_violations", 0) >= 2,
       stats)
+
+# resuming into the same out dir (or passing --known <out>/state) does not
+# re-confirm or rewrite existing confirmed state buckets
+out_dir = os.path.join(tmp, "out")
+mtimes = {k: os.stat(os.path.join(d, "repro.json")).st_mtime_ns
+          for k, (d, _r) in state.items()}
+r2 = subprocess.run([sys.executable, "-I", os.path.join(HERE, "fuzz.py"), "run",
+                     "--build", "mock", "--mock", "--workers", "1", "--duration", "4",
+                     "--seeds", os.path.join(tmp, "seeds"), "--out", out_dir,
+                     "--restart-n", "20"], capture_output=True, text=True)
+st2 = json.load(open(os.path.join(out_dir, "stats.json")))
+check("resume_ok", r2.returncode == 0 and st2.get("workers_died") == 0, r2.stderr[-600:])
+check("resume_no_new_state", st2.get("state") == 0, st2.get("state"))
+check("resume_known_preloaded", st2.get("known_crash_buckets", 0) >= len(state),
+      (st2.get("known_crash_buckets"), len(state)))
+# repro.json mtime may only change at final hit-stamp, never rewritten as unconfirmed
+check("resume_kept_confirmed",
+      all(json.load(open(os.path.join(d, "repro.json"))).get("confirmed") is True
+          for d, _r in state.values()))
+# explicit --known <out>/state into a fresh out dir skips recording those state buckets
+out_fresh = os.path.join(tmp, "out2")
+r3 = subprocess.run([sys.executable, "-I", os.path.join(HERE, "fuzz.py"), "run",
+                     "--build", "mock", "--mock", "--workers", "1", "--duration", "4",
+                     "--seeds", os.path.join(tmp, "seeds"), "--out", out_fresh,
+                     "--known", os.path.join(out_dir, "state"), "--restart-n", "20"],
+                    capture_output=True, text=True)
+st3 = json.load(open(os.path.join(out_fresh, "stats.json")))
+check("known_state_ok", r3.returncode == 0 and st3.get("workers_died") == 0, r3.stderr[-600:])
+check("known_state_skipped", st3.get("state") == 0 and
+      not os.listdir(os.path.join(out_fresh, "state")) if os.path.isdir(os.path.join(out_fresh, "state")) else True,
+      st3.get("state"))
 shutil.rmtree(tmp, ignore_errors=True)
 
 tmp, state, crashes, stats = campaign(["--state-checks", "none", "--no-exit-reports"])
