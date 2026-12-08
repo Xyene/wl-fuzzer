@@ -97,6 +97,12 @@ KINDS = [
     ("wlsel", 4, 2, True, False, ["wl_data_device_manager", "wl_seat", "wl_compositor",
                                   "xdg_wm_base", "wl_shm"]),
     ("outmgr", 3, 1, False, False, ["zwlr_output_manager_v1"]),
+    ("wlr_seat", 3, 2, True, False, ["ext_transient_seat_manager_v1", "wl_seat",
+                                     "wl_compositor", "xdg_wm_base", "wl_shm"]),
+    ("wlr_out", 3, 1, True, False, ["zwlr_layer_shell_v1", "wl_output", "wl_seat",
+                                    "wl_compositor", "xdg_wm_base", "wl_shm"]),
+    ("wlr_hotplug", 2, 1, True, False, ["wl_seat", "wl_compositor", "xdg_wm_base", "wl_shm"]),
+    ("wlr_mgr", 2, 1, False, False, ["wl_compositor", "xdg_wm_base", "wl_shm", "wl_seat"]),
     ("xsel", 6, 1, True, True, ["wl_data_device_manager", "wl_seat", "wl_compositor",
                                 "xdg_wm_base", "wl_shm"]),
     ("xdnd", 3, 1, True, True, ["wl_data_device_manager", "wl_seat", "wl_compositor",
@@ -832,6 +838,379 @@ class ProtoGen:
             s.req("%s.destroy" % cfg)
         if rng.random() < 0.35:
             s.req("%s.stop" % om)
+        s.rt(c)
+
+    def _popup(self, s, c, wm, parent_xs, seat, serial, base):
+        """Create and optionally grab an xdg_popup on parent_xs (or layer)."""
+        comp = s.glob(c, "comp", "wl_compositor", 6)
+        pos = s.n(base + "_pos")
+        s.req("%s.create_positioner" % wm, "new:" + pos)
+        s.req("%s.set_size" % pos, "i:120", "i:80")
+        s.req("%s.set_anchor_rect" % pos, "i:10", "i:10", "i:40", "i:40")
+        s.req("%s.set_anchor" % pos, "u:1")
+        s.req("%s.set_gravity" % pos, "u:1")
+        ps = s.n(base + "_s")
+        pxs = s.n(base + "_xs")
+        pop = s.n(base + "_pop")
+        s.req("%s.create_surface" % comp, "new:" + ps)
+        s.req("%s.get_xdg_surface" % wm, "new:" + pxs, "o:" + ps)
+        s.req("%s.get_popup" % pxs, "new:" + pop,
+              "o:" + parent_xs if parent_xs else "o:null", "o:" + pos)
+        if seat and serial:
+            s.req("%s.grab" % pop, "o:" + seat, serial)
+        s.req("%s.commit" % ps)
+        s.rt(c)
+        s.req("%s.ack_configure" % pxs, "u:$ev!:%s.configure.0" % pxs)
+        pb = self._small_buffer(s, c, base + "_b", 64)
+        s.req("%s.attach" % ps, "o:" + pb, "i:0", "i:0")
+        s.req("%s.damage_buffer" % ps, "i:0", "i:0", "i:64", "i:64")
+        s.req("%s.commit" % ps)
+        s.req("%s.destroy" % pos)
+        return ps, pxs, pop
+
+    def _wlr_seat(self, s, free, xfree):
+        """wlroots seat lifetime/ordering: destroy a transient seat (or its
+        manager/owner) while drag, popup grab, pointer constraint, shortcuts
+        inhibitor, idle inhibitor, or tablet tool use is active."""
+        rng = s.rng
+        owner, cli = free[0], free[1]
+        s.ctl("add", "ptr")
+        s.ctl("add", "kbd")
+        s.add("connect", owner)
+        tsm = s.bind(owner, "tsm", "ext_transient_seat_manager_v1", 1)
+        ts = s.n("ts")
+        s.req("%s.create" % tsm, "new:" + ts)
+        s.rt(owner, 2)
+        vptr = None
+        if "zwlr_virtual_pointer_manager_v1" in self.gl:
+            otseat = s.n("otseat")
+            s.add("bind", owner, otseat, "wl_seat@1", min(9, self.gl["wl_seat"]))
+            vpm = s.bind(owner, "vpm", "zwlr_virtual_pointer_manager_v1",
+                         min(2, self.gl["zwlr_virtual_pointer_manager_v1"]))
+            vptr = s.n("vptr")
+            s.req("%s.create_virtual_pointer" % vpm, "o:" + otseat, "new:" + vptr)
+            s.rt(owner)
+
+        s.add("connect", cli)
+        seat0 = s.bind(cli, "seat0", "wl_seat", 9)
+        tseat = s.n("tseat")
+        s.add("bind", cli, tseat, "wl_seat@1", min(9, self.gl["wl_seat"]))
+        s.rt(cli)
+        w = self._window(s, cli, "sw")
+        ptr0 = s.n("ptr0")
+        s.req("%s.get_pointer" % seat0, "new:" + ptr0)
+        tptr = None
+        if vptr is not None:
+            tptr = s.n("tptr")
+            s.req("%s.get_pointer" % tseat, "new:" + tptr)
+        s.rt(cli)
+        s.ctl("ptr_move", ("focused", "content"))
+        s.ctl("ptr_press")
+        if vptr is not None:
+            s.req("%s.motion_absolute" % vptr, "u:10", "u:100", "u:100", "u:200", "u:200")
+            s.req("%s.button" % vptr, "u:11", "u:272", "u:1")
+            s.req("%s.frame" % vptr)
+            s.rt(owner)
+        s.rt(cli, 2)
+
+        cleanup = []
+        mode = rng.choice(["constraint", "inhibitor", "tablet", "drag", "popup"])
+        if mode == "constraint" and "zwp_pointer_constraints_v1" in self.gl:
+            pc = s.bind(cli, "pc", "zwp_pointer_constraints_v1", 1)
+            for tag, p in (("c0", ptr0), ("c1", tptr)):
+                if p is None:
+                    continue
+                co = s.n(tag)
+                meth = rng.choice(["lock_pointer", "confine_pointer"])
+                s.req("%s.%s" % (pc, meth), "new:" + co, "o:" + w.surf, "o:" + p,
+                      "o:null", "u:%d" % rng.choice([1, 2]))
+                cleanup.append(co)
+            if rng.random() < 0.4:
+                s.req("%s.destroy" % pc)
+        elif mode == "inhibitor":
+            if "zwp_keyboard_shortcuts_inhibit_manager_v1" in self.gl:
+                ksi = s.bind(cli, "ksi", "zwp_keyboard_shortcuts_inhibit_manager_v1", 1)
+                for tag, st in (("si0", seat0), ("si1", tseat)):
+                    inh = s.n(tag)
+                    s.req("%s.inhibit_shortcuts" % ksi, "new:" + inh, "o:" + w.surf, "o:" + st)
+                    cleanup.append(inh)
+            if "zwp_idle_inhibit_manager_v1" in self.gl:
+                ii = s.bind(cli, "ii", "zwp_idle_inhibit_manager_v1", 1)
+                iinh = s.n("iinh")
+                s.req("%s.create_inhibitor" % ii, "new:" + iinh, "o:" + w.surf)
+                cleanup.append(iinh)
+        elif mode == "tablet" and "zwp_tablet_manager_v2" in self.gl:
+            s.ctl("add", "tablet")
+            tm = s.bind(cli, "tm", "zwp_tablet_manager_v2", 1)
+            ts0 = s.n("ts0")
+            ts1 = s.n("ts1")
+            s.req("%s.get_tablet_seat" % tm, "new:" + ts0, "o:" + seat0)
+            s.req("%s.get_tablet_seat" % tm, "new:" + ts1, "o:" + tseat)
+            s.ctl("tool_in", "pen", ("focused", "content"))
+            s.ctl("tool_down", "pen")
+            cleanup.extend([ts0, ts1])
+        elif mode == "drag" and "wl_data_device_manager" in self.gl:
+            ddm = s.bind(cli, "ddm", "wl_data_device_manager", 3)
+            dd = s.n("dd")
+            s.req("%s.get_data_device" % ddm, "new:" + dd, "o:" + tseat)
+            src = self._source(s, cli, ddm, ["text/plain"])
+            bref = tptr or ptr0
+            s.req("%s.start_drag" % dd, "o:" + src, "o:" + w.surf, "o:null",
+                  "u:$ev:%s.button.0" % bref)
+            cleanup.extend([src, dd])
+        elif mode == "popup":
+            wm = s.glob(cli, "wm", "xdg_wm_base", 5)
+            bref = tptr or ptr0
+            ps, pxs, pop = self._popup(s, cli, wm, w.xs, tseat, "u:$ev:%s.button.0" % bref, "pop")
+            cleanup.extend([pop, pxs, ps])
+        s.rt(cli)
+
+        # destroy the transient seat while objects referencing it are live
+        act = rng.randrange(3)
+        if act == 0:
+            s.req("%s.destroy" % ts)
+            s.rt(owner)
+        elif act == 1:
+            s.req("%s.destroy" % tsm)
+            s.req("%s.destroy" % ts)
+            s.rt(owner)
+        else:
+            s.add("disconnect", owner)
+        s.ctl("ptr_move", ("focused", "center"))
+        s.ctl("kbd_tap", "KEY_A")
+        s.ctl("ptr_release")
+        if mode == "tablet":
+            s.ctl("tool_up", "pen")
+            s.ctl("tool_out", "pen")
+        s.rt(cli)
+        for obj in cleanup:
+            if rng.random() < 0.7:
+                s.req("%s.destroy" % obj)
+        s.rt(cli)
+
+    def _wlr_out(self, s, free, xfree):
+        """wlroots output lifetime/ordering: unplug or reconfigure an output
+        during an active drag, popup grab, or mapped layer surface."""
+        rng = s.rng
+        c = free[0]
+        s.ctl("add", "ptr")
+        s.ctl("create_output")
+        s.add("connect", c)
+        seat = s.bind(c, "seat", "wl_seat", 9)
+        out1 = s.n("out1")
+        s.add("bind", c, out1, "wl_output@1", min(4, self.gl["wl_output"]))
+        s.rt(c)
+        ptr = s.n("ptr")
+        s.req("%s.get_pointer" % seat, "new:" + ptr)
+        w = self._window(s, c, "ow")
+        wm = s.glob(c, "wm", "xdg_wm_base", 5)
+
+        mode = rng.choice(["layer", "layer_popup", "drag", "popup"])
+        ls = lsurf = pop = None
+        if mode in ("layer", "layer_popup"):
+            lsh = s.bind(c, "lsh", "zwlr_layer_shell_v1", min(5, self.gl["zwlr_layer_shell_v1"]))
+            comp = s.glob(c, "comp", "wl_compositor", 6)
+            lsurf = s.n("lsurf")
+            ls = s.n("ls")
+            s.req("%s.create_surface" % comp, "new:" + lsurf)
+            s.req("%s.get_layer_surface" % lsh, "new:" + ls, "o:" + lsurf, "o:" + out1,
+                  "u:%d" % rng.choice([2, 3]), sq("wlfz_layer"))
+            s.req("%s.set_size" % ls, "u:200", "u:60")
+            s.req("%s.set_anchor" % ls, "u:%d" % rng.choice([1, 5, 13, 15]))
+            s.req("%s.set_exclusive_zone" % ls, "i:%d" % rng.choice([0, 30, -1]))
+            s.req("%s.set_keyboard_interactivity" % ls, "u:%d" % rng.choice([0, 1, 2]))
+            s.req("%s.commit" % lsurf)
+            s.rt(c)
+            s.req("%s.ack_configure" % ls, "u:$ev!:%s.configure.0" % ls)
+            lb = self._small_buffer(s, c, "lb", 60)
+            s.req("%s.attach" % lsurf, "o:" + lb, "i:0", "i:0")
+            s.req("%s.damage_buffer" % lsurf, "i:0", "i:0", "i:60", "i:60")
+            s.req("%s.commit" % lsurf)
+            s.rt(c)
+            if mode == "layer_popup":
+                _, _, pop = self._popup(s, c, wm, None, None, None, "lpop")
+                s.req("%s.get_popup" % ls, "o:" + pop)
+                s.rt(c)
+        elif mode == "drag" and "wl_data_device_manager" in self.gl:
+            ddm = s.bind(c, "ddm", "wl_data_device_manager", 3)
+            dd = s.n("dd")
+            s.req("%s.get_data_device" % ddm, "new:" + dd, "o:" + seat)
+            s.ctl("ptr_move", ("focused", "content"))
+            s.ctl("ptr_press")
+            s.rt(c, 2)
+            src = self._source(s, c, ddm, ["text/plain"])
+            s.req("%s.start_drag" % dd, "o:" + src, "o:" + w.surf, "o:null",
+                  "u:$ev:%s.button.0" % ptr)
+            s.rt(c)
+        else:
+            s.ctl("ptr_move", ("focused", "content"))
+            s.ctl("ptr_press")
+            s.rt(c, 2)
+            _, _, pop = self._popup(s, c, wm, w.xs, seat, "u:$ev:%s.button.0" % ptr, "opop")
+
+        # mid-operation output unplug or realistic reconfigure
+        act = rng.randrange(4)
+        if act < 2:
+            s.ctl("output_unplug", "HEADLESS-2")
+        elif act == 2:
+            s.ctl("output_mode", "HEADLESS-2",
+                  rng.choice(["1920x1080@60Hz", "1280x800@60Hz", "1024x768@75Hz"]))
+            s.ctl("output_scale", "HEADLESS-2", rng.choice(["1", "1.5", "2"]))
+        else:
+            s.ctl("output_transform", "HEADLESS-1", rng.choice(["90", "180", "270", "normal"]))
+        s.rt(c)
+        if ls and rng.random() < 0.5:
+            s.req("%s.set_size" % ls, "u:120", "u:40")
+            s.req("%s.commit" % lsurf)
+        if mode in ("drag", "popup"):
+            s.ctl("ptr_move", ("focused", "center"))
+            s.ctl("ptr_release")
+        s.rt(c)
+        if pop:
+            s.req("%s.destroy" % pop)
+        if ls:
+            s.req("%s.destroy" % ls)
+        s.rt(c)
+
+    def _wlr_hotplug(self, s, free, xfree):
+        """wlroots input hotplug mid-gesture or mid-drag: unplug and re-add
+        pointer, touch, or tablet while a gesture or drag is active."""
+        rng = s.rng
+        c = free[0]
+        mode = rng.choice(["swipe", "pinch", "hold", "ptr_drag", "touch_drag", "tablet"])
+        dev = "touch" if mode == "touch_drag" else ("tablet" if mode == "tablet" else "ptr")
+        s.ctl("add", dev)
+        s.add("connect", c)
+        seat = s.bind(c, "seat", "wl_seat", 9)
+        s.rt(c)
+        self._window(s, c, "hw")
+        if mode in ("swipe", "pinch", "hold"):
+            ptr = s.n("ptr")
+            s.req("%s.get_pointer" % seat, "new:" + ptr)
+            if "zwp_pointer_gestures_v1" in self.gl:
+                pg = s.bind(c, "pg", "zwp_pointer_gestures_v1", min(3, self.gl["zwp_pointer_gestures_v1"]))
+                g = s.n("gest")
+                s.req("%s.get_%s_gesture" % (pg, mode), "new:" + g, "o:" + ptr)
+            s.rt(c)
+            s.ctl("ptr_move", ("focused", "content"))
+            if mode == "swipe":
+                s.ctl("swipe_begin", rng.choice([3, 4]))
+                s.ctl("swipe_update", rng.choice([-40, 40]), rng.choice([-20, 20]))
+            elif mode == "pinch":
+                s.ctl("pinch_begin", rng.choice([2, 3]))
+                s.ctl("pinch_update", 10, -10, "1.5", "15")
+            else:
+                s.ctl("hold_begin", rng.choice([1, 3]))
+            s.rt(c)
+            s.ctl("unplug", "ptr")
+            s.rt(c)
+            if rng.random() < 0.7:
+                s.ctl("add", "ptr")
+                if mode == "swipe":
+                    s.ctl("swipe_end", rng.random() < 0.5)
+                elif mode == "pinch":
+                    s.ctl("pinch_end", rng.random() < 0.5)
+                else:
+                    s.ctl("hold_end", rng.random() < 0.5)
+        elif mode == "ptr_drag":
+            ptr = s.n("ptr")
+            s.req("%s.get_pointer" % seat, "new:" + ptr)
+            if "wl_data_device_manager" in self.gl:
+                ddm = s.bind(c, "ddm", "wl_data_device_manager", 3)
+                dd = s.n("dd")
+                s.req("%s.get_data_device" % ddm, "new:" + dd, "o:" + seat)
+            s.ctl("ptr_move", ("focused", "content"))
+            s.ctl("ptr_press")
+            s.rt(c, 2)
+            s.ctl("unplug", "ptr")
+            s.rt(c)
+            s.ctl("add", "ptr")
+            s.ctl("ptr_move", ("focused", "center"))
+        elif mode == "touch_drag":
+            tch = s.n("tch")
+            s.req("%s.get_touch" % seat, "new:" + tch)
+            s.rt(c)
+            s.ctl("touch_down", ("focused", "content"))
+            s.ctl("touch_motion", ("focused", "center"))
+            s.rt(c)
+            s.ctl("unplug", "touch")
+            s.rt(c)
+            s.ctl("add", "touch")
+        else:
+            if "zwp_tablet_manager_v2" in self.gl:
+                tm = s.bind(c, "tm", "zwp_tablet_manager_v2", 1)
+                ts = s.n("tseat")
+                s.req("%s.get_tablet_seat" % tm, "new:" + ts, "o:" + seat)
+            s.rt(c)
+            s.ctl("tool_in", "pen", ("focused", "content"))
+            s.ctl("tool_down", "pen")
+            s.rt(c)
+            s.ctl("unplug", "tablet")
+            s.rt(c)
+            s.ctl("add", "tablet")
+        s.rt(c)
+
+    def _wlr_mgr(self, s, free, xfree):
+        """Protocol-manager destroy orderings in wlroots: destroy manager
+        globals before child objects are used/destroyed, plus wl_fixes
+        ack_global_remove when v2 is advertised."""
+        rng = s.rng
+        c = free[0]
+        s.add("connect", c)
+        seat = s.bind(c, "seat", "wl_seat", 9)
+        s.rt(c)
+        ptr = s.n("ptr")
+        s.req("%s.get_pointer" % seat, "new:" + ptr)
+        w = self._window(s, c, "mw", full=False)
+        children = []
+        if "zwp_pointer_constraints_v1" in self.gl and rng.random() < 0.7:
+            pc = s.bind(c, "pc", "zwp_pointer_constraints_v1", 1)
+            co = s.n("co")
+            s.req("%s.lock_pointer" % pc, "new:" + co, "o:" + w.surf, "o:" + ptr, "o:null", "u:1")
+            s.req("%s.destroy" % pc)     # manager destroyed while constraint lives
+            children.append(("co", co))
+        if "zwp_keyboard_shortcuts_inhibit_manager_v1" in self.gl and rng.random() < 0.7:
+            ksi = s.bind(c, "ksi", "zwp_keyboard_shortcuts_inhibit_manager_v1", 1)
+            inh = s.n("inh")
+            s.req("%s.inhibit_shortcuts" % ksi, "new:" + inh, "o:" + w.surf, "o:" + seat)
+            s.req("%s.destroy" % ksi)    # manager destroyed while inhibitor lives
+            children.append(("inh", inh))
+        if "zwp_idle_inhibit_manager_v1" in self.gl and rng.random() < 0.7:
+            ii = s.bind(c, "ii", "zwp_idle_inhibit_manager_v1", 1)
+            iinh = s.n("iinh")
+            s.req("%s.create_inhibitor" % ii, "new:" + iinh, "o:" + w.surf)
+            s.req("%s.destroy" % ii)     # manager destroyed while idle inhibitor lives
+            children.append(("iinh", iinh))
+        if "zwlr_layer_shell_v1" in self.gl and rng.random() < 0.6:
+            lsh = s.bind(c, "lsh", "zwlr_layer_shell_v1", min(5, self.gl["zwlr_layer_shell_v1"]))
+            comp = s.glob(c, "comp", "wl_compositor", 6)
+            lsurf = s.n("mlsurf")
+            ls = s.n("mls")
+            s.req("%s.create_surface" % comp, "new:" + lsurf)
+            s.req("%s.get_layer_surface" % lsh, "new:" + ls, "o:" + lsurf, "o:null", "u:2", sq("wlfz_mgr"))
+            s.req("%s.set_size" % ls, "u:100", "u:40")
+            s.req("%s.commit" % lsurf)
+            s.req("%s.destroy" % lsh)    # layer shell destroyed before configure/commit
+            children.append(("ls", ls))
+        if "zwlr_output_manager_v1" in self.gl and rng.random() < 0.6:
+            om = s.bind(c, "om", "zwlr_output_manager_v1", min(4, self.gl["zwlr_output_manager_v1"]))
+            s.rt(c)
+            cfg = s.n("mcfg")
+            s.req("%s.create_configuration" % om, "new:" + cfg, "u:$ev:%s.done.0" % om)
+            s.req("%s.stop" % om)        # manager stopped before cfg.destroy
+            children.append(("cfg", cfg))
+        if self.gl.get("wl_fixes", 0) >= 2 and rng.random() < 0.5:
+            fx = s.bind(c, "fx", "wl_fixes", 2)
+            s.req("%s.ack_global_remove" % fx, "o:%s_registry" % c,
+                  "u:$ev:%s_registry.global_remove.0" % c)
+            s.req("%s.destroy" % fx)
+        s.rt(c)
+        # use or destroy children after their managers are gone
+        rng.shuffle(children)
+        for kind, obj in children:
+            if kind == "co" and rng.random() < 0.5:
+                s.req("%s.set_cursor_position_hint" % obj, "f:20", "f:20")
+            s.req("%s.destroy" % obj)
         s.rt(c)
 
     def _xsel(self, s, free, xfree):
