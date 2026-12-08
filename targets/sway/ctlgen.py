@@ -243,7 +243,7 @@ def gen(r: random.Random) -> str:
         return o + r.choice(["scale_filter " + r.choice(["linear", "nearest", "smart"]), "adaptive_sync " + r.choice(["on", "off", "toggle"]),
             "subpixel " + r.choice(["rgb", "bgr", "none"]), "render_bit_depth " + r.choice(["6", "8", "10"]),
             "max_render_time " + r.choice(["off", "0", "5"]), "allow_tearing " + r.choice(["yes", "no"])])
-    sp = "seat " + r.choice(["*", "seat0", "-"]) + " "
+    sp = "seat " + r.choice(["*", "seat0", "seat1", "-"]) + " "
     if t == 33:
         return sp + "cursor " + r.choice(["move %d %d" % (r.randint(-99999, 99999), r.randint(-99999, 99999)), "set %s %s" % (_num(r, 0, 99999), _num(r, 0, 99999)),
             "%s %s" % (r.choice(["press", "release"]), r.choice(["button1", "button3", "button4", "button5", "button8", "BTN_LEFT", "BTN_RIGHT", "BTN_MIDDLE", "BTN_SIDE"]))])
@@ -338,11 +338,42 @@ SYNTH_IDS = ["0:0:wlfz_synth_%s_%d" % (k, n) for k in ("kbd", "ptr", "touch") fo
 
 
 def gen_synth(r: random.Random) -> str:
-    t = r.randrange(35)
+    t = r.randrange(37)
     touch = "synth " + r.choice(["touch"] * 5 + ["touch2"]) + " "
     ptr = "synth " + r.choice(["ptr"] * 5 + ["ptr2"]) + " "
     kbd = "synth " + r.choice(["kbd"] * 4 + ["kbd2"]) + " "
     tool = "synth tablet %s " % r.choice(TOOLS)
+    if t == 35:
+        # multi-seat concurrency: drag on seat0 while seat1 holds a button/touch/tool
+        return r.choice([
+            "synth ptr2 press BTN_LEFT; synth ptr drag BTN_LEFT %s %s; synth ptr2 release BTN_LEFT"
+            % (_pos(r), _pos2(r)),
+            "synth touch2 down 0 %s; synth ptr drag BTN_LEFT %s %s; synth touch2 up 0"
+            % (_pos(r), _pos(r), _pos2(r)),
+            "synth ptr press BTN_LEFT; synth ptr2 click BTN_RIGHT %s; synth ptr release BTN_LEFT"
+            % _pos(r),
+            "%sdown %s; synth ptr2 drag BTN_LEFT %s %s; %sup"
+            % (tool, _pos(r), _pos(r), _pos2(r), tool),
+            "synth ptr2 press BTN_LEFT; synth touch drag %s %s; synth ptr2 release BTN_LEFT"
+            % (_pos(r), _pos2(r)),
+        ])
+    if t == 36:
+        # multi-seat concurrency: binding on seat1's keyboard followed by ctl
+        bind_keys = r.choice([
+            "KEY_LEFTMETA KEY_F",
+            "KEY_LEFTMETA KEY_LEFTSHIFT KEY_SPACE",
+            "KEY_LEFTMETA KEY_1",
+            "KEY_LEFTMETA KEY_2",
+            "KEY_LEFTMETA KEY_LEFT",
+            "KEY_LEFTMETA KEY_RIGHT",
+            "KEY_LEFTMETA KEY_MINUS",
+            "KEY_LEFTMETA KEY_Q",
+        ])
+        follow = r.choice([
+            "focus next", "floating toggle", "layout tabbed", "move scratchpad",
+            "workspace 2", "fullscreen toggle", "seat seat1 cursor move 40 20",
+        ])
+        return "synth kbd2 tap %s; %s" % (bind_keys, follow)
     if t >= 33:
         # start a drag/grab and immediately reconfigure or unplug an output
         start = r.choice([

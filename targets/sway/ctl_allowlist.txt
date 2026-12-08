@@ -88,13 +88,13 @@ output (\*|HEADLESS-[0-9]{1,2}) render_bit_depth (6|8|10)
 output (\*|HEADLESS-[0-9]{1,2}) max_render_time (off|[0-9]{1,2})
 output (\*|HEADLESS-[0-9]{1,2}) allow_tearing (yes|no)
 # ---- seat / cursor (virtual input only) ----
-seat (\*|seat0|-) cursor (move -?[0-9]{1,5} -?[0-9]{1,5}|set [0-9]{1,5} [0-9]{1,5}|(press|release) (button[1-9]|BTN_(LEFT|RIGHT|MIDDLE|SIDE|EXTRA)))
-seat (\*|seat0|-) hide_cursor ([0-9]{1,5}|when-typing (enable|disable))
-seat (\*|seat0|-) idle_(inhibit|wake) (keyboard|pointer|touch|tablet_pad|tablet_tool|switch)( (keyboard|pointer|touch|tablet_pad|tablet_tool|switch)){0,5}
-seat (\*|seat0|-) shortcuts_inhibitor (enable|disable|activate|deactivate|toggle)
-seat (\*|seat0|-) xcursor_theme default( [0-9]{1,2})?
-seat (\*|seat0|-) pointer_constraint (enable|disable|escape)
-seat (\*|seat0|-) keyboard_grouping (none|smart)
+seat (\*|seat0|seat1|-) cursor (move -?[0-9]{1,5} -?[0-9]{1,5}|set [0-9]{1,5} [0-9]{1,5}|(press|release) (button[1-9]|BTN_(LEFT|RIGHT|MIDDLE|SIDE|EXTRA)))
+seat (\*|seat0|seat1|-) hide_cursor ([0-9]{1,5}|when-typing (enable|disable))
+seat (\*|seat0|seat1|-) idle_(inhibit|wake) (keyboard|pointer|touch|tablet_pad|tablet_tool|switch)( (keyboard|pointer|touch|tablet_pad|tablet_tool|switch)){0,5}
+seat (\*|seat0|seat1|-) shortcuts_inhibitor (enable|disable|activate|deactivate|toggle)
+seat (\*|seat0|seat1|-) xcursor_theme default( [0-9]{1,2})?
+seat (\*|seat0|seat1|-) pointer_constraint (enable|disable|escape)
+seat (\*|seat0|seat1|-) keyboard_grouping (none|smart)
 floating_modifier (none|Mod1|Mod4|Shift|Control)( (normal|inverse))?
 # ---- synth: synthetic input devices (builds with synth-input.patch) ----
 # POS = X Y | @cursor | @ws[:BOX] | @output:N[:BOX] |
@@ -155,4 +155,4 @@ titlebar_border_thickness [0-9]
 mouse_warping (output|container|none)
 workspace_auto_back_and_forth (yes|no)
 workspace( --no-auto-back-and-forth)? (number )?[0-9]:?[a-z]{0,8}
-seat (\*|seat0|-) idle_(inhibit|wake) (keyboard|pointer|touch|tablet_pad|tablet_tool|switch)( (keyboard|pointer|touch|tablet_pad|tablet_tool|switch)){0,5}
+seat (\*|seat0|seat1|-) idle_(inhibit|wake) (keyboard|pointer|touch|tablet_pad|tablet_tool|switch)( (keyboard|pointer|touch|tablet_pad|tablet_tool|switch)){0,5}

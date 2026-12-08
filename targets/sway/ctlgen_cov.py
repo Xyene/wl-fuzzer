@@ -231,7 +231,7 @@ def gen_setting(r):
     if t == 8:
         return "workspace " + r.choice(["--no-auto-back-and-forth ", ""]) + \
             r.choice(["number 1:web", "number 2", "3:mail", "number 4:chat"])
-    return "seat %s %s %s" % (r.choice(["seat0", "*"]), r.choice(["idle_inhibit", "idle_wake"]),
+    return "seat %s %s %s" % (r.choice(["seat0", "seat1", "*"]), r.choice(["idle_inhibit", "idle_wake"]),
                               " ".join(r.sample(["keyboard", "pointer", "touch", "tablet_tool",
                                                  "tablet_pad", "switch"], r.randint(1, 3))))
 
