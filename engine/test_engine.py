@@ -489,5 +489,27 @@ waits_left = [int(l.fields[0]) for l in p_rel.lines if l.kind == "wait"]
 check("enforce_reload_cap", len(reloads_left) == 1)
 check("enforce_reload_wait_charge", waits_left == [Mutator.MAX_WAIT_MS - Mutator.RELOAD_WAIT_MS])
 
+# client death header: truncate dead tail ops or move killing op to tail
+from mutate import strip_died_header
+p_dead = Program.parse(
+    "# wlfz v1\n# wlfz-died: c0@3\n"
+    "connect c0\n"
+    "bind c0 comp wl_compositor 6\n"
+    "raw c0 deadbeef\n"
+    "roundtrip c0\n"
+    "req comp.create_surface new:s0\n"
+    "req s0.commit\n")
+p_t = p_dead.copy()
+d_map = strip_died_header(p_t)
+check("died_header_parsed", d_map == {"c0": 3})
+m_lim._prune_client_death(p_t, d_map, mode="truncate")
+check("died_truncate_drops_tail",
+      not any(l.kind == "req" for l in p_t.lines))
+p_m = p_dead.copy()
+d_map2 = strip_died_header(p_m)
+m_lim._prune_client_death(p_m, d_map2, mode="move")
+op_kinds = [l.kind for l in p_m.lines if l.is_op]
+check("died_move_puts_kill_at_tail", op_kinds[-1] == "raw")
+
 print("\n%d passed, %d failed" % (PASS, FAIL))
 sys.exit(1 if FAIL else 0)

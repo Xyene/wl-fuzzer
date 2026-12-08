@@ -388,9 +388,12 @@ class LazyPrograms:
 
 X11_OP = re.compile(r"^[ \t]*x11[ \t]", re.M)
 # corpus files name the instance variant that found them (a comment, which
-# the client skips), for cmin to replay them on it
+# the client skips), for cmin to replay them on it, and any client death
+# op indices (`# wlfz-died: c0@112`) for the mutator to prune dead tail ops
 VARIANT_HDR = "# wlfz-variant: "
 VARIANT_RE = re.compile(r"^# wlfz-variant: (\S+)[ \t]*$", re.M)
+DIED_HDR = "# wlfz-died: "
+DIED_RE = re.compile(r"^# wlfz-died: ([^\n]+)$", re.M)
 
 
 def with_variant_header(text, variant):
@@ -401,6 +404,43 @@ def with_variant_header(text, variant):
         at = 1 if lines and lines[0].strip() == "# wlfz v1" else 0
         lines.insert(at, VARIANT_HDR + variant)
     return "\n".join(lines)
+
+
+def with_died_header(text, died):
+    """Program text with its client-death header (any inherited one dropped)
+    naming `died` (e.g. 'c0@112 c1@45'), after '# wlfz v1' / variant."""
+    lines = [l for l in text.split("\n") if not l.startswith(DIED_HDR)]
+    if died:
+        at = 1 if lines and lines[0].strip() == "# wlfz v1" else 0
+        if at < len(lines) and lines[at].startswith(VARIANT_HDR):
+            at += 1
+        lines.insert(at, DIED_HDR + died)
+    return "\n".join(lines)
+
+
+def client_deaths(results):
+    """Extract earliest death op_index per client from wlfz-client result
+    JSON (`protocol_errors` and `client_dead`), ignoring deaths at or after
+    ops_total (implicit final sync). Returns 'c0@12 c1@34' or None."""
+    if not results or not isinstance(results[0], dict):
+        return None
+    r = results[0]
+    nt = int(r.get("ops_total", 0) or 0)
+    if nt <= 0:
+        return None
+    first = {}
+    for key in ("protocol_errors", "client_dead"):
+        for e in r.get(key) or ():
+            if not isinstance(e, dict):
+                continue
+            c = e.get("client")
+            idx = e.get("op_index")
+            if isinstance(c, str) and c and isinstance(idx, int) and 0 <= idx < nt:
+                if c not in first or idx < first[c]:
+                    first[c] = idx
+    if not first:
+        return None
+    return " ".join("%s@%d" % (c, first[c]) for c in sorted(first))
 
 
 def program_variant(text):
@@ -902,9 +942,10 @@ class Worker:
                             pass
         return progs
 
-    def save_corpus(self, prog, tag, found=True):
+    def save_corpus(self, prog, tag, found=True, died=None):
         """Save prog to the corpus; `found`: on this instance, whose
-        variant its header then names (else, a seed: as it is)."""
+        variant and client-death op indices its headers then name (else,
+        a seed: as it is)."""
         if getattr(self, "ndebug_spec", None) is not None:
             return None    # an NDEBUG worker only reads the corpus
         # monotonic per-worker counter avoids an O(n) listdir on every save
@@ -914,7 +955,11 @@ class Worker:
         tmp = os.path.join(self.corpus_dir, "." + fn)
         with open(tmp, "w") as f:
             text = prog.serialize()
-            f.write(with_variant_header(text, self.variant) if found else text)
+            if found:
+                text = with_variant_header(text, self.variant)
+                d_hdr = died if died is not None else getattr(self, "_last_died", None)
+                text = with_died_header(text, d_hdr)
+            f.write(text)
         os.replace(tmp, os.path.join(self.corpus_dir, fn))  # atomic; readers skip partials
         if fn not in self._corpus_names:
             self._corpus_names.add(fn)
@@ -1062,6 +1107,7 @@ class Worker:
         if self.coverage:
             self.bk.cov_reset()
         self._cp_viol, self._cp_state = [], None
+        self._last_died = None
         env = None
         if self.state_fn:
             try:
@@ -1096,6 +1142,7 @@ class Worker:
         if lv:
             self._cp_viol = sorted(set(self._cp_viol) | set(lv))
         if results:
+            self._last_died = client_deaths(results)
             try:
                 self.rq.account(prog, results[0], self.model)
             except Exception:
