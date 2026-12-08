@@ -92,13 +92,18 @@ for c in ("output * unplug", "reload now", "output - unplug now", "[title=x] rel
           "bar bar-0 swaybar_command foot", "bar bar-0 status_command date",
           "bar bar-0 mode toggle", "bar wlfz-new hidden_state show",
           "output * bg /etc/passwd fill", "for_window [app_id=x] kill", 'mode "resize',
-          'mode "resize; kill', "unbindsym Mod4+Return", "unbindswitch lid:on",
+          'mode "resize; kill', "unbindsym Mod4+Return", "unbindswitch foo:on",
+          "bindgesture swipe:3:up exec foot", "unbindgesture swipe:1:up",
           "input type:keyboard xkb_options altwin:swap_lalt_lwin"):
     check("denied %r" % c, not policy_ok(c))
 for c in ("kill, kill", "[app_id=\"x\"] floating enable, move scratchpad; focus left",
           "focus left;focus right", "input type:keyboard xkb_switch_layout next",
           "bar mode toggle bar-0", "mode default", "output * bg #222222 solid_color",
-          "bindsym --locked Mod4+Control+k nop wlfz_rt0"):
+          "bindsym --locked Mod4+Control+k nop wlfz_rt0",
+          "bindswitch --reload lid:on nop wlfz_rt0",
+          "unbindswitch --reload lid:on",
+          "bindgesture --exact swipe:3:up nop wlfz_rt1",
+          "unbindgesture swipe:3:up"):
     check("allowed %r" % c, policy_ok(c))
 
 cov = [ctlgen_cov.gen(r, xwl=i % 2 == 0) for i in range(20000)]
@@ -110,6 +115,8 @@ check("cov_commands_pass_policy (%d)" % len(cov), not bad, bad[:10])
 for fam, pat in (("chain_comma", r".*, ?\S.*"), ("chain_semicolon", r".*; ?\S.*"),
                  ("input", r"input .*"), ("bar", r"bar .*"), ("mode", r"mode .*"),
                  ("bindsym", r"bindsym .*"), ("unbind", r"unbind.*"),
+                 ("bindgesture", r"bindgesture .*"), ("unbindgesture", r"unbindgesture .*"),
+                 ("unbindswitch", r"unbindswitch .*"),
                  ("bg", r"output .* (bg|background) .*"), ("criteria_class", r"\[.*class=.*")):
     check("cov_gen_%s" % fam, any(re.fullmatch(pat, c) for c in cov))
 check("cov_chain_max", max(len(split_commands(c)) for c in cov) == CHAIN_MAX)

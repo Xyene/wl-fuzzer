@@ -159,11 +159,22 @@ BOUND = ["nop " + n for n in NOPS] + ["focus left", "focus parent", "floating to
                                       "workspace back_and_forth", "mode default"]
 
 
+GESTURES = [
+    "swipe:3:up", "swipe:3:down", "swipe:3:left", "swipe:3:right",
+    "swipe:4:up", "swipe:4:down", "pinch:2:inward", "pinch:2:outward",
+    "pinch:2:clockwise", "pinch:3:counterclockwise", "hold:2", "hold:3", "hold:4",
+]
+GESTURE_BOUND = ["nop " + n for n in NOPS] + [
+    "focus left", "focus parent", "floating toggle", "layout tabbed",
+    "layout toggle split", "workspace back_and_forth",
+]
+
+
 def gen_bind(r):
     flags = "".join(" " + f for f in r.sample(["--release", "--locked", "--no-repeat",
                                                "--to-code", "--inhibited", "--no-warn"],
                                               r.choice([0, 0, 1, 2])))
-    t = r.randrange(6)
+    t = r.randrange(9)
     if t < 2:
         return "bindsym%s %s %s" % (flags, r.choice(KEYS), r.choice(BOUND))
     if t == 2:
@@ -172,11 +183,17 @@ def gen_bind(r):
         return "bindcode%s %s %s" % (flags.replace(" --to-code", ""), r.choice(CODES), r.choice(BOUND))
     if t == 4:
         return "unbindcode " + r.choice(CODES)
-    # every switch state is bound (instance.py, variants): rebinding one
-    # to a nop keeps it harmless, and none is ever unbound
     sw = r.choice(["lid:on", "lid:off", "lid:toggle", "tablet:on", "tablet:off"])
-    return "bindswitch%s %s %s" % (r.choice(["", " --locked", " --no-warn"]), sw,
-                                   r.choice(["nop " + n for n in NOPS]))
+    if t == 5:
+        sflags = "".join(" " + f for f in r.sample(["--locked", "--reload", "--no-warn"],
+                                                   r.choice([0, 1, 1, 2])))
+        return "bindswitch%s %s %s" % (sflags, sw, r.choice(["nop " + n for n in NOPS]))
+    if t == 6:
+        return "unbindswitch%s %s" % (r.choice(["", " --locked", " --reload"]), sw)
+    if t == 7:
+        gflags = "".join(" " + f for f in r.sample(["--exact", "--no-warn"], r.choice([0, 0, 1])))
+        return "bindgesture%s %s %s" % (gflags, r.choice(GESTURES), r.choice(GESTURE_BOUND))
+    return "unbindgesture%s %s" % (r.choice(["", " --exact"]), r.choice(GESTURES))
 
 
 # ---- output and settings -------------------------------------------------------

@@ -141,7 +141,10 @@ bindsym( --(release|locked|no-repeat|to-code|inhibited|no-warn)){0,2} (Mod4\+Con
 bindcode( --(release|locked|no-repeat|inhibited|no-warn)){0,2} (Mod4\+Control\+45|Mod4\+Shift\+47|Mod1\+69|118|Mod4\+29) (nop wlfz_rt[0-2]|focus (left|parent)|floating toggle|layout (tabbed|toggle split)|kill|workspace back_and_forth|mode default)
 unbindsym( --to-code| --release)? (Mod4\+Control\+k|Mod4\+Shift\+F2|Mod1\+F3|Mod4\+Mod1\+a|Mod4\+y|Mod4\+Control\+period)
 unbindcode (Mod4\+Control\+45|Mod4\+Shift\+47|Mod1\+69|118|Mod4\+29)
-bindswitch( --(locked|no-warn))? (lid|tablet):(on|off|toggle) nop wlfz_rt[0-2]
+bindswitch( --(locked|reload|no-warn)){0,2} (lid|tablet):(on|off|toggle) nop wlfz_rt[0-2]
+unbindswitch( --(locked|reload))? (lid|tablet):(on|off|toggle)
+bindgesture( --(exact|no-warn)){0,2} (swipe:[3-5]:(up|down|left|right)|pinch:[2-4]:(inward|outward|clockwise|counterclockwise)|hold:[2-4]) (nop wlfz_rt[0-2]|focus (left|parent)|floating toggle|layout (tabbed|toggle split)|workspace back_and_forth)
+unbindgesture( --exact)? (swipe:[3-5]:(up|down|left|right)|pinch:[2-4]:(inward|outward|clockwise|counterclockwise)|hold:[2-4])
 # output: solid colour backgrounds (swaybg_command is "-": nothing runs),
 # colour profile and HDR settings, the subpixel and position forms
 output (\*|HEADLESS-[0-9]{1,2}) (bg|background) #[0-9a-f]{6} solid_color

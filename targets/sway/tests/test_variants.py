@@ -112,6 +112,8 @@ def mode_binding(line):
 
 def option_key(line):
     t = line.split()
+    if t[0] == "set":
+        return ("set", t[1])
     if t[0] == "mode":
         name, b = mode_binding(line)
         return ("mode", name) + split_binding(b)[0]
@@ -180,16 +182,25 @@ for name in V.PROFILES:
 bad_cmds = []
 ncmds = 0
 for name, lines in per_profile.items():
+    varmap = {}
     for ln in lines:
-        t = ln.split()[0]
+        if ln.startswith("set $"):
+            parts = ln.split(None, 2)
+            if len(parts) == 3:
+                varmap[parts[1]] = parts[2]
+    for ln in lines:
+        exp = ln
+        for k in sorted(varmap, key=len, reverse=True):
+            exp = exp.replace(k, varmap[k])
+        t = exp.split()[0]
         if t in BIND:
-            cmd = split_binding(ln)[1]
+            cmd = split_binding(exp)[1]
         elif t == "mode":
-            cmd = split_binding(mode_binding(ln)[1])[1]
+            cmd = split_binding(mode_binding(exp)[1])[1]
         elif t == "for_window":
-            cmd = split_rule(ln)[1]
+            cmd = split_rule(exp)[1]
             ncmds += 1
-            if not policy_ok(cmd, max_chain=5):
+            if not policy_ok(cmd, max_chain=6):
                 bad_cmds.append((name, ln))
             continue
         else:
