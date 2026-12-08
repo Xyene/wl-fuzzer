@@ -108,6 +108,32 @@ def _digest(path):
     return h.digest()
 
 
+def install_fingerprint(build=None, root=None):
+    """Content hash of bin/sway and its installed shared libraries (for
+    keying a persisted coverage virgin map to the exact instrumented build)."""
+    if root is None:
+        if not build:
+            return None
+        root = build_root(build)
+    sway = os.path.join(root, "bin", "sway")
+    if not os.path.exists(sway):
+        return None
+    h = hashlib.sha256()
+    rels = ["bin/sway"]
+    lib = os.path.join(root, "lib")
+    if os.path.isdir(lib):
+        for d, _, files in os.walk(lib):
+            rels += sorted(os.path.relpath(os.path.join(d, f), root)
+                           for f in files if ".so" in f)
+    for rel in rels:
+        p = os.path.join(root, rel)
+        try:
+            h.update(rel.encode() + b"\0" + _digest(p))
+        except OSError:
+            continue
+    return h.hexdigest()[:24]
+
+
 def ctl_gen(rng):
     if synth_enabled() and rng.random() < SYNTH_GEN_RATIO:
         return ctlgen.gen_synth(rng)
