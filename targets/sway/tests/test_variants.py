@@ -57,15 +57,15 @@ def split_commands(cmd):
     return [] if quoted else parts + [cur]
 
 
-def policy_ok(cmd):
+def policy_ok(cmd, max_chain=CHAIN_MAX):
     """ctl_policy.c target_ctl_allowed in Python."""
     if not cmd or len(cmd) > 1024 or any(ord(c) < 0x20 or ord(c) >= 0x7f for c in cmd):
         return False
     if any(w in cmd for w in DENY):
         return False
     parts = split_commands(cmd)
-    return 0 < len(parts) <= CHAIN_MAX and all(any(r.match(c.strip(" ")) for r in ALLOW)
-                                           for c in parts)
+    return 0 < len(parts) <= max_chain and all(any(r.match(c.strip(" ")) for r in ALLOW)
+                                               for c in parts)
 
 
 BIND = ("bindsym", "bindcode", "bindswitch", "bindgesture")
@@ -188,6 +188,10 @@ for name, lines in per_profile.items():
             cmd = split_binding(mode_binding(ln)[1])[1]
         elif t == "for_window":
             cmd = split_rule(ln)[1]
+            ncmds += 1
+            if not policy_ok(cmd, max_chain=5):
+                bad_cmds.append((name, ln))
+            continue
         else:
             continue
         ncmds += 1
@@ -196,6 +200,12 @@ for name, lines in per_profile.items():
 check("commands_pass_ctl_policy (%d)" % ncmds, not bad_cmds, bad_cmds)
 check("rules_parse", all(split_rule(ln)[0] for ln in per_profile["rules"]
                          if ln.split()[0] in ("for_window", "assign", "no_focus")))
+chained = [ln for ln in per_profile["rules"]
+           if ln.startswith('for_window [app_id="wlfz.w') and "floating enable, resize set " in ln]
+check("rules_chained_for_window_ppt", any(" ppt " in ln for ln in chained))
+check("rules_chained_for_window_px", any(" ppt " not in ln for ln in chained))
+check("rules_chained_for_window_scratchpad", any("move scratchpad" in ln for ln in chained))
+check("rules_chained_for_window_mark", any("mark wlfz_r" in ln for ln in chained))
 
 keysets = {n: {option_key(ln) for ln in ls} - {("rule", ln) for ln in ls}
            for n, ls in per_profile.items()}

@@ -79,6 +79,9 @@ check("gen_unplug_focused", "output - unplug" in gen)
 check("gen_unplug_named", any(re.fullmatch(r"output HEADLESS-\d+ unplug", c) for c in gen))
 check("gen_create_output", "create_output" in gen)
 check("gen_reload", "reload" in gen)
+check("gen_scratchpad_mark_r1", '[con_mark="wlfz_r1"] scratchpad show' in gen)
+check("gen_scratchpad_mark_r2", '[con_mark="wlfz_r2"] scratchpad show' in gen)
+check("gen_scratchpad_plain", "scratchpad show" in gen)
 check("gen_seat_attach_star", {"seat seat0 attach *", "seat * attach *",
                                "seat seat1 attach *"} <= set(syn))
 check("gen_seat_fallback", {"seat seat1 fallback false", "seat seat0 fallback true",

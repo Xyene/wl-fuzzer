@@ -19,6 +19,7 @@ nested in too little space give one, and sway clamps the view's size
 
 import json
 import math
+import re
 
 IPC_GET_WORKSPACES = 1
 IPC_GET_TREE = 4
@@ -87,6 +88,21 @@ CHECKS = {
     "percent_sum": ("post checkpoint",
                     "the percents of a laid-out split's children add up to more "
                     "than 1: they overlap"),
+    "layout_tiling": ("post checkpoint",
+                      "a laid-out splith/splitv container's children do not tile "
+                      "its box cleanly (edges, constant non-negative gap, or cross-axis)"),
+    "layout_bounds": ("post checkpoint",
+                      "a laid-out tiled child's outer rect extends outside its parent"),
+    "window_rect_bounds": ("post checkpoint",
+                           "a laid-out view's window_rect extends outside its rect"),
+    "for_window_size": ("checkpoint",
+                        "a shown floating view matched by a for_window resize set "
+                        "rule does not have the rule's target outer size (within 2 px), "
+                        "with no later size-changing rule, command or client resize"),
+    "ctl_resize_size": ("checkpoint",
+                        "a shown floating view resized by a targeted ctl resize set "
+                        "command does not have the expected outer size (within 2 px), "
+                        "with no later size-changing command or client resize"),
     # seen by wlfz-client (its lock_leaks), not over IPC: lock:leak(EVENT)
     "lock_leak": ("client", "a client got input while another client's session "
                   "lock was in effect"),
@@ -116,6 +132,823 @@ PERCENT_EPS = 1e-6
 RECT_MAX = 1 << 30
 # what x86 gives for a NaN or out-of-range double converted to int
 INT_MIN = -(1 << 31)
+# outer-size tolerance (px) for for_window resize set checks (rounding slack)
+FOR_WINDOW_TOL = 2
+
+_CRIT_TOK_RE = re.compile(
+    r'([a-z_]+)(?:=(?:"((?:[^"\\]|\\.)*)"|\'((?:[^\'\\]|\\.)*)\'|([^\s\]]+)))?'
+)
+_AMT_RE = re.compile(r'^(-?\d+)(px|ppt)?$')
+_FLOAT_LIMIT_RE = re.compile(
+    r'^floating_(minimum|maximum)_size\s+(-?\d+)\s+x\s+(-?\d+)\s*$'
+)
+_FOR_WIN_RE = re.compile(r'^for_window\s+\[')
+_HEX_ESC_RE = re.compile(r'\\(x[0-9a-fA-F]{2}|["\\nrt])')
+
+_CTL_SIZE_VERBS = frozenset({
+    "resize", "floating", "fullscreen", "border", "default_border",
+    "default_floating_border", "titlebar_padding", "titlebar_border_thickness",
+    "font", "floating_minimum_size", "floating_maximum_size", "swap",
+    "reload", "synth",
+})
+_CTL_OUTPUT_SIZE_SUBS = frozenset({
+    "mode", "resolution", "res", "scale", "transform", "disable", "enable",
+    "toggle", "unplug",
+})
+_CTL_OUTPUT_BOX_SUBS = _CTL_OUTPUT_SIZE_SUBS | frozenset({"position", "pos"})
+
+
+def _split_sway_cmds(cmd):
+    """Split a sway command list on ',' and ';' outside double/single quotes."""
+    parts, cur, quote = [], [], None
+    esc = False
+    for ch in cmd:
+        if esc:
+            cur.append(ch)
+            esc = False
+            continue
+        if quote:
+            cur.append(ch)
+            if ch == "\\" and quote == '"':
+                esc = True
+            elif ch == quote:
+                quote = None
+            continue
+        if ch in ('"', "'"):
+            quote = ch
+            cur.append(ch)
+        elif ch in ",;":
+            s = "".join(cur).strip()
+            if s:
+                parts.append(s)
+            cur = []
+        else:
+            cur.append(ch)
+    s = "".join(cur).strip()
+    if s:
+        parts.append(s)
+    return parts
+
+
+def _strip_brackets(s):
+    """If `s` begins with `[criteria] ...`, return (inside, rest); else (None, s)."""
+    if not s.startswith("["):
+        return None, s
+    quote, esc = None, False
+    for i in range(1, len(s)):
+        ch = s[i]
+        if esc:
+            esc = False
+            continue
+        if quote:
+            if ch == "\\" and quote == '"':
+                esc = True
+            elif ch == quote:
+                quote = None
+            continue
+        if ch in ('"', "'"):
+            quote = ch
+        elif ch == "]":
+            return s[1:i], s[i + 1:].strip()
+    return None, s
+
+
+def _parse_criteria(text):
+    """Criteria body inside [...] -> list of (key, value_or_None)."""
+    out = []
+    for m in _CRIT_TOK_RE.finditer(text):
+        key = m.group(1)
+        val = next((g for g in m.groups()[1:] if g is not None), None)
+        out.append((key, val))
+    return out
+
+
+def parse_resize_set(cmd):
+    """Parse `resize set ...` into (w_spec, h_spec), each None or (amount, unit)
+    where unit is 'px' or 'ppt'; None if `cmd` is not a valid `resize set`."""
+    toks = cmd.split()
+    if len(toks) < 3 or toks[0] != "resize" or toks[1] != "set":
+        return None
+    i = 2
+
+    def parse_amt(idx):
+        if idx >= len(toks):
+            return None, idx
+        m = _AMT_RE.match(toks[idx])
+        if not m:
+            return None, idx
+        amt = int(m.group(1))
+        unit = m.group(2)
+        idx += 1
+        if unit is None:
+            if idx < len(toks) and toks[idx] in ("px", "ppt"):
+                unit = toks[idx]
+                idx += 1
+            else:
+                unit = "px"
+        return (amt, unit), idx
+
+    w_spec = h_spec = None
+    if i + 1 < len(toks) and toks[i] == "width" and toks[i + 1] != "height":
+        i += 1
+    if i < len(toks) and toks[i] != "height":
+        w_spec, i = parse_amt(i)
+        if w_spec is None:
+            return None
+    if i < len(toks):
+        if i + 1 < len(toks) and toks[i] == "height":
+            i += 1
+        h_spec, i = parse_amt(i)
+        if h_spec is None:
+            return None
+    if i != len(toks):
+        return None
+    if w_spec is not None and w_spec[0] <= 0:
+        w_spec = None
+    if h_spec is not None and h_spec[0] <= 0:
+        h_spec = None
+    return w_spec, h_spec
+
+
+def parse_config(config_text):
+    """Parse `for_window` rules and floating size constraints from a sway config."""
+    rules = []
+    fmin = (75, 50)
+    fmax = (0, 0)
+    has_title_size_rule = False
+    for raw in (config_text or "").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        m = _FLOAT_LIMIT_RE.match(line)
+        if m:
+            pair = (int(m.group(2)), int(m.group(3)))
+            if m.group(1) == "minimum":
+                fmin = pair
+            else:
+                fmax = pair
+            continue
+        if _FOR_WIN_RE.match(line):
+            rest = line[len("for_window"):].strip()
+            crit_text, cmd_text = _strip_brackets(rest)
+            if crit_text is None or not cmd_text:
+                continue
+            crits = _parse_criteria(crit_text)
+            cmds = _split_sway_cmds(cmd_text)
+            if not crits or not cmds:
+                continue
+            rules.append((crits, cmds))
+            if any(k == "title" for k, _ in crits) and any(
+                    c.split()[0] in ("border", "resize", "floating", "fullscreen")
+                    for c in cmds if c.split()):
+                has_title_size_rule = True
+    return {"rules": rules, "floating_min": fmin, "floating_max": fmax,
+            "has_title_size_rule": has_title_size_rule}
+
+
+def _re_match(pat, val):
+    try:
+        return bool(re.search(pat, val))
+    except re.error:
+        return False
+
+
+def _match_criteria(crits, state, strict):
+    for key, val in crits:
+        if key == "app_id":
+            if val is None or not state["app_id"] or not _re_match(val, state["app_id"]):
+                return False
+        elif key == "title":
+            if val is None or not state["title"] or not _re_match(val, state["title"]):
+                return False
+        elif key == "shell":
+            if val is None or not state["shell"] or not _re_match(val, state["shell"]):
+                return False
+        elif key == "floating":
+            if not state["floating"]:
+                return False
+        elif key == "tiling":
+            if state["floating"]:
+                return False
+        elif key == "con_mark":
+            if val is None or not any(_re_match(val, m) for m in state["marks"]):
+                return False
+        elif key == "workspace":
+            if val is None or not state["ws_name"] or not _re_match(val, state["ws_name"]):
+                return False
+        elif key == "all":
+            continue
+        else:
+            if strict:
+                return False
+    return True
+
+
+def _eval_rules(cfg, app_id, title, shell, ws_name, retrigger=False):
+    """Simulate config `for_window` rules in order on a newly-mapped view ->
+    (w_spec, h_spec, via_scratchpad). Models sway's `view->executed_criteria`
+    dedup and `cmd_mark` calling `view_execute_criteria` recursively (so an
+    earlier `[floating] border ...` rule re-triggers after `floating enable,
+    resize set ..., mark ...`). Any matching (or potentially matching) rule
+    that changes border/fullscreen/floating/size invalidates earlier resize
+    targets."""
+    state = {"app_id": app_id, "title": title, "shell": shell,
+             "ws_name": ws_name, "floating": False, "marks": set()}
+    res = {"w": None, "h": None, "via_sp": False, "in_sp": False}
+    executed = set()
+    rules = cfg.get("rules") or ()
+
+    def run_criteria():
+        for idx, (crits, cmds) in enumerate(rules):
+            if idx in executed:
+                continue
+            pos = _match_criteria(crits, state, strict=True)
+            may = pos or _match_criteria(crits, state, strict=False)
+            if not may:
+                continue
+            if not pos:
+                if any(c.split() and c.split()[0] in ("resize", "floating", "fullscreen",
+                                                      "border", "swap")
+                       for c in cmds):
+                    res["w"] = res["h"] = None
+                continue
+            executed.add(idx)
+            for cmd in cmds:
+                toks = cmd.split()
+                if not toks:
+                    continue
+                verb = toks[0]
+                if verb == "floating" and len(toks) >= 2:
+                    if toks[1] == "enable":
+                        state["floating"] = True
+                    elif toks[1] == "disable":
+                        state["floating"] = False
+                        res["w"] = res["h"] = None
+                    elif toks[1] == "toggle":
+                        state["floating"] = not state["floating"]
+                        res["w"] = res["h"] = None
+                elif verb == "resize":
+                    if len(toks) >= 2 and toks[1] == "set":
+                        if state["floating"]:
+                            parsed = parse_resize_set(cmd)
+                            if parsed is None:
+                                res["w"] = res["h"] = None
+                            else:
+                                pw, ph = parsed
+                                if pw is not None:
+                                    res["w"] = None if (pw[1] == "ppt" and res["in_sp"]) else pw
+                                if ph is not None:
+                                    res["h"] = None if (ph[1] == "ppt" and res["in_sp"]) else ph
+                                if pw is not None or ph is not None:
+                                    res["via_sp"] = res["in_sp"]
+                    else:
+                        res["w"] = res["h"] = None
+                elif verb in ("border", "fullscreen", "layout", "split", "splith",
+                              "splitv", "splitt", "swap"):
+                    if res["w"] is not None or res["h"] is not None:
+                        res["w"] = res["h"] = None
+                elif verb == "move" and "scratchpad" in toks[1:]:
+                    res["in_sp"] = True
+                    state["floating"] = True
+                    if res["w"] is not None or res["h"] is not None:
+                        res["via_sp"] = True
+                elif verb == "mark" and len(toks) >= 2:
+                    mark = toks[-1]
+                    flags = set(toks[1:-1])
+                    if "--toggle" in flags and mark in state["marks"]:
+                        state["marks"].discard(mark)
+                    elif "--add" in flags:
+                        state["marks"].add(mark)
+                    else:
+                        state["marks"] = {mark}
+                    # sway/commands/mark.c calls view_execute_criteria
+                    run_criteria()
+                elif verb == "unmark":
+                    if len(toks) >= 2:
+                        state["marks"].discard(toks[-1])
+                    else:
+                        state["marks"].clear()
+
+    run_criteria()
+    if retrigger:
+        run_criteria()
+    return res["w"], res["h"], res["via_sp"]
+
+
+def _unescape_str(s):
+    def rep(m):
+        g = m.group(1)
+        if g.startswith("x"):
+            return chr(int(g[1:], 16))
+        return {"\"": "\"", "\\": "\\", "n": "\n", "r": "\r", "t": "\t"}.get(g, g)
+    return _HEX_ESC_RE.sub(rep, s)
+
+
+def _split_wlfz_tokens(line):
+    """Split one wlfz op line into tokens, preserving double-quoted strings."""
+    toks, cur, quoted, esc = [], [], False, False
+    for ch in line:
+        if esc:
+            cur.append(ch)
+            esc = False
+            continue
+        if quoted:
+            cur.append(ch)
+            if ch == "\\":
+                esc = True
+            elif ch == '"':
+                quoted = False
+            continue
+        if ch == '"':
+            quoted = True
+            cur.append(ch)
+        elif ch in " \t":
+            if cur:
+                toks.append("".join(cur))
+                cur = []
+        else:
+            cur.append(ch)
+    if cur:
+        toks.append("".join(cur))
+    return toks
+
+
+def _parse_wlfz_str(tok):
+    """s:"..." or s:bare -> decoded str, or None."""
+    if not tok.startswith("s:"):
+        return None
+    v = tok[2:]
+    if len(v) >= 2 and v[0] == '"' and v[-1] == '"':
+        return _unescape_str(v[1:-1])
+    if v.startswith("$"):
+        return None
+    return v
+
+
+def _parse_wlfz_int(tok):
+    if tok.startswith(("i:", "u:")):
+        try:
+            return int(tok[2:])
+        except ValueError:
+            return None
+    return None
+
+
+def _parse_wlfz_obj(tok):
+    return tok[2:] if tok.startswith("o:") else None
+
+
+def _parse_wlfz_new(tok):
+    return tok[4:] if tok.startswith("new:") else None
+
+
+def analyze_program(prog_text):
+    """Inspect a .wlfz program for size-changing ctl commands, virtual input,
+    layer-shell exclusive zones, and per-toplevel client-driven resizes / size
+    hints / geometry changes."""
+    global_skip = False
+    ppt_skip = False
+    layout_box_changed = False
+    unknown_disqualified = False
+    has_ctl_mark = False
+
+    ifaces = {}          # obj -> interface name (from `bind`)
+    surf_of_xs = {}      # xdg_surface -> wl_surface
+    surf_of_tl = {}      # xdg_toplevel -> wl_surface
+    surf_of_vp = {}      # wp_viewport -> wl_surface
+    surf_of_dec = {}     # decoration -> wl_surface
+    buf_size = {}        # wl_buffer -> (w, h)
+
+    attached = {}        # surf -> pending buffer obj name
+    mapped = set()       # surfs that have committed a non-null buffer
+    map_buf = {}         # surf -> (buf_name, buf_size_or_None)
+    app_ids = {}         # surf -> set of app_ids seen
+    bad_surfs = set()
+    title_changed_surfs = set()
+    all_objs_of_surf = {}  # obj -> surf (for `raw`)
+    ctl_resizes = {}       # ("app_id"|"con_mark", literal) -> (w_spec, h_spec)
+    ctl_resize_bad = False
+
+    def link(obj, surf):
+        if obj and surf:
+            all_objs_of_surf[obj] = surf
+
+    for raw in (prog_text or "").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        toks = _split_wlfz_tokens(line)
+        if not toks:
+            continue
+        op = toks[0]
+        if op == "ctl" and len(toks) >= 2:
+            raw_cmd = line[3:].strip()
+            if len(raw_cmd) >= 2 and raw_cmd[0] == '"' and raw_cmd[-1] == '"':
+                raw_cmd = _unescape_str(raw_cmd[1:-1])
+            for sub in _split_sway_cmds(raw_cmd):
+                crit_text, body = _strip_brackets(sub)
+                bt = body.split()
+                if not bt:
+                    continue
+                v = bt[0]
+                if v == "resize" and len(bt) >= 3 and bt[1] == "set":
+                    global_skip = True
+                    spec = parse_resize_set(body)
+                    crits = _parse_criteria(crit_text) if crit_text else []
+                    if (not ctl_resize_bad and spec and (spec[0] is not None or spec[1] is not None)
+                            and len(crits) == 1 and crits[0][0] in ("app_id", "con_mark")
+                            and crits[0][1] and re.fullmatch(r"[A-Za-z0-9_.-]+", crits[0][1])):
+                        ck, cv = crits[0]
+                        if ck == "con_mark" or any(cv in app_ids.get(s, ()) for s in mapped):
+                            prev_w, prev_h = ctl_resizes.get((ck, cv), (None, None))
+                            ctl_resizes[(ck, cv)] = (
+                                spec[0] if spec[0] is not None else prev_w,
+                                spec[1] if spec[1] is not None else prev_h,
+                            )
+                    else:
+                        ctl_resizes.clear()
+                elif v in _CTL_SIZE_VERBS:
+                    global_skip = True
+                    ctl_resizes.clear()
+                elif v == "seat" and "cursor" in bt[1:]:
+                    global_skip = True
+                    ctl_resizes.clear()
+                elif v == "move" and "mark" in bt[1:]:
+                    global_skip = True
+                    ctl_resizes.clear()
+                elif v == "mark":
+                    has_ctl_mark = True
+                    ctl_resizes = {k: val for k, val in ctl_resizes.items() if k[0] != "con_mark"}
+                elif v == "unmark":
+                    ctl_resizes = {k: val for k, val in ctl_resizes.items() if k[0] != "con_mark"}
+                elif v in ("create_output", "bar"):
+                    ppt_skip = True
+                    layout_box_changed = True
+                    ctl_resizes.clear()
+                elif v == "output" and len(bt) >= 3:
+                    if bt[2] in _CTL_OUTPUT_SIZE_SUBS:
+                        ppt_skip = True
+                        ctl_resizes.clear()
+                    if bt[2] in _CTL_OUTPUT_BOX_SUBS:
+                        layout_box_changed = True
+                        ctl_resizes.clear()
+            continue
+
+        if op == "bind" and len(toks) >= 4:
+            obj, iface = toks[2], toks[3]
+            ifaces[obj] = iface
+            if "virtual_pointer" in iface or "virtual_keyboard" in iface:
+                global_skip = True
+                ctl_resize_bad = True
+                ctl_resizes.clear()
+            continue
+
+        if op == "raw" and len(toks) >= 2:
+            s = all_objs_of_surf.get(toks[1])
+            if s:
+                bad_surfs.add(s)
+            continue
+
+        if op != "req" or len(toks) < 2 or "." not in toks[1]:
+            continue
+        obj, method = toks[1].split(".", 1)
+        args = toks[2:]
+
+        if method == "create_surface" and args:
+            s = _parse_wlfz_new(args[0])
+            link(s, s)
+        elif method == "get_xdg_surface" and len(args) >= 2:
+            xs = _parse_wlfz_new(args[0])
+            s = _parse_wlfz_obj(args[1])
+            if xs and s:
+                surf_of_xs[xs] = s
+                link(xs, s)
+        elif method == "get_toplevel" and args:
+            tl = _parse_wlfz_new(args[0])
+            s = surf_of_xs.get(obj)
+            if tl and s:
+                surf_of_tl[tl] = s
+                link(tl, s)
+        elif method == "get_viewport" and len(args) >= 2:
+            vp = _parse_wlfz_new(args[0])
+            s = _parse_wlfz_obj(args[1])
+            if vp and s:
+                surf_of_vp[vp] = s
+                link(vp, s)
+        elif method == "get_toplevel_decoration" and len(args) >= 2:
+            dec = _parse_wlfz_new(args[0])
+            tl = _parse_wlfz_obj(args[1])
+            s = surf_of_tl.get(tl) if tl else None
+            if dec and s:
+                surf_of_dec[dec] = s
+                link(dec, s)
+        elif method == "create" and ifaces.get(obj) == "org_kde_kwin_server_decoration_manager" \
+                and len(args) >= 2:
+            dec = _parse_wlfz_new(args[0])
+            s = _parse_wlfz_obj(args[1])
+            if dec and s:
+                surf_of_dec[dec] = s
+                link(dec, s)
+        elif method == "get_subsurface" and len(args) >= 3:
+            parent = _parse_wlfz_obj(args[2])
+            if parent:
+                bad_surfs.add(parent)
+        elif method in ("get_layer_surface", "set_exclusive_zone"):
+            ppt_skip = True
+        elif method == "create_buffer" and len(args) >= 4:
+            b = _parse_wlfz_new(args[0])
+            w, h = _parse_wlfz_int(args[2]), _parse_wlfz_int(args[3])
+            if b and w is not None and h is not None:
+                buf_size[b] = (w, h)
+        elif method == "create_u32_rgba_buffer" and args:
+            b = _parse_wlfz_new(args[0])
+            if b:
+                buf_size[b] = (1, 1)
+        elif method == "create_immed" and len(args) >= 3:
+            b = _parse_wlfz_new(args[0])
+            w, h = _parse_wlfz_int(args[1]), _parse_wlfz_int(args[2])
+            if b and w is not None and h is not None:
+                buf_size[b] = (w, h)
+        elif method == "set_app_id" and args:
+            s = surf_of_tl.get(obj)
+            if s:
+                aid = _parse_wlfz_str(args[0])
+                if aid is None:
+                    bad_surfs.add(s)
+                    unknown_disqualified = True
+                else:
+                    prev = app_ids.setdefault(s, set())
+                    if s in mapped or (prev and aid not in prev):
+                        bad_surfs.add(s)
+                    prev.add(aid)
+        elif method in ("set_title", "set_tag"):
+            s = surf_of_tl.get(obj)
+            if s and s in mapped:
+                title_changed_surfs.add(s)
+        elif method in ("set_min_size", "set_max_size", "resize"):
+            s = surf_of_tl.get(obj)
+            if s:
+                bad_surfs.add(s)
+        elif method in ("set_fullscreen", "set_maximized", "set_minimized"):
+            s = surf_of_tl.get(obj)
+            if s:
+                bad_surfs.add(s)
+            else:
+                global_skip = True
+        elif method == "set_window_geometry":
+            s = surf_of_xs.get(obj)
+            if s and s in mapped:
+                bad_surfs.add(s)
+        elif method == "attach" and args:
+            b = _parse_wlfz_obj(args[0])
+            dx = _parse_wlfz_int(args[1]) if len(args) >= 2 else 0
+            dy = _parse_wlfz_int(args[2]) if len(args) >= 3 else 0
+            if obj in mapped:
+                mb_name, mb_sz = map_buf.get(obj, (None, None))
+                cur_sz = buf_size.get(b) if b else None
+                if b in (None, "null") or dx != 0 or dy != 0:
+                    bad_surfs.add(obj)
+                elif b != mb_name and (cur_sz is None or mb_sz is None or cur_sz != mb_sz):
+                    bad_surfs.add(obj)
+            attached[obj] = b
+        elif method == "offset":
+            if obj in mapped:
+                dx = _parse_wlfz_int(args[0]) if len(args) >= 1 else 0
+                dy = _parse_wlfz_int(args[1]) if len(args) >= 2 else 0
+                if dx != 0 or dy != 0:
+                    bad_surfs.add(obj)
+        elif method in ("set_buffer_scale", "set_buffer_transform"):
+            if obj in mapped:
+                bad_surfs.add(obj)
+        elif method in ("set_destination", "set_source"):
+            s = surf_of_vp.get(obj)
+            if s and s in mapped:
+                bad_surfs.add(s)
+        elif method in ("set_mode", "unset_mode", "request_mode"):
+            s = surf_of_dec.get(obj)
+            if s and s in mapped:
+                bad_surfs.add(s)
+        elif method == "commit":
+            if obj not in mapped:
+                b = attached.get(obj)
+                if b and b != "null":
+                    mapped.add(obj)
+                    map_buf[obj] = (b, buf_size.get(b))
+
+    disq = set()
+    for s in bad_surfs:
+        disq |= app_ids.get(s, set())
+    tchg = set()
+    for s in title_changed_surfs:
+        tchg |= app_ids.get(s, set())
+    return {
+        "global_skip": global_skip or unknown_disqualified,
+        "ppt_skip": ppt_skip,
+        "layout_box_changed": layout_box_changed,
+        "disqualified_app_ids": disq,
+        "title_changed_app_ids": tchg,
+        "has_ctl_mark": has_ctl_mark,
+        "ctl_resizes": {} if (ctl_resize_bad or unknown_disqualified) else ctl_resizes,
+    }
+
+
+def for_window_context(config_text, program_text="", limits_dirty=False):
+    """Build the `ctx` argument for `check()` from sway config and program text."""
+    return {
+        "config": parse_config(config_text),
+        "program": analyze_program(program_text),
+        "limits_dirty": bool(limits_dirty),
+    }
+
+
+def _layout_box(outputs):
+    xs, ys, x2s, y2s = [], [], [], []
+    for o in outputs:
+        if o.get("power") is False:
+            continue
+        r = o.get("rect") or {}
+        w, h = r.get("width", 0), r.get("height", 0)
+        if w > 0 and h > 0:
+            x, y = r.get("x", 0), r.get("y", 0)
+            xs.append(x)
+            ys.append(y)
+            x2s.append(x + w)
+            y2s.append(y + h)
+    if not xs:
+        return 0, 0
+    return max(x2s) - min(xs), max(y2s) - min(ys)
+
+
+def _floating_limits(cfg, outputs):
+    """Compute (min_w, max_w, min_h, max_h) matching sway's
+    floating_calculate_constraints."""
+    bw, bh = _layout_box(outputs)
+    cmin_w, cmin_h = cfg.get("floating_min", (75, 50))
+    cmax_w, cmax_h = cfg.get("floating_max", (0, 0))
+    min_w = 0 if cmin_w == -1 else (75 if cmin_w == 0 else cmin_w)
+    min_h = 0 if cmin_h == -1 else (50 if cmin_h == 0 else cmin_h)
+    max_w = math.inf if cmax_w == -1 else (bw if cmax_w == 0 else cmax_w)
+    max_h = math.inf if cmax_h == -1 else (bh if cmax_h == 0 else cmax_h)
+    return min_w, max_w, min_h, max_h
+
+
+def _clamp(val, lo, hi):
+    return max(lo, min(val, hi))
+
+
+def _check_for_window_size(nodes, outputs, ctx, add):
+    if not ctx or ctx.get("limits_dirty"):
+        return
+    cfg = ctx.get("config") or {}
+    if not cfg.get("rules"):
+        return
+    prog = ctx.get("program") or {}
+    if prog.get("global_skip"):
+        return
+    cmax = cfg.get("floating_max", (0, 0))
+    if prog.get("layout_box_changed") and (cmax[0] == 0 or cmax[1] == 0):
+        return
+
+    off_ws = set()
+    ws_sizes = set()
+    for o in outputs:
+        if o.get("power") is False:
+            off_ws |= {w.get("id") for w in o.get("nodes") or []}
+            continue
+        for w in o.get("nodes") or []:
+            r = w.get("rect") or {}
+            rw, rh = r.get("width", 0), r.get("height", 0)
+            if rw > 0 and rh > 0:
+                ws_sizes.add((rw, rh))
+        if not ws_sizes:
+            r = o.get("rect") or {}
+            rw, rh = r.get("width", 0), r.get("height", 0)
+            if rw > 0 and rh > 0:
+                ws_sizes.add((rw, rh))
+
+    min_w, max_w, min_h, max_h = _floating_limits(cfg, outputs)
+    disq = prog.get("disqualified_app_ids") or ()
+    tchg = prog.get("title_changed_app_ids") or ()
+    has_title_rule = cfg.get("has_title_size_rule", False)
+
+    for n, p, ws, scratch, _top, _gfs in nodes:
+        if scratch or p is None or p.get("type") != "workspace":
+            continue
+        if n.get("type") != "floating_con" or not _is_view(n):
+            continue
+        if n.get("shell") != "xdg_shell" or (n.get("fullscreen_mode") or 0):
+            continue
+        if ws is not None and ws.get("id") in off_ws:
+            continue
+        app_id = n.get("app_id") or ""
+        if not app_id or app_id in disq:
+            continue
+        if has_title_rule and app_id in tchg:
+            continue
+        title = n.get("name") or ""
+        ws_name = (ws.get("name") or "") if ws else ""
+        retrigger = bool(prog.get("has_ctl_mark")) or (app_id in tchg)
+        w_spec, h_spec, via_scratchpad = _eval_rules(
+            cfg, app_id, title, n.get("shell") or "", ws_name, retrigger=retrigger)
+        if w_spec is None and h_spec is None:
+            continue
+        uses_ppt = (w_spec is not None and w_spec[1] == "ppt") or \
+            (h_spec is not None and h_spec[1] == "ppt")
+        if uses_ppt and (prog.get("ppt_skip") or not ws_sizes):
+            continue
+        aw, ah = _size(n, p)
+        cand_ws = ws_sizes if uses_ppt else {(0, 0)}
+        matched = False
+        for ws_w, ws_h in cand_ws:
+            exp_w = None if w_spec is None else _clamp(
+                (ws_w * w_spec[0] // 100) if w_spec[1] == "ppt" else w_spec[0],
+                min_w, max_w)
+            exp_h = None if h_spec is None else _clamp(
+                (ws_h * h_spec[0] // 100) if h_spec[1] == "ppt" else h_spec[0],
+                min_h, max_h)
+            w_ok = exp_w is None or abs(aw - exp_w) <= FOR_WINDOW_TOL
+            h_ok = exp_h is None or abs(ah - exp_h) <= FOR_WINDOW_TOL
+            if w_ok and h_ok:
+                matched = True
+                break
+        if not matched:
+            detail = "scratchpad" if (via_scratchpad or
+                                      n.get("scratchpad_state") not in (None, "none")) \
+                else "direct"
+            add("tree", "for_window_size", detail)
+
+
+def _check_ctl_resize_size(nodes, outputs, ctx, add):
+    """Expected-size ledger for runtime `ctl "[app_id|con_mark=...] resize set W H"`:
+    verifies shown floating Wayland views match the targeted resize set outer size
+    (clamped to floating limits, within FOR_WINDOW_TOL px) when no later size-changing
+    op ran."""
+    if not ctx or ctx.get("limits_dirty"):
+        return
+    cfg = ctx.get("config") or {}
+    prog = ctx.get("program") or {}
+    ledger = prog.get("ctl_resizes") or {}
+    if not ledger:
+        return
+    cmax = cfg.get("floating_max", (0, 0))
+    if prog.get("layout_box_changed") and (cmax[0] == 0 or cmax[1] == 0):
+        return
+    off_ws = set()
+    ws_sizes = set()
+    for o in outputs:
+        if o.get("power") is False:
+            off_ws |= {w.get("id") for w in o.get("nodes") or []}
+            continue
+        for w in o.get("nodes") or []:
+            r = w.get("rect") or {}
+            rw, rh = r.get("width", 0), r.get("height", 0)
+            if rw > 0 and rh > 0:
+                ws_sizes.add((rw, rh))
+    min_w, max_w, min_h, max_h = _floating_limits(cfg, outputs)
+    disq = prog.get("disqualified_app_ids") or ()
+
+    for n, p, ws, scratch, _top, _gfs in nodes:
+        if scratch or p is None or p.get("type") != "workspace":
+            continue
+        if n.get("type") != "floating_con" or not _is_view(n):
+            continue
+        if n.get("shell") != "xdg_shell" or (n.get("fullscreen_mode") or 0):
+            continue
+        if ws is not None and ws.get("id") in off_ws:
+            continue
+        app_id = n.get("app_id") or ""
+        if app_id in disq:
+            continue
+        spec = ledger.get(("app_id", app_id)) if app_id else None
+        if spec is None:
+            for m in n.get("marks") or ():
+                if ("con_mark", m) in ledger:
+                    spec = ledger[("con_mark", m)]
+                    break
+        if spec is None:
+            continue
+        w_spec, h_spec = spec
+        uses_ppt = (w_spec is not None and w_spec[1] == "ppt") or \
+            (h_spec is not None and h_spec[1] == "ppt")
+        if uses_ppt and (prog.get("ppt_skip") or not ws_sizes):
+            continue
+        aw, ah = _size(n, p)
+        cand_ws = ws_sizes if uses_ppt else {(0, 0)}
+        matched = False
+        for ws_w, ws_h in cand_ws:
+            exp_w = None if w_spec is None else _clamp(
+                (ws_w * w_spec[0] // 100) if w_spec[1] == "ppt" else w_spec[0],
+                min_w, max_w)
+            exp_h = None if h_spec is None else _clamp(
+                (ws_h * h_spec[0] // 100) if h_spec[1] == "ppt" else h_spec[0],
+                min_h, max_h)
+            w_ok = exp_w is None or abs(aw - exp_w) <= FOR_WINDOW_TOL
+            h_ok = exp_h is None or abs(ah - exp_h) <= FOR_WINDOW_TOL
+            if w_ok and h_ok:
+                matched = True
+                break
+        if not matched:
+            add("tree", "ctl_resize_size")
 
 
 class _NonFinite(ValueError):
@@ -259,6 +1092,95 @@ def _percent(n):
     return None
 
 
+def _outer_box(n, p):
+    """(x, y, w, h) of a workspace or container's pending geometry (before
+    ipc_json_describe_node shifts y and height by deco_rect.height * count)."""
+    r = n.get("rect") or {}
+    x, y, w, h = r.get("x", 0), r.get("y", 0), r.get("width", 0), r.get("height", 0)
+    if n.get("type") in ("con", "floating_con"):
+        d = (n.get("deco_rect") or {}).get("height", 0) or 0
+        off = d * _deco_count(n, p)
+        y -= off
+        h += off
+    return x, y, w, h
+
+
+def _check_layout_geometry(nodes, outputs, add):
+    """layout_tiling, layout_bounds and window_rect_bounds, using the same
+    exclusions as _check_percent (no global fullscreen, non-scratchpad,
+    no workspace fullscreen, powered output, laid-out positive sizes)."""
+    stale = {ws.get("id") for n, _p, ws, _s, _t, _g in nodes
+             if ws is not None and n.get("type") in ("con", "floating_con")
+             and n.get("fullscreen_mode")}
+    for o in outputs:
+        if o.get("power") is False:
+            stale |= {w.get("id") for w in o.get("nodes") or []}
+
+    def laid_out(n, p):
+        w, h = _size(n, p)
+        return w > 0 and h > 0
+
+    for n, p, ws, scratch, _top, _g in nodes:
+        t = n.get("type")
+        if t == "workspace":
+            ws = n
+        if scratch or ws is None or ws.get("name") == "__i3_scratch" or \
+                ws.get("id") in stale or p is None:
+            continue
+        if t in ("con", "floating_con") and _is_view(n):
+            r = n.get("rect") or {}
+            rw, rh = r.get("width", 0), r.get("height", 0)
+            wr = n.get("window_rect") or {}
+            if rw > 0 and rh > 0 and wr:
+                wx, wy = wr.get("x", 0), wr.get("y", 0)
+                ww, wh = wr.get("width", 0), wr.get("height", 0)
+                if wx < 0 or wy < 0 or ww < 0 or wh < 0 or \
+                        (ww > 1 and wx + ww > rw) or (wh > 1 and wy + wh > rh):
+                    add("tree", "window_rect_bounds", t)
+        kids = n.get("nodes") or []
+        if not kids:
+            continue
+        if not (t == "workspace" or (t in ("con", "floating_con") and not n.get("fullscreen_mode"))):
+            continue
+        if not laid_out(n, p):
+            continue
+        px, py, pw, ph = _outer_box(n, p)
+        layout = n.get("layout")
+        laid_kids = [k for k in kids if not k.get("fullscreen_mode") and laid_out(k, n)]
+        for k in laid_kids:
+            cx, cy, cw, ch = _outer_box(k, n)
+            if cx < px or cy < py or cx + cw > px + pw or cy + ch > py + ph:
+                add("tree", "layout_bounds", layout)
+                break
+        if layout not in ("splith", "splitv") or len(laid_kids) != len(kids):
+            continue
+        boxes = [_outer_box(k, n) for k in kids]
+        if layout == "splith":
+            if boxes[0][0] != px:
+                add("tree", "layout_tiling", "splith_start")
+            if boxes[-1][0] + boxes[-1][2] != px + pw:
+                add("tree", "layout_tiling", "splith_end")
+            gaps = [boxes[i + 1][0] - (boxes[i][0] + boxes[i][2]) for i in range(len(boxes) - 1)]
+            if any(g < 0 for g in gaps):
+                add("tree", "layout_tiling", "splith_overlap")
+            elif gaps and max(gaps) != min(gaps):
+                add("tree", "layout_tiling", "splith_gap")
+            if any(by != py or bh != ph for _bx, by, _bw, bh in boxes):
+                add("tree", "layout_tiling", "splith_cross")
+        else:
+            if boxes[0][1] != py:
+                add("tree", "layout_tiling", "splitv_start")
+            if boxes[-1][1] + boxes[-1][3] != py + ph:
+                add("tree", "layout_tiling", "splitv_end")
+            gaps = [boxes[i + 1][1] - (boxes[i][1] + boxes[i][3]) for i in range(len(boxes) - 1)]
+            if any(g < 0 for g in gaps):
+                add("tree", "layout_tiling", "splitv_overlap")
+            elif gaps and max(gaps) != min(gaps):
+                add("tree", "layout_tiling", "splitv_gap")
+            if any(bx != px or bw != pw for bx, _by, bw, _bh in boxes):
+                add("tree", "layout_tiling", "splitv_cross")
+
+
 def _check_percent(nodes, outputs, add):
     """percent_range and percent_sum, on workspaces (not the scratchpad)
     without a fullscreen container, on a powered output; the caller has
@@ -300,7 +1222,7 @@ def _check_percent(nodes, outputs, add):
                 add("tree", "percent_sum")
 
 
-def check(snap, phase="post", enabled=DEFAULT):
+def check(snap, phase="post", enabled=DEFAULT, ctx=None):
     if snap is None:
         return ["tree:no_reply"]
     tree = snap["tree"]
@@ -413,6 +1335,13 @@ def check(snap, phase="post", enabled=DEFAULT):
         add("tree", "fullscreen_ws_multi")
     if not fs_global:
         _check_percent(nodes, outputs, add)
+        _check_layout_geometry(nodes, outputs, add)
+    if phase == "checkpoint":
+        fw_ctx = ctx if ctx is not None else snap.get("for_window_ctx")
+        if "for_window_size" in enabled:
+            _check_for_window_size(nodes, outputs, fw_ctx, add)
+        if "ctl_resize_size" in enabled:
+            _check_ctl_resize_size(nodes, outputs, fw_ctx, add)
     if fs_global > 1:
         add("tree", "fullscreen_global_multi")
     if any(v > 1 for v in fs_scratch.values()):

@@ -238,6 +238,32 @@ def p_layout(r):
     return _some(r, lines, 5)
 
 
+def _chained_for_window(r, n):
+    """Chained `for_window` rule targeting `wlfz.wN`: floats, resizes to a
+    realistic px or ppt size within the output, and optionally moves, marks
+    `wlfz_rN` and moves to the scratchpad."""
+    if r.random() < 0.6:
+        w, h = r.choice([(80, 70), (80, 70), (75, 60), (60, 50), (50, 50),
+                         (40, 60), (90, 80), (70, 70), (30, 40), (25, 35)])
+        size = "%d ppt %d ppt" % (w, h)
+    else:
+        w = r.choice([320, 400, 480, 600, 640, 800, 960, 1024])
+        h = r.choice([240, 300, 360, 400, 480, 560, 600])
+        size = "%d px %d px" % (w, h) if r.random() < 0.7 else "%d %d" % (w, h)
+    parts = ["floating enable", "resize set " + size]
+    if r.random() < 0.5:
+        parts.append(r.choice(["move position center",
+                               "move position 10 ppt -6 px",
+                               "move position 10 ppt 10 ppt",
+                               "move position 40 px 40 px"]))
+    scratch = r.random() < 0.6
+    if r.random() < (0.75 if scratch else 0.4):
+        parts.append("mark wlfz_r%d" % n)
+    if scratch:
+        parts.append("move scratchpad")
+    return 'for_window [app_id="wlfz.w%d"] %s' % (n, ", ".join(parts))
+
+
 def p_rules(r):
     """for_window, assign and no_focus rules on the seeds' app_ids and
     titles (wlfz.w0 .. wlfz.w2, "wlfz w0" ..), workspace-to-output
@@ -275,7 +301,15 @@ def p_rules(r):
         "workspace 3 gaps outer 6",
         "workspace_auto_back_and_forth yes",
     ]
-    return _some(r, rules, 4, 14)
+    out = _some(r, rules, 4, 14)
+    # Chained floating+resize rules (appended last so earlier border/resize
+    # rules do not override their target size); drop an earlier scratchpad
+    # rule on w2 when a chained w2 rule is emitted so ppt resize can run.
+    targets = _some(r, [1, 2], 1, 2)
+    if 2 in targets:
+        out = [ln for ln in out if ln != 'for_window [title="(?i)WLFZ W2"] move scratchpad']
+    out += [_chained_for_window(r, n) for n in targets]
+    return out
 
 
 def p_input(r):

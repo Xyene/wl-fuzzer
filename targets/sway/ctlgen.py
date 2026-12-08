@@ -1,7 +1,7 @@
 """Random sway commands inside ctl_allowlist.txt, for the mutator."""
 import random
 
-MARKS = ["m1", "m2", "m3", "a", "_"]
+MARKS = ["m1", "m2", "m3", "a", "_", "wlfz_r1", "wlfz_r2"]
 WS = ["1", "2", "3", "x", "9", "0", "s1"]
 OUTS = ["HEADLESS-1", "HEADLESS-2", "HEADLESS-3", "HEADLESS-9"]
 DIRS = ["left", "right", "up", "down"]
@@ -125,6 +125,10 @@ def gen(r: random.Random) -> str:
     if t == 10:
         return c + r.choice(["floating", "sticky"]) + " " + r.choice(["enable", "disable", "toggle"])
     if t == 11:
+        if r.random() < 0.35:
+            return r.choice(['[con_mark="wlfz_r1"] scratchpad show',
+                             '[con_mark="wlfz_r2"] scratchpad show',
+                             "scratchpad show"])
         return c + r.choice(["kill", "scratchpad show", "scratchpad show", "nop x"])
     if t == 12:
         if r.random() < 0.6:

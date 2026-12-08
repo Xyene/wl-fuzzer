@@ -249,6 +249,9 @@ class SwayInstance(Instance):
         self._maybe_outputs = False
         self.outputs_unplugged = 0
         self._xwl_killed = False
+        self._config_text = ""
+        self._cur_program_text = ""
+        self._floating_limits_dirty = False
         # the X server did not come back after a program killed it: the
         # engine reboots the instance (not a finding)
         self.needs_restart = False
@@ -263,14 +266,16 @@ class SwayInstance(Instance):
             (["-d"] if self.debug_log else [])
 
     def setup(self, env):
+        cfg = [CONFIG.format(xwayland="force" if self.xwayland else "disable")]
+        if self.synth_input:
+            cfg.append(INPUT_CONFIG)
+            bg = os.environ.get("WLFZ_SWAY_BINDGESTURE")
+            if bg == "1" or (bg != "0" and not self.ubsan_halt):
+                cfg.append(GESTURE_CONFIG)
+        cfg.append(variants.render(self.variant))
+        self._config_text = "".join(cfg)
         with open(os.path.join(self.dir, "config"), "w") as f:
-            f.write(CONFIG.format(xwayland="force" if self.xwayland else "disable"))
-            if self.synth_input:
-                f.write(INPUT_CONFIG)
-                bg = os.environ.get("WLFZ_SWAY_BINDGESTURE")
-                if bg == "1" or (bg != "0" and not self.ubsan_halt):
-                    f.write(GESTURE_CONFIG)
-            f.write(variants.render(self.variant))
+            f.write(self._config_text)
         env.update({
             "WLR_BACKENDS": "headless",
             "WLR_RENDERER": "pixman",
@@ -288,6 +293,8 @@ class SwayInstance(Instance):
         self._maybe_outputs = False
         self.outputs_unplugged = 0
         self._xwl_killed = False
+        self._cur_program_text = ""
+        self._floating_limits_dirty = False
         self.needs_restart = False
         if ipcsub_enabled():
             self._ipcsub_start()
@@ -356,6 +363,7 @@ class SwayInstance(Instance):
     def program_done(self, paths):
         """After a client run: note whether its programs used the session
         lock (and so may have left it locked) or created outputs."""
+        self._cur_program_text = ""
         for p in paths:
             try:
                 with open(p, "rb") as f:
@@ -366,6 +374,8 @@ class SwayInstance(Instance):
                 self._maybe_locked = True
             if CREATE_OUTPUT in text and max_outputs():
                 self._maybe_outputs = True
+            if b"floating_minimum_size" in text or b"floating_maximum_size" in text:
+                self._floating_limits_dirty = True
             if self.xwayland and any(k in text for k in XWL_KILL):
                 self._xwl_killed = True
         if self._xwl_killed:
@@ -388,10 +398,18 @@ class SwayInstance(Instance):
             time.sleep(0.02)
 
     def before_client(self, paths, replay=True):
-        """Right before the client runs `paths`: in a replay (anything but
-        the fuzzing loop), let an Xwayland that a program will kill grow
-        old enough for wlroots to restart it, as it was when the program
-        ran while fuzzing (else the client skips the op)."""
+        """Right before the client runs `paths`: record the program text for
+        checkpoint state checks and, in a replay (anything but the fuzzing
+        loop), let an Xwayland that a program will kill grow old enough for
+        wlroots to restart it, as it was when the program ran while fuzzing
+        (else the client skips the op)."""
+        self._cur_program_text = ""
+        if paths:
+            try:
+                with open(paths[0], "r", encoding="utf-8", errors="replace") as f:
+                    self._cur_program_text = f.read()
+            except OSError:
+                pass
         if not (replay and self.xwayland and self.alive()):
             return
         for p in paths:
@@ -514,7 +532,12 @@ class SwayInstance(Instance):
         if snap is None:
             return []
         snap["invalid_json"] = sorted(set(snap["invalid_json"]) | self._ipcsub_invalid())
-        return statecheck.check(snap, phase, statecheck.names(checks))
+        ctx = None
+        if phase == "checkpoint" and self._config_text:
+            ctx = statecheck.for_window_context(
+                self._config_text, self._cur_program_text,
+                limits_dirty=self._floating_limits_dirty)
+        return statecheck.check(snap, phase, statecheck.names(checks), ctx=ctx)
 
     def _ipcsub_invalid(self):
         """What ipcsub.py found invalid in sway's events and replies so far
