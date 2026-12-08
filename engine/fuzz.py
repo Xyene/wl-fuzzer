@@ -977,7 +977,7 @@ class Worker:
         self._save_seq = getattr(self, "_save_seq", 0) + 1
         os.makedirs(self.corpus_dir, exist_ok=True)
         fn = "id_w%d_%08d_%s.wlfz" % (self.wid, self._save_seq, tag)
-        tmp = os.path.join(self.corpus_dir, "." + fn)
+        tmp = os.path.join(self.corpus_dir, ".%s.%d" % (fn, os.getpid()))
         with open(tmp, "w") as f:
             text = prog.serialize()
             if found:
