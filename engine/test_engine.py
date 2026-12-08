@@ -480,5 +480,14 @@ nb2 = v2.novelty(cov.classify(raw2))
 vb2_int = int.from_bytes(nb2, "little")
 check("per_boot_and_int", isinstance(vb_int & vb2_int, int))
 
+# reload cap and wait budget charging in _enforce_limits
+m_lim = Mutator(MODEL, rng=random.Random(1))
+p_rel = Program.parse('connect c0\nctl "reload"\nctl "reload"\nctl "reload"\nwait 350\nroundtrip c0\n')
+m_lim._enforce_limits(p_rel)
+reloads_left = [l for l in p_rel.lines if l.kind == "ctl" and l.fields == ['"reload"']]
+waits_left = [int(l.fields[0]) for l in p_rel.lines if l.kind == "wait"]
+check("enforce_reload_cap", len(reloads_left) == 1)
+check("enforce_reload_wait_charge", waits_left == [Mutator.MAX_WAIT_MS - Mutator.RELOAD_WAIT_MS])
+
 print("\n%d passed, %d failed" % (PASS, FAIL))
 sys.exit(1 if FAIL else 0)

@@ -161,15 +161,33 @@ class Mutator:
 
     MAX_OPS = 512          # keep programs small so cases + minimize stay cheap
     MAX_WAIT_MS = 400      # cap total sleep so a program can't fake a hang (5s)
+    MAX_RELOADS = 1        # cap config reloads per program (each costs ~200 ms)
+    RELOAD_WAIT_MS = 200   # charged against MAX_WAIT_MS per reload
 
     def _enforce_limits(self, prog):
         prune_dangling(prog, self.model)
+        # cap `reload` ctl ops at MAX_RELOADS per program
+        reloads = 0
+        drop_reloads = []
+        for i, l in enumerate(prog.lines):
+            if l.kind == "ctl" and l.fields:
+                try:
+                    cmd = unquote(l.fields[0])
+                except Exception:
+                    cmd = l.fields[0].strip('"')
+                if any(p.strip() == "reload" for p in split_commands(cmd)):
+                    reloads += 1
+                    if reloads > self.MAX_RELOADS:
+                        drop_reloads.append(i)
+        for i in reversed(drop_reloads):
+            del prog.lines[i]
+        reloads = min(reloads, self.MAX_RELOADS)
         ops = [i for i, l in enumerate(prog.lines) if l.is_op]
         if len(ops) > self.MAX_OPS:
             for i in reversed(ops[self.MAX_OPS:]):
                 del prog.lines[i]
-        # clamp total wait time
-        total = 0
+        # clamp total wait time (charging each reload against the wait budget)
+        total = reloads * self.RELOAD_WAIT_MS
         for l in prog.lines:
             if l.kind == "wait" and l.fields:
                 try:

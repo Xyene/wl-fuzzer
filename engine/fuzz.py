@@ -276,6 +276,33 @@ def prog_sha(prog):
     return hashlib.sha1(prog.serialize().encode()).hexdigest()[:12]
 
 
+def timeout_sig(prog):
+    """Low-cardinality signature of slow ops in a program that timed out
+    without a compositor hang stack (counted in client_timeouts.json)."""
+    reloads = waits = raw = out_ops = rts = 0
+    for l in prog.lines:
+        if not l.is_op:
+            continue
+        if l.kind == "wait" and l.fields:
+            try:
+                waits += max(0, int(l.fields[0]))
+            except ValueError:
+                pass
+        elif l.kind == "raw":
+            raw += 1
+        elif l.kind == "roundtrip":
+            rts += 1
+        elif l.kind == "ctl" and l.fields:
+            cmd = l.fields[0]
+            if "reload" in cmd:
+                reloads += 1
+            if "create_output" in cmd or " mode " in cmd or " resolution " in cmd:
+                out_ops += 1
+    wbin = 0 if waits == 0 else (200 if waits <= 200 else (500 if waits <= 500 else 1000))
+    return "reload=%d|wait=%d|out=%d|raw=%d|rt=%d" % (
+        min(reloads, 4), wbin, min(out_ops, 4), min(raw, 2), min(rts // 10 * 10, 50))
+
+
 def load_known(dirs):
     """--known DIR...: DIR is a crashes/, hangs/ or state/ dir (*/repro.json)
     or a ubsan/ dir (*/site.json) from earlier runs. Returns (bucket_keys,
@@ -424,6 +451,7 @@ class Shared:
         self.build_hits = mgr.dict()       # (stack_sig_hash, build, kind) -> occurrences
         self.ubsan_sites = mgr.dict()      # site key -> "known" | "new"
         self.ubsan_hits = mgr.dict()       # site key -> reports seen (<= 1 per boot)
+        self.timeout_sigs = mgr.dict()     # slow-op sig -> count of no-stack client timeouts
         self.counters = mgr.dict(execs=0, crashes=0, hangs=0, corpus=0,
                                  edges=0, skips=0, parse_errs=0, start=time.time())
         # --state-feedback: one bit per state feature hash (state_hash), and
@@ -1388,31 +1416,32 @@ class Worker:
         """A hang is bucketed by where the compositor is stuck: its status
         stack_sig (harness hang capture), deduped like crashes. Without a
         usable stack (client timeout with the compositor still answering,
-        no gdb, a busy compositor) the bucket is the program's sha1."""
+        no gdb, a busy compositor), count it in stats + client_timeouts.json
+        instead of creating a per-program bucket and cold-booting twice."""
         os.makedirs(self.hang_dir, exist_ok=True)
         sig = hang_stack_sig(status)
+        if not sig:
+            self.sh.bump(client_timeouts=1)
+            ts = getattr(self.sh, "timeout_sigs", None)
+            if ts is not None:
+                k = timeout_sig(prog)
+                with self.sh.vlock:
+                    ts[k] = ts.get(k, 0) + 1
+            return
         psha = prog_sha(prog)
-        if sig:
-            key = hang_key(sig)
-            with self.sh.vlock:
-                self.sh.hits[key] = self.sh.hits.get(key, 0) + 1
-                self.count_build_hit(key, "hang")
-                st = self.sh.seen_sigs.get(key)
-                if st == "confirmed":
-                    return
-                attempts = (st or 0)
-                if attempts >= 3:
-                    return
-                self.sh.seen_sigs[key] = attempts + 1
-                first_time = (attempts == 0)
-            if first_time:
-                self.sh.bump(hangs=1)
-        else:
-            key = psha
-            try:
-                os.makedirs(os.path.join(self.hang_dir, key))
-            except FileExistsError:
+        key = hang_key(sig)
+        with self.sh.vlock:
+            self.sh.hits[key] = self.sh.hits.get(key, 0) + 1
+            self.count_build_hit(key, "hang")
+            st = self.sh.seen_sigs.get(key)
+            if st == "confirmed":
                 return
+            attempts = (st or 0)
+            if attempts >= 3:
+                return
+            self.sh.seen_sigs[key] = attempts + 1
+            first_time = (attempts == 0)
+        if first_time:
             self.sh.bump(hangs=1)
         d = os.path.join(self.hang_dir, key)
         history = list(self.history)
@@ -2022,7 +2051,7 @@ def write_stats(path, shared, workers, args, final=False):
         "prime_s": round(c.get("prime_ms", 0) / 1000.0, 1),
         "corpus": c.get("corpus", 0),
         "crashes": c.get("crashes", 0), "boot_crashes": c.get("boot_crashes", 0),
-        "hangs": c.get("hangs", 0),
+        "hangs": c.get("hangs", 0), "client_timeouts": c.get("client_timeouts", 0),
         "state": c.get("state", 0), "state_violations": c.get("state_violations", 0),
         "state_checks": getattr(args, "state_checks", None),
         "skips": c.get("skips", 0), "parse_errs": c.get("parse_errs", 0),
@@ -2109,6 +2138,10 @@ def write_periodic(out, shared, workers):
         atomic_json(os.path.join(out, "hits.json"), dict(sorted(dict(shared.hits).items())))
         atomic_json(os.path.join(out, "hits_by_build.json"),
                     dict(sorted(hits_by_build(shared).items())))
+        ts = getattr(shared, "timeout_sigs", None)
+        if ts:
+            atomic_json(os.path.join(out, "client_timeouts.json"),
+                        dict(sorted(dict(ts).items(), key=lambda kv: (-kv[1], kv[0]))))
     except Exception:
         pass
     try:
@@ -2254,6 +2287,7 @@ class _SoloShared:
         self.build_hits = {}
         self.ubsan_sites = {}
         self.ubsan_hits = {}
+        self.timeout_sigs = {}
         import collections
         self._c = collections.Counter()
         self.stop = _Flag()

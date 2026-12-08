@@ -109,16 +109,18 @@ if h1:
     check("hang_stack_bucket_type", (r.get("hang") or {}).get("type") == "loop")
     check("hang_stacks_recorded", os.path.exists(os.path.join(hd, h1[0], "hang-stacks.txt")))
     check("hang_program_sha_kept", len(r.get("program_sha", "")) == 12)
-check("hang_timeout_program_bucket", len(tmo) >= 1 and all(
-    d == hrep[d]["program_sha"] and hrep[d]["stack_sig"] == "" for d in tmo))
+check("hang_timeout_no_program_bucket", len(tmo) == 0)
 
 # stats.json
 sp = os.path.join(out, "stats.json")
 check("stats_exists", os.path.exists(sp))
 if os.path.exists(sp):
     st = json.load(open(sp))
-    print("stats:", json.dumps({k: st[k] for k in ("execs","execs_per_s","crashes","corpus","edges")}))
+    print("stats:", json.dumps({k: st[k] for k in ("execs","execs_per_s","crashes","corpus","edges","client_timeouts")}))
     check("stats_execs", st["execs"] > 0)
+    check("stats_client_timeouts", st.get("client_timeouts", 0) >= 1)
+ct = os.path.join(out, "client_timeouts.json")
+check("client_timeouts_json", os.path.exists(ct) and bool(json.load(open(ct))))
 
 shutil.rmtree(tmp, ignore_errors=True)
 print("\nFAILS:", FAIL)
