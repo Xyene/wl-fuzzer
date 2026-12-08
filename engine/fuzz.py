@@ -226,14 +226,16 @@ def backend_kind(build, mock):
     return "real"
 
 
-def make_backend(build, worker_id, coverage, mock=False, seed=0, ubsan_halt=True, spec=None):
+def make_backend(build, worker_id, coverage, mock=False, seed=0, ubsan_halt=True, spec=None,
+                 detect_leaks=False):
     """Construct a backend for the kind backend_kind() chose. No silent mock.
     `spec` (default current_spec()) may carry a per-instance variant."""
     kind = backend_kind(build, mock)
     if kind == "mock":
         return backend_mod.MockBackend(worker_id, build, coverage, seed=seed)
     spec = spec or current_spec()
-    inst = spec.instance(worker_id=worker_id, coverage=coverage, ubsan_halt=ubsan_halt)
+    inst = spec.instance(worker_id=worker_id, coverage=coverage, ubsan_halt=ubsan_halt,
+                         detect_leaks=detect_leaks)
     return backend_mod.InstanceBackend(inst, spec.client, coverage=coverage,
                                        target=spec.target)
 
@@ -645,13 +647,14 @@ class Worker:
                  last_k, mock, run_until, rng_seed=1234, ubsan_nonfatal=False,
                  config_variants=False, state_checks=None, exit_reports=False,
                  x11_spec=None, ndebug_spec=None, primers=None, skip_prime=False,
-                 state_feedback=True):
+                 state_feedback=True, lsan=False):
         self.wid = wid
         # (wid, has X11) of the workers that prime the corpus from the
         # seeds, which they split; None: worker 0 primes them all
         self.primers = primers
         self.skip_prime = skip_prime
         self._state_feedback_enabled = state_feedback
+        self.lsan = bool(lsan)
         self.config_variants = config_variants
         self.x11_spec = x11_spec       # --x11-workers: this worker's X11 spec
         self.ndebug_spec = ndebug_spec  # --ndebug-workers: this worker's NDEBUG spec
@@ -1003,11 +1006,11 @@ class Worker:
         except OSError:
             pass
 
-    def boot(self, calibrate=True):
+    def boot(self, calibrate=True, detect_leaks=False):
         if self.bk is not None:
-            # a fuzzing instance stopped on a restart: did it crash while
-            # exiting? (re-run instances are checked by reproduces)
-            ex = self.bk.stop(collect_exit=self.exit_reports and self._fuzz_boot)
+            # a fuzzing instance stopped on a restart: did it crash or leak
+            # while exiting? (re-run instances are checked by reproduces)
+            ex = self.bk.stop(collect_exit=(self.exit_reports or self.lsan) and self._fuzz_boot)
             self._fuzz_boot = False
             if ex:
                 self.record_exit(list(self.history), ex)
@@ -1022,7 +1025,8 @@ class Worker:
                 self.pick_variant()
             bk = make_backend(self.build, self.wid, self.coverage, self.mock,
                               seed=self.rng.randrange(1 << 30),
-                              ubsan_halt=not self.ubsan_nonfatal, spec=self.spec())
+                              ubsan_halt=not self.ubsan_nonfatal, spec=self.spec(),
+                              detect_leaks=(self.lsan and calibrate) or detect_leaks)
             try:
                 bk.start()
                 self.bk = bk
@@ -1663,16 +1667,23 @@ class Worker:
             os.chmod(p, 0o755)
 
     def record_exit(self, history, status):
-        """An ASan report written while the compositor exited on a restart.
-        Confirmed on a cold boot with the last programs, then with all of
-        them; never minimized here (every trial replays the history)."""
+        """An ASan or LeakSanitizer report written while the compositor exited
+        on a restart. Confirmed on a cold boot with the last programs, then
+        with all of them; never minimized here (every trial replays the
+        history)."""
         if not history:
             return
         st = dict(status)
-        st["kind"] = "exit"
-        # no stack: the summary, as sig_hash_of does for crashes
-        st["stack_sig"] = "exit|" + (status.get("stack_sig") or status.get("summary") or "")
-        st["summary"] = "at exit: %s" % status.get("summary")
+        if status.get("kind") == "leak":
+            st["kind"] = "leak"
+            st["stack_sig"] = "leak|" + (status.get("stack_sig") or status.get("summary") or "")
+            st["summary"] = "leak: %s" % status.get("summary")
+            self.sh.bump(lsan_leaks=1)
+        else:
+            st["kind"] = "exit"
+            # no stack: the summary, as sig_hash_of does for crashes
+            st["stack_sig"] = "exit|" + (status.get("stack_sig") or status.get("summary") or "")
+            st["summary"] = "at exit: %s" % status.get("summary")
         self.record_crash(history[-1], st, history=history, minimize=False)
 
     def record_crash(self, prog, status, history=None, minimize=True):
@@ -1805,6 +1816,9 @@ class Worker:
             flag += " --state-checks %s" % shlex.quote(self.state_checks or "all")
         elif kind == "exit":
             flag += " --exit-report"
+        elif kind == "leak":
+            flag += " --exit-report"
+            env = "WLFZ_LSAN=1 " + env
         # the client's state checkpoints (GET_TREE) ran, so replay them too
         env = "".join("%s=%s " % (k, shlex.quote(v))
                       for k, v in (getattr(self, "replay_env", None) or {}).items())
@@ -1826,7 +1840,7 @@ class Worker:
         lastk = history[-self.last_k:]
         if lastk and self.reproduces(lastk, target_sig):
             return lastk
-        if (full_history or target_sig.startswith("exit|")) and len(history) > len(lastk) and \
+        if (full_history or target_sig.startswith(("exit|", "leak|"))) and len(history) > len(lastk) and \
                 self.reproduces(history, target_sig):
             return history
         return None
@@ -1836,13 +1850,13 @@ class Worker:
         if deadline is not None and time.time() > deadline:
             raise _Deadline()
         # a state violation (state|V) is seen at a checkpoint or after the
-        # programs; an exit report (exit|SIG) when the compositor is stopped
-        mode = target_sig.split("|", 1)[0] if target_sig.startswith(("state|", "exit|")) \
+        # programs; an exit/leak report (exit|SIG, leak|SIG) when stopped
+        mode = target_sig.split("|", 1)[0] if target_sig.startswith(("state|", "exit|", "leak|")) \
             else "crash"
         checks = self.state_checks or "all"
         seen = set()
         try:
-            self.boot(calibrate=False)
+            self.boot(calibrate=False, detect_leaks=(mode == "leak"))
             paths = []
             for i, p in enumerate(progs):
                 pp = os.path.join(self.work, "rep%03d.wlfz" % i)
@@ -1865,15 +1879,15 @@ class Worker:
             status = self.bk.status()
             if mode == "state" and not status and state == "ok":
                 seen.update(self.bk.state_check("post", checks))
-            if mode == "exit" and not status and state == "ok":
+            if mode in ("exit", "leak") and not status and state == "ok":
                 ex = self.bk.stop(collect_exit=True)
-                return bool(ex) and "exit|" + (ex.get("stack_sig") or ex.get("summary") or "") \
+                return bool(ex) and (mode + "|") + (ex.get("stack_sig") or ex.get("summary") or "") \
                     == target_sig
         except Exception:
             return False
         if mode == "state":
             return not status and state == "ok" and target_sig[len("state|"):] in seen
-        if mode == "exit":
+        if mode in ("exit", "leak"):
             return False
         if not status:
             return False
@@ -2063,6 +2077,10 @@ def cmd_run(args):
     if args.state_feedback != "off" and args.state_feedback_workers is not None:
         cov_wids = [wid for wid in range(workers) if not (nd_lo <= wid < nd_hi)]
         sf_workers = set(cov_wids[:args.state_feedback_workers])
+    lsan_wid = None
+    if args.lsan_worker:
+        non_nd = [wid for wid in range(workers) if not (nd_lo <= wid < nd_hi)]
+        lsan_wid = non_nd[-1] if non_nd else 0
     procs = []
     for wid in range(workers):
         w = Worker(wid, args.build, out, shared, args.seeds, not args.no_cov,
@@ -2076,7 +2094,8 @@ def cmd_run(args):
                    state_checks=None if args.state_checks == "none" else args.state_checks,
                    exit_reports=args.exit_reports, primers=primers,
                    skip_prime=virgin_loaded,
-                   state_feedback=(sf_workers is None or wid in sf_workers))
+                   state_feedback=(sf_workers is None or wid in sf_workers),
+                   lsan=(wid == lsan_wid))
         p = mp.Process(target=w.run, name="w%d" % wid)
         p.start()
         procs.append(p)
@@ -2763,6 +2782,10 @@ def main():
                    help="don't classify what the compositor's sanitizers write while it "
                         "exits on a restart (default: findings under <out>/crashes/, "
                         "kind exit)")
+    r.add_argument("--lsan-worker", dest="lsan_worker", action="store_true",
+                   help="enable LeakSanitizer (detect_leaks=1) on one worker's fuzzing "
+                        "boots so periodic instance restarts report memory leaks under "
+                        "<out>/crashes/ (kind leak)")
     r.add_argument("--x11-input", dest="x11_input", action="store_true",
                    help="x11 ops also include input: key/pointer event masks, focus "
                         "with revert modes, keyboard and pointer grabs, pointer warps "

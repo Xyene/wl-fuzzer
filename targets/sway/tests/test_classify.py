@@ -148,5 +148,21 @@ check("uaf_keys_differ",
       uaf_a["stack_sig"] == uaf_b["stack_sig"] and uaf_a.get("uaf_key") != uaf_b.get("uaf_key"),
       str((uaf_a.get("uaf_key"), uaf_b.get("uaf_key"))))
 
+# LeakSanitizer classification
+LSAN = """=================================================================
+==42==ERROR: LeakSanitizer: detected memory leaks
+
+Direct leak of 64 byte(s) in 1 object(s) allocated from:
+    #0 0x7f1 in calloc (/lib/libasan.so.8+0x1)
+    #1 0x7f2 in xdg_toplevel_create ../sway-src/subprojects/wlroots/types/xdg_shell/wlr_xdg_toplevel.c:120
+    #2 0x7f3 in handle_new_xdg_toplevel ../sway-src/sway/desktop/xdg_shell.c:500
+
+SUMMARY: AddressSanitizer: 64 byte(s) leaked in 1 allocation(s).
+"""
+ls = classify(LSAN, "", 1, None, ubsan_fatal=False)
+check("lsan_kind_leak", ls["kind"] == "leak", str(ls))
+check("lsan_stack_sig", ls["stack_sig"] == "xdg_toplevel_create|handle_new_xdg_toplevel", ls["stack_sig"])
+check("lsan_summary", "64 byte(s) leaked" in ls["summary"], ls["summary"])
+
 print("\nFAILS:", FAIL)
 sys.exit(1 if FAIL else 0)

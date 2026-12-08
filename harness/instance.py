@@ -72,9 +72,10 @@ def _tgkill(pid, tid, sig):
     os.kill(pid, sig)
 
 
-def asan_options(logp):
+def asan_options(logp, detect_leaks=False):
     return ":".join([
-        "detect_leaks=0", "abort_on_error=1", "halt_on_error=1", "symbolize=1",
+        "detect_leaks=%d" % (1 if detect_leaks else 0),
+        "abort_on_error=1", "halt_on_error=1", "symbolize=1",
         "allocator_may_return_null=1", "malloc_limit_mb=1024",
         "hard_rss_limit_mb=1536",
         # SIGABRT (assert() and our hang probe) also gets a stack trace;
@@ -136,7 +137,8 @@ class Instance:
     env_strip = ()
 
     def __init__(self, worker_id=0, root=None, sanitized=True, coverage=True, base_dir=None,
-                 ubsan_halt=True, keep_dir=False, extra_env=None, debug_log=False):
+                 ubsan_halt=True, keep_dir=False, extra_env=None, debug_log=False,
+                 detect_leaks=False):
         self.worker_id = worker_id
         self.root = root
         self.sanitized = sanitized
@@ -145,6 +147,7 @@ class Instance:
         self.keep_dir = keep_dir
         self.extra_env = dict(extra_env or {})
         self.debug_log = debug_log
+        self.detect_leaks = bool(detect_leaks or os.environ.get("WLFZ_LSAN") == "1")
         self.base_dir = base_dir or tempfile.gettempdir()
         self.dir = None
         self.run_dir = None
@@ -206,7 +209,8 @@ class Instance:
             "HOME": self.dir,
         })
         if self.sanitized:
-            env["ASAN_OPTIONS"] = asan_options(os.path.join(self.dir, "asan"))
+            env["ASAN_OPTIONS"] = asan_options(os.path.join(self.dir, "asan"),
+                                               detect_leaks=self.detect_leaks)
             env["UBSAN_OPTIONS"] = ubsan_options(os.path.join(self.dir, "asan"),
                                                  self.ubsan_halt)
         if self.coverage:
@@ -287,7 +291,7 @@ class Instance:
             except ProcessLookupError:
                 pass
             try:
-                self.proc.wait(5)
+                self.proc.wait(10 if self.detect_leaks else 5)
             except subprocess.TimeoutExpired:
                 try:
                     os.killpg(self.proc.pid, signal.SIGKILL)
@@ -318,17 +322,21 @@ class Instance:
             shutil.rmtree(self.dir, ignore_errors=True)
 
     def _exit_status(self):
-        """The classified ASan report written while exiting, or None.
-        Non-fatal UBSan reports share the asan.* files, so only an ASan
-        error counts."""
+        """The classified ASan or LeakSanitizer report written while exiting,
+        or None. Non-fatal UBSan reports share the asan.* files, so only an
+        ASan or LSan error counts."""
         reps = self._read_reports()
-        if "ERROR: AddressSanitizer" not in reps:
+        tail = self._read_log_tail(1 << 20)
+        both = reps + "\n" + tail
+        if "ERROR: AddressSanitizer" not in both and "ERROR: LeakSanitizer" not in both:
             return None
         rc = self.proc.returncode
-        st = classify.classify(reps, self._read_log_tail(1 << 20),
+        st = classify.classify(reps, tail,
                                rc if rc is not None and rc >= 0 else None,
                                -rc if rc is not None and rc < 0 else None,
                                ubsan_fatal=False, rules=self.rules)
+        if st.get("kind") == "leak" and not st.get("leak_ours"):
+            return None
         st["at_exit"] = True
         return st
 
