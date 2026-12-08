@@ -27,7 +27,7 @@ from harness.targetspec import TargetSpec
 inst = TargetSpec(target="sway", build="asan").instance(worker_id=0, coverage=True)
 inst.start(timeout=10)   # private dir in /tmp: run/ (XDG_RUNTIME_DIR, 0700), log, asan.<pid>
 inst.env()               # client env: WAYLAND_DISPLAY, XDG_RUNTIME_DIR (+ the target's)
-inst.cov_reset(); ...; m = inst.cov_read()   # 256 KiB (all zero without instrumentation)
+inst.cov_reset(); ...; m = inst.cov_read()   # 1 MiB (all zero without instrumentation)
 inst.settle(timeout=2.0) # "ok" | "hang" | "dead"
 inst.status()            # None or dict (below); cached once non-None
 inst.stop()              # SIGTERM pgrp, SIGKILL after 5 s, removes dir + shm
@@ -44,10 +44,13 @@ context manager.
 
 Coverage: an instrumented compositor links `coverage/build/libcov_shim.so`
 (`make -C coverage`), which implements `__sanitizer_cov_trace_pc` and writes
-an AFL-style 256 KiB edge-hitcount map into POSIX shm `$FUZZ_COV_SHM`. PCs are
+an AFL-style 1 MiB edge-hitcount map into POSIX shm `$FUZZ_COV_SHM`. PCs are
 hashed relative to their module's load base, so edge ids are stable across
 restarts despite ASLR. The harness creates the shm per instance and puts
-`coverage/build` on `LD_LIBRARY_PATH`.
+`coverage/build` on `LD_LIBRARY_PATH`. `Instance.start()` verifies the
+runtime directory fits inside Unix `sun_path` (falling back to `/tmp` if
+`base_dir` is too deep) and raises `BootCrash(StartError)` when a
+compositor crashes during startup.
 
 Sanitizer options (when `sanitized`):
 ```
@@ -67,9 +70,13 @@ UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1:log_path=<dir>/asan:abort_on_er
 `{"kind", "exit_code", "signal", "summary", "stack_sig", "report", "log_tail"}`.
 `report` = sanitizer log file(s); `log_tail` = last 8 KiB of the compositor's
 stderr. Precedence: `hang` (settle timed out) > `asan` (any
-`ERROR: AddressSanitizer` except ABRT; incl. SEGV, rss-limit) > `ubsan`
+`ERROR: AddressSanitizer` except ABRT; incl. SEGV, rss-limit) > `leak`
+(`ERROR: LeakSanitizer`, filtered to compositor/wlroots direct leaks) > `ubsan`
 (`runtime error:`) > `assert` (ASan ABRT report, `Assertion ... failed`, a
-target abort pattern, or SIGABRT) > `signal` > `exit`. A hang is captured
+target abort pattern, or SIGABRT) > `signal` > `exit`. For heap-use-after-free
+reports, `classify` also extracts `freed_sig`, `alloc_sig`, and `uaf_key`
+(`stack_sig||freed_sig`) so distinct UAFs crashing in a shared helper land
+in separate buckets. A hang is captured
 before the compositor is killed (see "Hangs" below).
 
 `stack_sig` = the first 3 frames of the first stack that are the compositor's
