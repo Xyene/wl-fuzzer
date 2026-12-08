@@ -47,7 +47,7 @@ $(GEN)/stamp: gen_protocols.py build/target-$(TARGET)
 	python3 gen_protocols.py $(GEN_ARGS)
 	touch $@
 
-build/gen.a: $(GEN)/stamp
+build/gen.a: $(GEN)/stamp src/wlfz_meta.h
 	rm -f $@ build/gen-obj/*.o
 	mkdir -p build/gen-obj
 	for f in $(GEN)/*-protocol.c $(GEN)/wlfz_registry.c; do \

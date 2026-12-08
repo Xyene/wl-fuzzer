@@ -40,7 +40,8 @@ def campaign(extra):
     os.makedirs(seeds)
     for name, marker in (("st", "WLFZ_MOCK_STATE1"), ("cp", "WLFZ_MOCK_CPSTATE2"),
                          ("ex", "WLFZ_MOCK_EXIT3"), ("lk", "WLFZ_MOCK_LOCK4"),
-                         ("xf", "WLFZ_MOCK_XFER_noeof")):
+                         ("xf", "WLFZ_MOCK_XFER_noeof"),
+                         ("en", "WLFZ_MOCK_ENUM_wp_mock__set_mode__mode")):
         with open(os.path.join(seeds, name + ".wlfz"), "w") as f:
             f.write(prog(marker, name))
     out = os.path.join(tmp, "out")
@@ -69,8 +70,10 @@ check("state_lasting_bucket", "state|tree:mock1(state)" in sigs, list(sigs))
 check("state_checkpoint_bucket", "state|tree:mock2(cpstate)" in sigs, list(sigs))
 check("state_lock_bucket", "state|lock:leak(wl_keyboard.key4)" in sigs, list(sigs))
 check("state_xfer_bucket", "state|xfer:noeof" in sigs, list(sigs))
+check("state_enum_bucket", "state|enum:wp_mock.set_mode.mode" in sigs, list(sigs))
 for sig in ("state|tree:mock1(state)", "state|tree:mock2(cpstate)",
-            "state|lock:leak(wl_keyboard.key4)", "state|xfer:noeof"):
+            "state|lock:leak(wl_keyboard.key4)", "state|xfer:noeof",
+            "state|enum:wp_mock.set_mode.mode"):
     if sig not in sigs:
         continue
     d, r = sigs[sig]
@@ -83,6 +86,13 @@ for sig in ("state|tree:mock1(state)", "state|tree:mock2(cpstate)",
     run_sh = open(os.path.join(d, "run.sh")).read()
     check(sig + " run.sh checks", "--state-checks" in run_sh, run_sh)
     check(sig + " report", "state violation: " + sig[6:] in
+          open(os.path.join(d, "report.txt")).read())
+if "state|enum:wp_mock.set_mode.mode" in sigs:
+    d, r = sigs["state|enum:wp_mock.set_mode.mode"]
+    em = r.get("enum") or {}
+    check("enum_repro_meta", em.get("value") == 99 and em.get("version") == 1 and
+          em.get("iface") == "wp_mock" and "surfaced" in em, em)
+    check("enum_report_meta", "value: 99 (bound version 1" in
           open(os.path.join(d, "report.txt")).read())
 # the lasting violation stays on the instance: later cases don't re-report
 # it, so its bucket isn't hit by every case of the boot

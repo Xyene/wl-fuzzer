@@ -53,7 +53,7 @@ import targets
 from harness.targetspec import TargetSpec
 from harness.instance import BootCrash
 from harness.classify import hang_stack_sig
-from harness.checkpoint import client_violations
+from harness.checkpoint import client_violations, client_enum_details, enum_surfaced
 
 PROTOCOLS = os.path.join(REPO, "client", "build", "protocols.json")
 REPRO_PY = os.path.join(REPO, "harness", "repro.py")
@@ -1134,6 +1134,7 @@ class Worker:
         if self.coverage:
             self.bk.cov_reset()
         self._cp_viol, self._cp_state = [], None
+        self._cp_enum = {}
         self._last_died = None
         env = None
         if self.state_fn:
@@ -1178,6 +1179,8 @@ class Worker:
             self._cp_viol = sorted(set(self._cp_viol) | set(lv))
             if self._cp_state is None:
                 self._cp_state = self.bk.last_state()
+            if results:
+                self._cp_enum.update(client_enum_details(results))
         if results:
             self._last_died = client_deaths(results)
             try:
@@ -1338,7 +1341,7 @@ class Worker:
             if n:
                 self.commit_cov(bucketed)
         if self.state_checks:
-            self.check_state(prog, self._cp_viol, self._cp_state)
+            self.check_state(prog, self._cp_viol, self._cp_state, self._cp_enum)
         if self.last_states:
             self.commit_states(self.last_states)
         # seeds are always kept, regardless of coverage novelty, with the
@@ -1395,7 +1398,7 @@ class Worker:
             # what coverage there is came from the compositor alone, so it is
             # not the program's to keep
             return
-        cp_viol, cp_state = self._cp_viol, self._cp_state
+        cp_viol, cp_state, cp_enum = self._cp_viol, self._cp_state, dict(self._cp_enum)
         boots = self._boots
         # coverage (and state) novelty with one-reproduction confirmation
         new = self.novel(bucketed) if bucketed is not None else 0
@@ -1407,9 +1410,9 @@ class Worker:
             self.commit_states(snew)    # observe mode, or no room: count only
         # (not when the re-run ended this instance: the state is a new one's)
         if self.state_checks and self._boots == boots:
-            self.check_state(prog, cp_viol, cp_state)
+            self.check_state(prog, cp_viol, cp_state, cp_enum)
 
-    def check_state(self, prog, cp_viol, cp_state):
+    def check_state(self, prog, cp_viol, cp_state, cp_enum=None):
         """State violations after the case (clients gone) and at its
         checkpoint, less those already there after the previous case:
         a state left by an earlier case is not this one's finding."""
@@ -1422,7 +1425,8 @@ class Worker:
         rebooted = False
         history = list(self.history)    # confirming one re-boots
         for v, st in new:
-            rebooted = bool(self.record_state(prog, v, st, history)) or rebooted
+            ed = (cp_enum or {}).get(v)
+            rebooted = bool(self.record_state(prog, v, st, history, enum_detail=ed)) or rebooted
         if rebooted:
             self.boot()
 
@@ -1604,15 +1608,33 @@ class Worker:
             return False, None
         return state == "hang" or rc == 5, status
 
-    def record_state(self, prog, violation, snap, history=None):
+    def record_state(self, prog, violation, snap, history=None, enum_detail=None):
         """A state violation as a finding under state/, bucketed, confirmed
         and minimized like a crash. Returns True if instances were re-run
         (the fuzzing instance is gone)."""
         sig = "state|" + violation
-        report = "state violation: %s\n\nstate (GET_TREE, GET_WORKSPACES, GET_SEATS):\n%s\n" % (
-            violation, json.dumps(snap, indent=1, sort_keys=True)[:1 << 20])
-        return self.record_crash(prog, {"kind": "state", "stack_sig": sig, "summary": violation,
-                                        "report": report, "log_tail": ""}, history=history)
+        extra = ""
+        enum_meta = None
+        if violation.startswith("enum:") and isinstance(enum_detail, dict):
+            surfaced = enum_surfaced(snap, enum_detail)
+            enum_meta = dict(enum_detail)
+            enum_meta["surfaced"] = surfaced
+            extra = (
+                "invalid enum accepted without disconnect:\n"
+                "  request: %s.%s.%s\n"
+                "  value: %s (bound version %s, op %s)\n"
+                "  surfaced in IPC: %s\n\n"
+                % (enum_meta.get("iface"), enum_meta.get("request"), enum_meta.get("arg"),
+                   enum_meta.get("value"), enum_meta.get("version"), enum_meta.get("op_index"),
+                   ", ".join(surfaced) if surfaced else "no")
+            )
+        report = "state violation: %s\n\n%sstate (GET_TREE, GET_WORKSPACES, GET_SEATS):\n%s\n" % (
+            violation, extra, json.dumps(snap, indent=1, sort_keys=True)[:1 << 20])
+        st = {"kind": "state", "stack_sig": sig, "summary": violation,
+              "report": report, "log_tail": ""}
+        if enum_meta is not None:
+            st["enum"] = enum_meta
+        return self.record_crash(prog, st, history=history)
 
     def record_boot_crash(self, exc):
         """A compositor crash during startup (BootCrash): record under
@@ -1744,6 +1766,8 @@ class Worker:
                 }
                 if kind == "state":
                     repro["state_checks"] = self.state_checks or "all"
+                if status.get("enum") is not None:
+                    repro["enum"] = status["enum"]
                 for uk in ("freed_sig", "alloc_sig", "uaf_key"):
                     if status.get(uk):
                         repro[uk] = status[uk]

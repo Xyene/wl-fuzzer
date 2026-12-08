@@ -203,6 +203,7 @@ class MockInstance:
         state_title = None
         lock_leaks = []
         xfer = []
+        enum_acc = []
         scale = {}
         role = set()
         for ln in text.splitlines():
@@ -261,6 +262,12 @@ class MockInstance:
             if "WLFZ_MOCK_XFER_" in s:
                 import re as _re
                 xfer += [f for f in _re.findall(r"WLFZ_MOCK_XFER_([a-z_]+)", s) if f not in xfer]
+            # WLFZ_MOCK_ENUM_<iface>__<req>__<arg>: invalid enum accepted without disconnect
+            if "WLFZ_MOCK_ENUM_" in s:
+                import re as _re
+                for i_n, r_n, a_n in _re.findall(r"WLFZ_MOCK_ENUM_([a-z0-9_]+)__([a-z0-9_]+)__([a-z0-9_]+)", s):
+                    enum_acc.append({"iface": i_n, "request": r_n, "arg": a_n,
+                                     "value": 99, "version": 1, "op_index": ops})
             if "WLFZ_MOCK_STATE" in s or "WLFZ_MOCK_CPSTATE" in s or "WLFZ_MOCK_EXIT" in s:
                 import re as _re
                 for kind, n in _re.findall(r"WLFZ_MOCK_(STATE|CPSTATE|EXIT)(\d*)(?!\w)", s):
@@ -281,7 +288,8 @@ class MockInstance:
         res = {"program": name, "ops_total": ops, "ops_executed": executed,
                "skipped": [], "degraded": [], "protocol_errors": [],
                "events_received": executed * 2, "timeout": flagged == "hang",
-               "connect_failed": False, "elapsed_ms": 1, "lock_leaks": lock_leaks}
+               "connect_failed": False, "elapsed_ms": 1, "lock_leaks": lock_leaks,
+               "enum_accepted": enum_acc}
         if xfer:
             res["xfer"] = {"pipes": 1, "faults": xfer}
         return res, flagged

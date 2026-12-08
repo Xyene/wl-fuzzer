@@ -850,6 +850,17 @@ Each check holds on a correct sway in any state a program can leave:
   `frame:hidden_done` when a view settled in the scratchpad (> 250 ms
   after the last `ctl`, past sway's 200 ms transaction timeout) still
   receives `done` for a callback committed after hiding.
+- Invalid enum conformance (`invalid_enum`): `wlfz-client` checks every
+  request argument with a protocol `enum` attribute (non-bitfield values
+  and bitfield masks, respecting per-entry `since` for the bound version)
+  and reports `enum:<interface>.<request>.<arg>` when the client survives
+  the next roundtrip without a protocol error (excluding inert objects,
+  tainted connections, and a small spec allowlist). Findings record the
+  accepted value, bound version, and whether the value surfaced in IPC
+  (`GET_TREE` / `GET_WORKSPACES` / `GET_SEATS`) in `repro.json` and
+  `report.txt`. The mutator deliberately synthesizes invalid enum values
+  (just-out-of-range, future-version entries, unknown bitfield bits, and
+  random u32) at a modest rate on all workers.
 
 Not checked: a tiled container with a negative size. Tabs or stacks
 nested in too little space give one, and sway clamps the view
