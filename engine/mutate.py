@@ -109,10 +109,10 @@ class Mutator:
             (2,  self.m_bind_bad_version),
             (2,  self.m_rawreq_garbage),
             (1,  self.m_raw_bytes),            # pure garbage — lowest
+            (1 if ctl else 0, self.m_time_wait),
             # last, so that weight 0 draws exactly what it drew before
             (txn.weight if txn else 0, self.m_txn),
             (proto.weight if proto else 0, self.m_proto),
-            (1 if ctl else 0, self.m_time_wait),
         ]
 
     # -- entry points -------------------------------------------------------
