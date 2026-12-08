@@ -497,8 +497,9 @@ class SwayInstance(Instance):
         return st
 
     def probe(self, timeout):
-        return ipc_request(self._env.get("SWAYSOCK", ""), IPC_GET_VERSION,
-                           timeout=timeout) is not None
+        return (ipc_request(self._env.get("SWAYSOCK", ""), IPC_GET_VERSION,
+                            timeout=timeout) is not None
+                and super().probe(timeout))
 
     def ipc(self, msg_type, payload=b"", timeout=2.0, problems=None):
         """Raw IPC request -> parsed JSON reply (or None)."""

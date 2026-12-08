@@ -1138,6 +1138,12 @@ class Worker:
                                          on_checkpoint=self._checkpoint
                                          if self.state_checks else None, env=env)
         self.bump(**{"execs_build:" + str(self.build): 1})
+        if rc < 0:
+            self.bump(client_crashes=1)
+        elif rc == 3:
+            self.bump(client_connect_failed=1)
+        elif rc == 4:
+            self.bump(client_internal_err=1)
         if self.state_fn:
             try:
                 feats, sigs = self.state_fn(self._state_path, prog)
@@ -1370,10 +1376,10 @@ class Worker:
             self.handle_finding(prog, rc, state, status)
             self.boot()
             return
-        if rc == 2:
-            # the client rejected the program and ran none of it: what
-            # coverage there is came from the compositor alone (timers,
-            # IPC), so it is not the program's to keep
+        if rc == 2 or rc < 0 or rc in (3, 4):
+            # the client rejected the program, crashed, or failed to connect:
+            # what coverage there is came from the compositor alone, so it is
+            # not the program's to keep
             return
         cp_viol, cp_state = self._cp_viol, self._cp_state
         boots = self._boots
@@ -1423,9 +1429,11 @@ class Worker:
             self.bk.replay = False
         self.bump(execs=1)
         if status or state in ("hang", "dead") or rc == 5:
-            self.handle_finding(prog, rc, state, status or
-                                {"kind": "signal", "stack_sig": "", "summary": "crash on reexec",
-                                 "report": "", "log_tail": ""})
+            if state == "dead" and not status:
+                status = {"kind": "signal", "stack_sig": "",
+                          "summary": "compositor died on reexec (no status)",
+                          "report": "", "log_tail": ""}
+            self.handle_finding(prog, rc, state, status)
             self.boot()
             return
         repro_new = 0
@@ -2141,6 +2149,9 @@ def write_stats(path, shared, workers, args, final=False):
         "state": c.get("state", 0), "state_violations": c.get("state_violations", 0),
         "state_checks": getattr(args, "state_checks", None),
         "skips": c.get("skips", 0), "parse_errs": c.get("parse_errs", 0),
+        "client_crashes": c.get("client_crashes", 0),
+        "client_connect_failed": c.get("client_connect_failed", 0),
+        "client_internal_err": c.get("client_internal_err", 0),
         "per_boot_fallback": c.get("per_boot_fallback", 0),
         "x11_parents_dropped": c.get("x11_parents_dropped", 0),  # x11 programs, no X
         "confirms": c.get("confirms", 0),              # re-runs of a case with new bits

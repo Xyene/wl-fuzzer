@@ -98,5 +98,25 @@ for i in range(fuzz.FLAKY_MISSES):
     w.one_case(PROG)
 check("run2_only_bit_retired_after_misses", w.novel(bmap(600)) == 0)
 
+# rc=5 on confirm re-run with a responsive compositor (state="ok", status=None)
+# must NOT create a "crash on reexec" bucket; it counts as a client timeout.
+w = worker("reexec_tmo")
+w.boot = lambda calibrate=True: None
+w.runs = [ok([800]), (bmap(), 5, "ok", None, [{}])]
+w.one_case(PROG)
+w.flush_counters()
+crashes_dir = os.path.join(w.out, "crashes")
+crashes_created = os.listdir(crashes_dir) if os.path.isdir(crashes_dir) else []
+check("reexec_rc5_no_crash_bucket", crashes_created == [], crashes_created)
+check("reexec_rc5_counts_client_timeout", w.sh.counters.get("client_timeouts", 0) == 1,
+      dict(w.sh.counters))
+
+# rc<0, rc=3, rc=4 are not kept for coverage
+w = worker("bad_rc")
+for rc in (-11, 3, 4):
+    w.runs = [ok([904], rc=rc)]
+    w.one_case(PROG)
+check("bad_rc_not_kept", saved(w) == [] and w.sh.edges_seen() == 0, saved(w))
+
 print("FAIL=%d" % FAIL)
 sys.exit(1 if FAIL else 0)
