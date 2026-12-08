@@ -67,9 +67,16 @@ class Ctl:
     """
 
     def __init__(self, allow=(), samples=(), gen=None, gen_ratio=0.0, weight=4,
-                 chain_max=1):
-        self.allow = [re.compile(p) for p in allow]
+                 chain_max=1, check=None):
+        self.allow = []
+        self.bind_allow = []
+        for p in allow:
+            if p.endswith(" <CMD>"):
+                self.bind_allow.append(re.compile(p[:-5]))
+            else:
+                self.allow.append(re.compile(p))
         self.chain_max = chain_max
+        self.check = check
         self.samples = list(samples)
         self.gen = gen
         self.gen_ratio = gen_ratio if gen else 0.0
@@ -1110,12 +1117,28 @@ class Mutator:
                         Line("ctl", [quote(cmd)]))
 
     def _ctl_ok(self, cmd):
+        if self.ctl.check is not None:
+            return bool(self.ctl.check(cmd))
         if not self.ctl.allow:
             return False
         parts = split_commands(cmd) if self.ctl.chain_max > 1 else [cmd]
         if not parts or len(parts) > self.ctl.chain_max:
             return False
-        return all(any(p.fullmatch(c.strip(" ")) for p in self.ctl.allow) for c in parts)
+        for raw in parts:
+            c = raw.strip(" ")
+            if any(p.fullmatch(c) for p in self.ctl.allow):
+                continue
+            ok = False
+            for bp in self.ctl.bind_allow:
+                m = bp.match(c)
+                if m:
+                    sub = c[m.end():].lstrip(" ")
+                    if sub and any(p.fullmatch(sub) for p in self.ctl.allow):
+                        ok = True
+                        break
+            if not ok:
+                return False
+        return True
 
     def m_invalid_enum(self, prog):
         """Deliberately send a request with an invalid enum or bitfield value

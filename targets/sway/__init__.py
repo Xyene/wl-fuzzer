@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+import re
 
 from targets.sway.instance import (SwayInstance as Instance, RULES,  # noqa: F401
                                    RENDERERS, build_root, has_synth_input, has_xwayland)
@@ -36,6 +37,86 @@ COV_GEN_RATIO = float(os.environ.get("WLFZ_SWAY_CTLGEN_COV", "0.3"))
 CTL_CHAIN_MAX = 3
 _synth_key = None
 _synth = None
+_policy_cache = None
+
+# Mirrors targets/sway/ctl_policy.c deny_words and bound_cmd_denied.
+CTL_DENY_WORDS = (
+    "exec", "exit", "include", "swaybg", "swaybar", "status_command",
+    "swaynag", "for_window", "xkb_file",
+)
+BOUND_CMD_DENY_PREFIXES = (
+    "bind", "unbind", "reload", "create_output", "synth ", "input ", "bar ",
+)
+BOUND_OUTPUT_DENY_WORDS = (
+    " power", " dpms", " disable", " enable", " toggle", " unplug",
+)
+
+
+def bound_cmd_denied(cmd):
+    if any(cmd.startswith(p) for p in BOUND_CMD_DENY_PREFIXES):
+        return True
+    if cmd.startswith("output ") and any(w in cmd for w in BOUND_OUTPUT_DENY_WORDS):
+        return True
+    return False
+
+
+def _load_policy():
+    global _policy_cache
+    if _policy_cache is None:
+        plain, bind = [], []
+        with open(CTL_POLICY) as f:
+            for ln in f:
+                s = ln.strip()
+                if not s or s.startswith("#"):
+                    continue
+                if s.endswith(" <CMD>"):
+                    bind.append(re.compile("^(%s)" % s[:-5]))
+                else:
+                    plain.append(re.compile("^(%s)$" % s))
+        _policy_cache = (plain, bind)
+    return _policy_cache
+
+
+def _split_commands(cmd):
+    parts, cur, quoted = [], "", False
+    for ch in cmd:
+        if ch == '"':
+            quoted = not quoted
+        if ch in ",;" and not quoted:
+            parts.append(cur)
+            cur = ""
+        else:
+            cur += ch
+    return [] if quoted else parts + [cur]
+
+
+def ctl_allowed(cmd, max_chain=CTL_CHAIN_MAX):
+    """Python mirror of ctl_policy.c target_ctl_allowed."""
+    if not cmd or len(cmd) > 1024 or any(ord(c) < 0x20 or ord(c) >= 0x7f for c in cmd):
+        return False
+    if any(w in cmd for w in CTL_DENY_WORDS):
+        return False
+    parts = _split_commands(cmd)
+    if not parts or len(parts) > max_chain:
+        return False
+    plain, bind = _load_policy()
+    for raw in parts:
+        c = raw.strip(" ")
+        if not c:
+            return False
+        if any(r.match(c) for r in plain):
+            continue
+        ok = False
+        for br in bind:
+            m = br.match(c)
+            if m:
+                sub = c[m.end():].lstrip(" ")
+                if sub and not bound_cmd_denied(sub) and any(r.match(sub) for r in plain):
+                    ok = True
+                    break
+        if not ok:
+            return False
+    return True
 
 
 def synth_enabled():

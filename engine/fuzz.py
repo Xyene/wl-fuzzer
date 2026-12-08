@@ -123,7 +123,8 @@ def make_ctl():
     return Ctl(allow=targets.ctl_policy_regexes(t), samples=samples, gen=gen,
                gen_ratio=float(os.environ.get("WLFZ_CTL_GEN_RATIO", "0")),
                weight=int(os.environ.get("WLFZ_CTL_WEIGHT", "4")),
-               chain_max=getattr(t, "CTL_CHAIN_MAX", 1))
+               chain_max=getattr(t, "CTL_CHAIN_MAX", 1),
+               check=getattr(t, "ctl_allowed", None))
 
 
 def x11_enabled():
