@@ -18,32 +18,32 @@
 # Every pattern below is listed twice: bare and with the criteria prefix.
 #
 # ---- focus / layout / container commands ----
-(\[[A-Za-z0-9_=" .*^$:-]{0,80}\] )?focus( (left|right|up|down|parent|child|next|prev|next sibling|prev sibling|floating|tiling|mode_toggle|output (left|right|up|down|HEADLESS-[0-9]{1,2})))?
-(\[[A-Za-z0-9_=" .*^$:-]{0,80}\] )?move (left|right|up|down)( [0-9]{1,4}( px| ppt)?)?
-(\[[A-Za-z0-9_=" .*^$:-]{0,80}\] )?move (container |window )?(to )?(workspace (number )?[A-Za-z0-9_]{1,16}|workspace (next|prev|next_on_output|prev_on_output|back_and_forth|current)|scratchpad|output (left|right|up|down|HEADLESS-[0-9]{1,2}))
-(\[[A-Za-z0-9_=" .*^$:-]{0,80}\] )?move (container |window )?(to )?mark [A-Za-z0-9_]{1,16}
-(\[[A-Za-z0-9_=" .*^$:-]{0,80}\] )?move (absolute )?position (center|cursor|mouse|-?[0-9]{1,5}( px| ppt)? -?[0-9]{1,5}( px| ppt)?)
-(\[[A-Za-z0-9_=" .*^$:-]{0,80}\] )?move workspace to (output )?(left|right|up|down|HEADLESS-[0-9]{1,2})
-(\[[A-Za-z0-9_=" .*^$:-]{0,80}\] )?layout (default|splith|splitv|stacking|tabbed|toggle|toggle split|toggle all|toggle (splith|splitv|stacking|tabbed)( (splith|splitv|stacking|tabbed)){0,3})
-(\[[A-Za-z0-9_=" .*^$:-]{0,80}\] )?split(h|v|t| (h|v|t|horizontal|vertical|toggle|none))
-(\[[A-Za-z0-9_=" .*^$:-]{0,80}\] )?fullscreen( (enable|disable|toggle))?( global)?
-(\[[A-Za-z0-9_=" .*^$:-]{0,80}\] )?floating (enable|disable|toggle)
-(\[[A-Za-z0-9_=" .*^$:-]{0,80}\] )?sticky (enable|disable|toggle)
-(\[[A-Za-z0-9_=" .*^$:-]{0,80}\] )?kill
-(\[[A-Za-z0-9_=" .*^$:-]{0,80}\] )?scratchpad show
-(\[[A-Za-z0-9_=" .*^$:-]{0,80}\] )?(mark( --add| --replace| --toggle){0,2} [A-Za-z0-9_]{1,16}|unmark( [A-Za-z0-9_]{1,16})?)
-(\[[A-Za-z0-9_=" .*^$:-]{0,80}\] )?swap container with (mark [A-Za-z0-9_]{1,16}|con_id [0-9]{1,6}|id [0-9]{1,8})
-(\[[A-Za-z0-9_=" .*^$:-]{0,80}\] )?resize (grow|shrink) (width|height|up|down|left|right)( [0-9]{1,4}( px| ppt)?( or [0-9]{1,4}( px| ppt)?)?)?
-(\[[A-Za-z0-9_=" .*^$:-]{0,80}\] )?resize set( width| height)? [0-9]{1,4}( px| ppt)?( (height )?[0-9]{1,4}( px| ppt)?)?
-(\[[A-Za-z0-9_=" .*^$:-]{0,80}\] )?border (none|normal|pixel|csd|toggle)( [0-9]{1,2})?
-(\[[A-Za-z0-9_=" .*^$:-]{0,80}\] )?inhibit_idle (focus|fullscreen|open|none|visible)
-(\[[A-Za-z0-9_=" .*^$:-]{0,80}\] )?opacity (plus |minus |set )?(0|1|0?\.[0-9]{1,3})
-(\[[A-Za-z0-9_=" .*^$:-]{0,80}\] )?urgent (enable|disable|allow|deny)
-(\[[A-Za-z0-9_=" .*^$:-]{0,80}\] )?title_format [A-Za-z0-9_%() .-]{1,40}
-(\[[A-Za-z0-9_=" .*^$:-]{0,80}\] )?max_render_time (off|[0-9]{1,2})
-(\[[A-Za-z0-9_=" .*^$:-]{0,80}\] )?allow_tearing (yes|no)
-(\[[A-Za-z0-9_=" .*^$:-]{0,80}\] )?shortcuts_inhibitor (enable|disable)
-(\[[A-Za-z0-9_=" .*^$:-]{0,80}\] )?nop( [A-Za-z0-9_]{1,16})?
+(\[[]A-Za-z0-9_=" .*^$:|()+?\\[-]{0,80}\] )?focus( (left|right|up|down|parent|child|next|prev|next sibling|prev sibling|floating|tiling|mode_toggle|output (left|right|up|down|HEADLESS-[0-9]{1,2})))?
+(\[[]A-Za-z0-9_=" .*^$:|()+?\\[-]{0,80}\] )?move (left|right|up|down)( [0-9]{1,4}( px| ppt)?)?
+(\[[]A-Za-z0-9_=" .*^$:|()+?\\[-]{0,80}\] )?move (container |window )?(to )?(workspace (number )?[A-Za-z0-9_]{1,16}|workspace (next|prev|next_on_output|prev_on_output|back_and_forth|current)|scratchpad|output (left|right|up|down|HEADLESS-[0-9]{1,2}))
+(\[[]A-Za-z0-9_=" .*^$:|()+?\\[-]{0,80}\] )?move (container |window )?(to )?mark [A-Za-z0-9_]{1,16}
+(\[[]A-Za-z0-9_=" .*^$:|()+?\\[-]{0,80}\] )?move (absolute )?position (center|cursor|mouse|-?[0-9]{1,5}( px| ppt)? -?[0-9]{1,5}( px| ppt)?)
+(\[[]A-Za-z0-9_=" .*^$:|()+?\\[-]{0,80}\] )?move workspace to (output )?(left|right|up|down|HEADLESS-[0-9]{1,2})
+(\[[]A-Za-z0-9_=" .*^$:|()+?\\[-]{0,80}\] )?layout (default|splith|splitv|stacking|tabbed|toggle|toggle split|toggle all|toggle (splith|splitv|stacking|tabbed)( (splith|splitv|stacking|tabbed)){0,3})
+(\[[]A-Za-z0-9_=" .*^$:|()+?\\[-]{0,80}\] )?split(h|v|t| (h|v|t|horizontal|vertical|toggle|none))
+(\[[]A-Za-z0-9_=" .*^$:|()+?\\[-]{0,80}\] )?fullscreen( (enable|disable|toggle))?( global)?
+(\[[]A-Za-z0-9_=" .*^$:|()+?\\[-]{0,80}\] )?floating (enable|disable|toggle)
+(\[[]A-Za-z0-9_=" .*^$:|()+?\\[-]{0,80}\] )?sticky (enable|disable|toggle)
+(\[[]A-Za-z0-9_=" .*^$:|()+?\\[-]{0,80}\] )?kill
+(\[[]A-Za-z0-9_=" .*^$:|()+?\\[-]{0,80}\] )?scratchpad show
+(\[[]A-Za-z0-9_=" .*^$:|()+?\\[-]{0,80}\] )?(mark( --add| --replace| --toggle){0,2} [A-Za-z0-9_]{1,16}|unmark( [A-Za-z0-9_]{1,16})?)
+(\[[]A-Za-z0-9_=" .*^$:|()+?\\[-]{0,80}\] )?swap container with (mark [A-Za-z0-9_]{1,16}|con_id [0-9]{1,6}|id [0-9]{1,8})
+(\[[]A-Za-z0-9_=" .*^$:|()+?\\[-]{0,80}\] )?resize (grow|shrink) (width|height|up|down|left|right)( [0-9]{1,4}( px| ppt)?( or [0-9]{1,4}( px| ppt)?)?)?
+(\[[]A-Za-z0-9_=" .*^$:|()+?\\[-]{0,80}\] )?resize set( width| height)? [0-9]{1,4}( px| ppt)?( (height )?[0-9]{1,4}( px| ppt)?)?
+(\[[]A-Za-z0-9_=" .*^$:|()+?\\[-]{0,80}\] )?border (none|normal|pixel|csd|toggle)( [0-9]{1,2})?
+(\[[]A-Za-z0-9_=" .*^$:|()+?\\[-]{0,80}\] )?inhibit_idle (focus|fullscreen|open|none|visible)
+(\[[]A-Za-z0-9_=" .*^$:|()+?\\[-]{0,80}\] )?opacity (plus |minus |set )?(0|1|0?\.[0-9]{1,3})
+(\[[]A-Za-z0-9_=" .*^$:|()+?\\[-]{0,80}\] )?urgent (enable|disable|allow|deny)
+(\[[]A-Za-z0-9_=" .*^$:|()+?\\[-]{0,80}\] )?title_format [A-Za-z0-9_%() .-]{1,40}
+(\[[]A-Za-z0-9_=" .*^$:|()+?\\[-]{0,80}\] )?max_render_time (off|[0-9]{1,2})
+(\[[]A-Za-z0-9_=" .*^$:|()+?\\[-]{0,80}\] )?allow_tearing (yes|no)
+(\[[]A-Za-z0-9_=" .*^$:|()+?\\[-]{0,80}\] )?shortcuts_inhibitor (enable|disable)
+(\[[]A-Za-z0-9_=" .*^$:|()+?\\[-]{0,80}\] )?nop( [A-Za-z0-9_]{1,16})?
 # ---- workspaces ----
 workspace (number )?[A-Za-z0-9_]{1,16}
 workspace (next|prev|next_on_output|prev_on_output|back_and_forth)

@@ -32,13 +32,16 @@ def crit(r, xwl=False):
     class, instance, window_role, window_type and id exist only in sway
     builds with Xwayland, so they come only with xwl."""
     keys = [
-        lambda: 'app_id="%s"' % r.choice(["__focused__", "wlfz.w0", "wlfz.w1", "^wlfz.w1$"]),
-        lambda: 'title="%s"' % r.choice(["__focused__", "wlfz w0", "^wlfz w"]),
+        lambda: 'app_id="%s"' % r.choice(["__focused__", "wlfz.w0", "wlfz.w1", "^wlfz.w1$",
+                                          "wlfz\\.(w0|w1)", "(org\\.)?wlfz\\.[a-z0-9]+"]),
+        lambda: 'title="%s"' % r.choice(["__focused__", "wlfz w0", "^wlfz w",
+                                         "(wlfz|sandboxed)+", "w[0-2]?$"]),
         lambda: 'shell="%s"' % r.choice(["xwayland", "xdg_shell", "__focused__"]),
         lambda: 'con_id=%d' % r.randint(1, 60),
         lambda: 'pid=%d' % r.randint(1, 4000),
         lambda: 'workspace="%s"' % r.choice(["__focused__", "^1$", "1", "2"]),
-        lambda: 'con_mark="%s"' % r.choice(["m1", "a", "^m", "wlfz_m1", "wlfz_r1", "wlfz_r2"]),
+        lambda: 'con_mark="%s"' % r.choice(["m1", "a", "^m", "wlfz_m1", "wlfz_r1", "wlfz_r2",
+                                            "wlfz_r[12]", "(m1|m2|m3)"]),
         lambda: 'tag="%s"' % r.choice(["wlfz", ".*"]),
         lambda: 'sandbox_engine="%s"' % r.choice(["flatpak", ".*"]),
         lambda: 'sandbox_app_id="%s"' % r.choice(["org.wlfz.app", ".*"]),

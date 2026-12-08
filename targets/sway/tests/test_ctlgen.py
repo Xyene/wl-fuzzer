@@ -103,7 +103,10 @@ for c in ("kill, kill", "[app_id=\"x\"] floating enable, move scratchpad; focus 
           "bindswitch --reload lid:on nop wlfz_rt0",
           "unbindswitch --reload lid:on",
           "bindgesture --exact swipe:3:up nop wlfz_rt1",
-          "unbindgesture swipe:3:up"):
+          "unbindgesture swipe:3:up",
+          '[app_id="wlfz\\.(w0|w1)"] focus',
+          '[title="(wlfz|foo)+ w[0-9]?"] floating toggle',
+          '[con_mark="wlfz_r[12]"] scratchpad show'):
     check("allowed %r" % c, policy_ok(c))
 
 cov = [ctlgen_cov.gen(r, xwl=i % 2 == 0) for i in range(20000)]

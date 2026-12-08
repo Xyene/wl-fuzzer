@@ -63,15 +63,19 @@ def _num(r, lo=0, hi=9999, edge=(0, 1, 9999)):
 
 def _crit(r):
     keys = [
-        lambda: 'con_mark="%s"' % r.choice(MARKS),
-        lambda: 'app_id="%s"' % r.choice(["wlfz", ".*", "^w", "x"]),
-        lambda: 'title="%s"' % r.choice([".*", "wlfz.*", "^$", "a"]),
+        lambda: 'con_mark="%s"' % r.choice(MARKS + ["wlfz_r[12]", "(m1|m2)", "wlfz_[a-z0-9]+"]),
+        lambda: 'app_id="%s"' % r.choice(["wlfz", ".*", "^w", "x", "wlfz\\.(w0|w1)", "(org\\.)?wlfz\\.[a-z0-9]+", "wlfz\\.w[0-2]"]),
+        lambda: 'title="%s"' % r.choice([".*", "wlfz.*", "^$", "a", "(wlfz|foo)+ w[0-9]?", "w(0|1|2)$", "^wlfz\\s?w[0-2]+"]),
         lambda: 'workspace="%s"' % r.choice(WS + ["__focused__"]),
         lambda: 'con_id=%s' % r.choice(["__focused__", str(r.randint(1, 40))]),
         lambda: r.choice(["floating", "tiling", "urgent=latest", "urgent=oldest"]),
         lambda: 'shell="xdg_shell"',
     ]
-    return "[" + " ".join(r.choice(keys)() for _ in range(r.randint(1, 2))) + "] "
+    for _ in range(8):
+        c = "[" + " ".join(r.choice(keys)() for _ in range(r.randint(1, 2))) + "] "
+        if len(c) <= 83:
+            return c
+    return '[app_id="wlfz\\.(w0|w1)"] '
 
 
 def _units(r):
