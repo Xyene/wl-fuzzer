@@ -11,7 +11,7 @@ avoids a Python per-byte loop.
 """
 from __future__ import annotations
 
-MAP_SIZE = 262144
+MAP_SIZE = 1048576
 
 # AFL count_class_lookup8: raw count -> single bucket bit
 _CLASS = bytearray(256)

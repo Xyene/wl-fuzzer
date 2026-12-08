@@ -20,7 +20,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#define MAP_SIZE 262144u
+#define MAP_SIZE 1048576u
 #define MAX_MODS 256
 
 struct mod {
