@@ -128,6 +128,26 @@ try:
         fuzz.make_backend = orig_make
     check("dies_after_max_boot_crashes", died and sh2._c["boot_crashes"] == fuzz.BOOT_CRASH_MAX,
           (died, sh2._c["boot_crashes"]))
+
+    # 4) Socket-path length check in Instance.start() falls back to /tmp
+    from harness.instance import Instance, StartError, MAX_RUN_DIR_BYTES
+
+    class _DummyInst(Instance):
+        def argv(self):
+            return ["/nonexistent/wlfz-dummy-comp"]
+
+    deep = os.path.join(tmp, "a" * 40, "b" * 40)
+    os.makedirs(deep)
+    di = _DummyInst(worker_id=0, base_dir=deep, coverage=False)
+    err_msg = ""
+    try:
+        di.start()
+    except StartError as e:
+        err_msg = str(e)
+    check("socket_path_fallback_to_tmp",
+          "no compositor binary" in err_msg and di.run_dir
+          and len(di.run_dir.encode()) <= MAX_RUN_DIR_BYTES,
+          (err_msg, di.run_dir))
 finally:
     shutil.rmtree(tmp, ignore_errors=True)
 
