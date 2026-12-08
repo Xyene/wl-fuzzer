@@ -70,12 +70,15 @@ def run_client(argv, env, timeout, on_checkpoint, keep_stderr=False):
                 buf += data
                 while LINE in buf:
                     buf = buf.split(LINE, 1)[1]
+                    reply = b"\n"
                     try:
-                        on_checkpoint(n)
+                        ret = on_checkpoint(n)
+                        if isinstance(ret, str) and ret:
+                            reply = (ret.strip() + "\n").encode()
                     finally:
                         n += 1
                         try:
-                            proc.stdin.write(b"\n")
+                            proc.stdin.write(reply)
                             proc.stdin.flush()
                         except (BrokenPipeError, OSError):
                             pass

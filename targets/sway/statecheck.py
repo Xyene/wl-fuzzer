@@ -106,6 +106,9 @@ CHECKS = {
     # seen by wlfz-client (its lock_leaks), not over IPC: lock:leak(EVENT)
     "lock_leak": ("client", "a client got input while another client's session "
                   "lock was in effect"),
+    # keyboard-focus delivery check: synthetic KEY_F20 tap at checkpoint
+    "focus_leak": ("client", "a client other than the owner of the tree-focused "
+                   "view received a synthetic keyboard probe key"),
     # seen by wlfz-client in programs with `xfercheck` (its xfer.faults):
     # xfer:FAULT
     "xfer_short": ("client", "a Wayland client read EOF before all of an X11 selection "
@@ -949,6 +952,77 @@ def _check_ctl_resize_size(nodes, outputs, ctx, add):
                 break
         if not matched:
             add("tree", "ctl_resize_size")
+
+
+_FOCUS_SKIP_RE = re.compile(
+    r"ext_session_lock|get_layer_surface|get_input_method|get_popup|"
+    r"^[ \t]*x11[ \t]|seat[ \t]+seat1|synth[ \t]+(remove|unplug)[ \t]+kbd",
+    re.M,
+)
+
+
+def _focused_view(snap):
+    """If snap has a single seat whose focus is a non-scratchpad visible
+    xdg_shell view with an app_id, return that view dict; else None."""
+    if not snap or not snap.get("tree"):
+        return None
+    seats = snap.get("seats")
+    if not isinstance(seats, list) or len(seats) != 1:
+        return None
+    fid = seats[0].get("focus")
+    if not fid:
+        return None
+    for n, _p, _ws, scratch, _top, _gfs in _walk(snap["tree"]):
+        if n.get("id") == fid:
+            if scratch or n.get("shell") != "xdg_shell" or not n.get("visible", True):
+                return None
+            return n if n.get("app_id") else None
+    return None
+
+
+def can_focus_probe(snap, prog_text=""):
+    """Whether a checkpoint synthetic key probe can unambiguously test
+    keyboard-focus delivery on `snap`."""
+    if _FOCUS_SKIP_RE.search(prog_text or ""):
+        return False
+    return _focused_view(snap) is not None
+
+
+def _norm_app_id(aid):
+    if aid and re.fullmatch(r"[A-Za-z0-9._-]{1,32}", aid):
+        return aid
+    return "other"
+
+
+def check_focus_delivery(snap, results, prog_text="", enabled=DEFAULT):
+    """Compare client focus-probe results against the checkpoint tree snapshot.
+    Returns ['focus:leak(APP_ID)'] if a client not owning the focused view
+    received KEY_F20."""
+    if "focus_leak" not in enabled or not snap or not results:
+        return []
+    if _FOCUS_SKIP_RE.search(prog_text or ""):
+        return []
+    view = _focused_view(snap)
+    if view is None:
+        return []
+    aid = view.get("app_id") or ""
+    r = results[-1] if isinstance(results, list) else results
+    if not isinstance(r, dict):
+        return []
+    foc = r.get("focus")
+    if not isinstance(foc, dict) or foc.get("grab_proto"):
+        return []
+    hits = foc.get("probe_clients") or []
+    if not hits:
+        return []
+    app_ids = foc.get("app_ids") or {}
+    owners = {c for c, aids in app_ids.items() if aid in (aids or ())}
+    if len(owners) != 1:
+        return []
+    leaked = [c for c in hits if c not in owners]
+    if not leaked:
+        return []
+    return ["focus:leak(%s)" % _norm_app_id(aid)]
 
 
 class _NonFinite(ValueError):

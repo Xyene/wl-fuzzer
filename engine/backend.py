@@ -302,6 +302,8 @@ class MockBackend:
     def needs_restart(self): return False
     def ubsan_scan(self, final=None): return self.inst.ubsan_scan(final)
     def state_check(self, phase, checks=None): return self.inst.state_check(phase, checks)
+    def checkpoint_cmd(self): return ""
+    def client_state_check(self, results, checks=None): return []
     def last_state(self): return {"mock": sorted(self.inst._state["post"])}
 
     def stop(self, collect_exit=False):
@@ -381,6 +383,19 @@ class InstanceBackend:
         target has no state checks."""
         try:
             return checkpoint.violations(self.inst, phase, checks)
+        except Exception:
+            return []
+
+    def checkpoint_cmd(self):
+        fn = getattr(self.inst, "checkpoint_cmd", None)
+        return fn() if fn else ""
+
+    def client_state_check(self, results, checks=None):
+        fn = getattr(self.inst, "client_state_check", None)
+        if fn is None:
+            return []
+        try:
+            return fn(results, checks)
         except Exception:
             return []
 

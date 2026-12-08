@@ -188,6 +188,14 @@ struct ctx {
 	bool lock_abandoned, lock_off;
 	struct jbuf lockleak;
 	int nlockleak;
+	/* keyboard-focus delivery check (KEY_F20 = evdev 190 sent at checkpoint) */
+#define FOCUS_PROBE_KEY 190u
+#define MAX_CLIENT_APPIDS 8
+	bool focus_probing;
+	bool focus_grab_proto;
+	unsigned focus_hit_mask;
+	char *client_app_ids[MAX_CLIENTS][MAX_CLIENT_APPIDS];
+	int n_client_app_ids[MAX_CLIENTS];
 };
 
 static struct client *log_client;
@@ -597,6 +605,10 @@ static int dispatcher(const void *data, void *target, uint32_t opcode,
 	trace_event(o, msg, args);
 	lock_event(x, o, msg, args);
 	int ci = o ? o->client : -1;
+	if (x->focus_probing && o && o->meta && ci >= 0 && ci < MAX_CLIENTS &&
+	    !strcmp(o->meta->name, "wl_keyboard") && !strcmp(msg->name, "key") &&
+	    args[2].u == FOCUS_PROBE_KEY && args[3].u == 1)
+		x->focus_hit_mask |= (1u << ci);
 	struct client *c = ci >= 0 ? &x->c[ci] : NULL;
 
 	const struct wlfz_msg_meta *mm = NULL;
@@ -1831,6 +1843,21 @@ static int op_req(struct ctx *x, const struct op *op)
 	for (int i = 0; i < nfd; i++)
 		close(wa[fdarg[i]].h);
 	ev_consume(x, op);
+	if (!strcmp(o->meta->name, "xdg_toplevel") && !strcmp(op->reqname, "set_app_id") &&
+	    op->nargs >= 1 && wa[0].s && wa[0].s[0]) {
+		bool dup = false;
+		for (int k = 0; k < x->n_client_app_ids[ci]; k++)
+			if (!strcmp(x->client_app_ids[ci][k], wa[0].s))
+				dup = true;
+		if (!dup && x->n_client_app_ids[ci] < MAX_CLIENT_APPIDS)
+			x->client_app_ids[ci][x->n_client_app_ids[ci]++] = strdup(wa[0].s);
+	}
+	if (!strcmp(o->meta->name, "ext_session_lock_manager_v1") ||
+	    !strcmp(o->meta->name, "zwlr_layer_shell_v1") ||
+	    !strcmp(o->meta->name, "zwp_input_method_manager_v2") ||
+	    !strcmp(o->meta->name, "zwp_virtual_keyboard_manager_v1") ||
+	    !strcmp(op->reqname, "get_popup"))
+		x->focus_grab_proto = true;
 	if (x->xcheck && !strncmp(op->reqname, "set_", 4)) {
 		/* a Wayland selection: the WM takes it from the X11 owners */
 		const char *in = o->meta->name;
@@ -1950,6 +1977,7 @@ static int op_rawreq(struct ctx *x, const struct op *op)
 	uint32_t target;
 	x->lock_off = true;     /* it may lock or unlock */
 	x->lock_obj = NULL;
+	x->focus_grab_proto = true;
 	if (op->name) {
 		o = lookup(x, op->name);
 		if (!o) {
@@ -2631,6 +2659,38 @@ static void write_result(struct ctx *x, const struct program *p, FILE *out)
 	if (x->data_sent || x->data_received)
 		jb_fmt(&b, ", \"data\": {\"sent\": %llu, \"received\": %llu}",
 		       (unsigned long long)x->data_sent, (unsigned long long)x->data_received);
+	if (x->o->checkpoint) {
+		bool has_aids = false;
+		for (int ci = 0; ci < MAX_CLIENTS; ci++)
+			if (x->n_client_app_ids[ci] > 0)
+				has_aids = true;
+		if (x->focus_hit_mask || has_aids) {
+			jb_raw(&b, ", \"focus\": {\"probe_clients\": [");
+			bool f0 = true;
+			for (int ci = 0; ci < MAX_CLIENTS; ci++)
+				if (x->focus_hit_mask & (1u << ci)) {
+					jb_fmt(&b, "%s\"c%d\"", f0 ? "" : ", ", ci);
+					f0 = false;
+				}
+			jb_raw(&b, "], \"app_ids\": {");
+			bool f1 = true;
+			for (int ci = 0; ci < MAX_CLIENTS; ci++) {
+				if (!x->n_client_app_ids[ci])
+					continue;
+				jb_fmt(&b, "%s\"c%d\": [", f1 ? "" : ", ", ci);
+				f1 = false;
+				for (int k = 0; k < x->n_client_app_ids[ci]; k++) {
+					if (k)
+						jb_raw(&b, ", ");
+					jb_str(&b, x->client_app_ids[ci][k],
+					       strlen(x->client_app_ids[ci][k]));
+				}
+				jb_raw(&b, "]");
+			}
+			jb_fmt(&b, "}, \"grab_proto\": %s}",
+			       x->focus_grab_proto ? "true" : "false");
+		}
+	}
 	if (x->xcheck)
 		xfer_json(x, &b);
 	if (x11_used()) {
@@ -2652,9 +2712,11 @@ static void write_result(struct ctx *x, const struct program *p, FILE *out)
 /* the caller's time to check, not counted against the program */
 #define CHECKPOINT_MS 30000
 
-static void checkpoint_wait(void)
+static void checkpoint_wait(char *cmd_out, size_t cmd_cap)
 {
 	static const char line[] = "wlfz-checkpoint\n";
+	if (cmd_out && cmd_cap)
+		cmd_out[0] = '\0';
 	unsigned left = alarm(0);
 	struct pollfd pfd = {.fd = STDIN_FILENO, .events = POLLIN};
 	char buf[64];
@@ -2668,8 +2730,12 @@ static void checkpoint_wait(void)
 			r = poll(&pfd, 1, (int)(end - now_ms() > 0 ? end - now_ms() : 0));
 		while (r < 0 && errno == EINTR);
 		if (r > 0) {
-			ssize_t n = read(STDIN_FILENO, buf, sizeof buf);
-			(void)n;
+			ssize_t n = read(STDIN_FILENO, buf, sizeof buf - 1);
+			if (n > 0 && cmd_out && cmd_cap) {
+				size_t copy = (size_t)n < cmd_cap - 1 ? (size_t)n : cmd_cap - 1;
+				memcpy(cmd_out, buf, copy);
+				cmd_out[copy] = '\0';
+			}
 		}
 	}
 	alarm(left ? left : 1);
@@ -2784,8 +2850,31 @@ int run_program(const struct program *p, const struct run_opts *ro)
 	 * server synced, let the caller look at the compositor's state before
 	 * we hang up: write a line to stdout and wait for any input on stdin
 	 * (or EOF, or CHECKPOINT_MS) */
-	if (ro->checkpoint && !x->timed_out && !x->connect_failed)
-		checkpoint_wait();
+	if (ro->checkpoint && !x->timed_out && !x->connect_failed) {
+		char cp_cmd[32] = "";
+		checkpoint_wait(cp_cmd, sizeof cp_cmd);
+		if (strchr(cp_cmd, 'p')) {
+			x->focus_probing = true;
+			int64_t saved_dl = x->deadline;
+			int64_t end = now_ms() + 150;
+			if (end > x->deadline)
+				x->deadline = end;
+			for (int pass = 0; pass < 2 && now_ms() < end; pass++) {
+				for (int ci = 0; ci < MAX_CLIENTS; ci++) {
+					if (!x->c[ci].connected || x->c[ci].dead)
+						continue;
+					do_sync(x, ci, 80);
+					client_check(x, ci);
+				}
+				if (x->focus_hit_mask)
+					break;
+				struct timespec ts = {0, 15000000};
+				nanosleep(&ts, NULL);
+			}
+			x->deadline = saved_dl;
+			x->focus_probing = false;
+		}
+	}
 	/* a slow program (many waits/timeouts) is not a compositor hang: if a
 	 * fresh connection still gets a sync reply, report timeout but exit 0 */
 	if (x->timed_out && compositor_alive(x, 1000, false) == 1)
@@ -2836,6 +2925,9 @@ int run_program(const struct program *p, const struct run_opts *ro)
 	jb_free(&x->cdead);
 	jb_free(&x->ctlfail);
 	jb_free(&x->lockleak);
+	for (int ci = 0; ci < MAX_CLIENTS; ci++)
+		for (int k = 0; k < x->n_client_app_ids[ci]; k++)
+			free(x->client_app_ids[ci][k]);
 	free(x);
 	return rc;
 }

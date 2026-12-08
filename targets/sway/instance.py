@@ -252,6 +252,10 @@ class SwayInstance(Instance):
         self._config_text = ""
         self._cur_program_text = ""
         self._floating_limits_dirty = False
+        self._cp_snap = None
+        self._cp_client_cmd = ""
+        self._cp_prog_text = ""
+        self._cp_focus_probed = False
         # the X server did not come back after a program killed it: the
         # engine reboots the instance (not a finding)
         self.needs_restart = False
@@ -295,6 +299,10 @@ class SwayInstance(Instance):
         self._xwl_killed = False
         self._cur_program_text = ""
         self._floating_limits_dirty = False
+        self._cp_snap = None
+        self._cp_client_cmd = ""
+        self._cp_prog_text = ""
+        self._cp_focus_probed = False
         self.needs_restart = False
         if ipcsub_enabled():
             self._ipcsub_start()
@@ -404,6 +412,7 @@ class SwayInstance(Instance):
         wlroots to restart it, as it was when the program ran while fuzzing
         (else the client skips the op)."""
         self._cur_program_text = ""
+        self._cp_focus_probed = False
         if paths:
             try:
                 with open(paths[0], "r", encoding="utf-8", errors="replace") as f:
@@ -533,11 +542,35 @@ class SwayInstance(Instance):
             return []
         snap["invalid_json"] = sorted(set(snap["invalid_json"]) | self._ipcsub_invalid())
         ctx = None
-        if phase == "checkpoint" and self._config_text:
-            ctx = statecheck.for_window_context(
-                self._config_text, self._cur_program_text,
-                limits_dirty=self._floating_limits_dirty)
+        if phase == "checkpoint":
+            self._cp_snap = snap
+            self._cp_client_cmd = ""
+            self._cp_prog_text = self._cur_program_text
+            enabled = statecheck.names(checks)
+            if "focus_leak" in enabled and self.synth_input and not self._cp_focus_probed and \
+                    statecheck.can_focus_probe(snap, self._cur_program_text):
+                self.ipc(0, b"synth kbd tap KEY_F20")
+                self._cp_focus_probed = True
+                self._cp_client_cmd += "p"
+            elif self._cp_focus_probed:
+                self._cp_client_cmd += "p"
+            if self._config_text:
+                ctx = statecheck.for_window_context(
+                    self._config_text, self._cur_program_text,
+                    limits_dirty=self._floating_limits_dirty)
         return statecheck.check(snap, phase, statecheck.names(checks), ctx=ctx)
+
+    def checkpoint_cmd(self):
+        return self._cp_client_cmd
+
+    def client_state_check(self, results, checks=None):
+        """Post-client checks combining checkpoint snapshot with client results
+        (keyboard focus delivery)."""
+        if not self._cp_snap or not results:
+            return []
+        enabled = statecheck.names(checks)
+        return statecheck.check_focus_delivery(
+            self._cp_snap, results, self._cp_prog_text, enabled)
 
     def _ipcsub_invalid(self):
         """What ipcsub.py found invalid in sway's events and replies so far
