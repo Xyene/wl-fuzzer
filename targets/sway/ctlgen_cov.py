@@ -277,19 +277,19 @@ def gen_chain(r, xwl=False):
 
 
 def gen(r: random.Random, xwl=False) -> str:
-    t = r.randrange(20)
+    t = r.randrange(24)
     if t < 5:
         return gen_chain(r, xwl)
     if t < 9:
         return gen_input(r)
     if t < 11:
         return crit(r, xwl) + _plain(r, True)
-    if t == 11:
+    if t < 13:
         return gen_bar(r)
-    if t == 12:
+    if t == 13:
         return gen_mode(r)
-    if t < 15:
+    if t < 18:
         return gen_bind(r)
-    if t < 17:
+    if t < 21:
         return gen_output(r)
     return gen_setting(r)
