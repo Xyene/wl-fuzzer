@@ -123,5 +123,30 @@ check("site: loc/type/sig", s0["loc"] == "subprojects/wlroots/types/wlr_virtual_
       and s0["type"] == "signed integer overflow" and s0["stack_sig"] == UB_SIG, repr(s0["loc"]))
 check("site: two blocks", len(blocks) == 2)
 
+# UAF secondary key from ASan freed-by / allocated-by stacks
+UAF_TEMPLATE = """=================================================================
+==9==ERROR: AddressSanitizer: heap-use-after-free on address 0x606000001234 at pc 0x55 bp 0x7f sp 0x7f
+READ of size 8 at 0x606000001234 thread T0
+    #0 0x7f1 in wl_list_remove ../sway-src/subprojects/wayland/src/wayland-util.c:55
+    #1 0x7f2 in seat_client_destroy ../sway-src/sway/input/seat.c:100
+
+freed by thread T0 here:
+    #0 0x7f3 in free (/lib/libasan.so.8+0x1)
+    #1 0x7f4 in %s ../sway-src/subprojects/wlroots/types/wlr_seat.c:200
+
+previously allocated by thread T0 here:
+    #0 0x7f5 in calloc (/lib/libasan.so.8+0x2)
+    #1 0x7f6 in wlr_seat_create ../sway-src/subprojects/wlroots/types/wlr_seat.c:50
+
+SUMMARY: AddressSanitizer: heap-use-after-free ../sway-src/sway/input/seat.c:100 in seat_client_destroy
+"""
+uaf_a = classify(UAF_TEMPLATE % "wlr_seat_destroy", "", 1, None, ubsan_fatal=False)
+uaf_b = classify(UAF_TEMPLATE % "wlr_output_destroy", "", 1, None, ubsan_fatal=False)
+check("uaf_freed_sig_parsed", uaf_a.get("freed_sig") == "wlr_seat_destroy", str(uaf_a))
+check("uaf_alloc_sig_parsed", uaf_a.get("alloc_sig") == "wlr_seat_create", str(uaf_a))
+check("uaf_keys_differ",
+      uaf_a["stack_sig"] == uaf_b["stack_sig"] and uaf_a.get("uaf_key") != uaf_b.get("uaf_key"),
+      str((uaf_a.get("uaf_key"), uaf_b.get("uaf_key"))))
+
 print("\nFAILS:", FAIL)
 sys.exit(1 if FAIL else 0)

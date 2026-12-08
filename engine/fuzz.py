@@ -259,9 +259,11 @@ def load_model(mock=False):
     return Model.load(MODEL_SOURCE)
 
 
-def sig_hash_of(stack_sig, summary=None):
-    """Crash bucket id: the ONE place record_crash and --known compute it."""
-    key = stack_sig or (summary if summary is not None else "nosig")
+def sig_hash_of(stack_sig, summary=None, uaf_key=None):
+    """Crash bucket id: the ONE place record_crash and --known compute it.
+    For heap-use-after-free reports with a parsed freed-by/allocated-by stack,
+    uaf_key separates distinct bugs crashing in the same generic helper."""
+    key = uaf_key or stack_sig or (summary if summary is not None else "nosig")
     return hashlib.sha1(key.encode()).hexdigest()[:12]
 
 
@@ -338,7 +340,8 @@ def load_known(dirs):
                         continue
                     h = hang_key(hs)
                 else:
-                    h = sig_hash_of(r.get("stack_sig") or "", r.get("summary"))
+                    h = sig_hash_of(r.get("stack_sig") or "", r.get("summary"),
+                                    uaf_key=r.get("uaf_key"))
                 if h != name:
                     info["name_mismatch"].append([name, h])
                     crash.add(name)          # be generous: dir name is a bucket too
@@ -1675,7 +1678,8 @@ class Worker:
     def record_crash(self, prog, status, history=None, minimize=True):
         kind = status.get("kind")
         sig = status.get("stack_sig") or ""
-        sig_hash = sig_hash_of(sig, status.get("summary", "nosig"))
+        sig_hash = sig_hash_of(sig, status.get("summary", "nosig"),
+                               uaf_key=status.get("uaf_key"))
         # dedupe by stack_sig. A *confirmed* sig is final. An *unconfirmed* sig
         # gets up to 3 confirmation attempts (3rd replays full orig/ history);
         # later hits still refresh the latest unconfirmed context without
@@ -1728,6 +1732,9 @@ class Worker:
                 }
                 if kind == "state":
                     repro["state_checks"] = self.state_checks or "all"
+                for uk in ("freed_sig", "alloc_sig", "uaf_key"):
+                    if status.get(uk):
+                        repro[uk] = status[uk]
                 with open(os.path.join(d, "repro.json"), "w") as f:
                     json.dump(repro, f, indent=2)
                 with open(os.path.join(d, "report.txt"), "w") as f:
