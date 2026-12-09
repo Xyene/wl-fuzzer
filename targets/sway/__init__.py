@@ -227,10 +227,11 @@ def install_fingerprint(build=None, root=None):
 
 
 def ctl_gen(rng):
-    if synth_enabled() and rng.random() < SYNTH_GEN_RATIO:
+    syn = synth_enabled()
+    if syn and rng.random() < SYNTH_GEN_RATIO:
         return ctlgen.gen_synth(rng)
     if rng.random() < COV_GEN_RATIO:
-        return ctlgen_cov.gen(rng, xwl=x11_enabled())
+        return ctlgen_cov.gen(rng, xwl=x11_enabled(), synth=syn)
     return ctlgen.gen(rng)
 
 
@@ -265,6 +266,10 @@ SYNTH_SAMPLES = [
     "synth remove touch", "synth unplug ptr", "synth reset",
     "seat seat1 attach 0:0:wlfz_synth_tablet_0", "seat seat0 attach 0:0:wlfz_synth_tablet_0",
     "seat seat1 attach 0:0:wlfz_synth_touch_0", "seat seat1 attach 0:0:wlfz_synth_kbd_0",
+    "bindsym --whole-window button4 floating toggle; synth ptr move @focused:content; synth ptr scroll v -1",
+    "bindsym --whole-window --release button5 focus next; synth ptr scroll v 1",
+    "bindsym --border button3 layout toggle split; synth ptr click BTN_RIGHT @focused:border:right",
+    "bindsym Mod4+y floating toggle; synth kbd tap KEY_LEFTMETA KEY_Y",
 ]
 
 

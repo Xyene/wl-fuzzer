@@ -30,38 +30,10 @@ def check(name, cond, detail=""):
         FAIL += 1
 
 
-# ctl_policy.c deny_words
-DENY = ("exec", "exit", "include", "swaybg", "swaybar", "status_command",
-        "swaynag", "for_window", "xkb_file")
-CHAIN_MAX = 3
-ALLOW = [re.compile("^(%s)$" % p)
-         for p in targets.ctl_policy_regexes(targets.load("sway"))]
-
-
-def split_commands(cmd):
-    """sway's command list: split at ',' and ';' outside double quotes;
-    [] when the quotes are unbalanced."""
-    parts, cur, quoted = [], "", False
-    for ch in cmd:
-        if ch == '"':
-            quoted = not quoted
-        if ch in ",;" and not quoted:
-            parts.append(cur)
-            cur = ""
-        else:
-            cur += ch
-    return [] if quoted else parts + [cur]
-
-
-def policy_ok(cmd):
-    """ctl_policy.c target_ctl_allowed in Python."""
-    if not cmd or len(cmd) > 1024 or any(ord(c) < 0x20 or ord(c) >= 0x7f for c in cmd):
-        return False
-    if any(w in cmd for w in DENY):
-        return False
-    parts = split_commands(cmd)
-    return 0 < len(parts) <= CHAIN_MAX and all(any(r.match(c.strip(" ")) for r in ALLOW)
-                                           for c in parts)
+SWAY = targets.load("sway")
+CHAIN_MAX = SWAY.CTL_CHAIN_MAX
+split_commands = SWAY._split_commands
+policy_ok = SWAY.ctl_allowed
 
 
 r = random.Random(1)
@@ -92,8 +64,29 @@ for c in ("output * unplug", "reload now", "output - unplug now", "[title=x] rel
           "bar bar-0 swaybar_command foot", "bar bar-0 status_command date",
           "bar bar-0 mode toggle", "bar wlfz-new hidden_state show",
           "output * bg /etc/passwd fill", "for_window [app_id=x] kill", 'mode "resize',
-          'mode "resize; kill', "unbindsym Mod4+Return", "unbindswitch foo:on",
+          'mode "resize; kill', "unbindsym Mod4+BogusKey", "unbindswitch foo:on",
           "bindgesture swipe:3:up exec foot", "unbindgesture swipe:1:up",
+          "bindsym --whole-window button4 exec foot",
+          "bindsym --whole-window button4 exit",
+          "bindsym --whole-window button4 reload",
+          "bindsym --whole-window button4 create_output",
+          "bindsym --whole-window button4 output HEADLESS-1 power off",
+          "bindsym --whole-window button4 output * dpms off",
+          "bindsym --whole-window button4 output HEADLESS-1 disable",
+          "bindsym --whole-window button4 output - unplug",
+          "bindsym --whole-window button4 synth ptr scroll v -1",
+          "bindsym --whole-window button4 bindsym Mod4+a kill",
+          "bindsym --whole-window button4 unbindsym Mod4+a",
+          "bindsym --whole-window button4 input * events toggle",
+          "bindsym --whole-window button4 bar mode hide",
+          "bindsym --input-device=bad_dev button4 kill",
+          "bindsym button0 kill",
+          "bindsym button10 kill",
+          "bindsym Mod4+a arbitrary unknown text",
+          "bindsym Mod4+a",
+          "bindcode 999 kill",
+          "bindswitch lid:on reload",
+          "bindgesture swipe:3:up output HEADLESS-1 power off",
           "input type:keyboard xkb_options altwin:swap_lalt_lwin",
           "input * events disabled", "input * events enabled",
           "input * events disabled_on_external_mouse",
@@ -114,19 +107,28 @@ for c in ("kill, kill", "[app_id=\"x\"] floating enable, move scratchpad; focus 
           "input 0:0:wlfz_synth_ptr_0 scroll_button_lock enabled",
           "bar mode toggle bar-0", "mode default", "output * bg #222222 solid_color",
           "bindsym --locked Mod4+Control+k nop wlfz_rt0",
-          "bindswitch --reload lid:on nop wlfz_rt0",
+          "bindsym --whole-window button4 seat - cursor press button1",
+          "bindsym --whole-window --border --exclude-titlebar --release --input-device=0:0:wlfz_synth_ptr_0 button5 floating toggle",
+          "bindsym --whole-window button4 seat - cursor press button1; synth ptr move @focused:content; synth ptr scroll v -1",
+          "bindsym --whole-window BTN_SIDE [app_id=\"wlfz.w0\"] focus",
+          "unbindsym --whole-window --release button4",
+          "bindcode --whole-window 274 seat - cursor release BTN_LEFT",
+          "unbindcode --whole-window 274",
+          "bindswitch --reload lid:on floating toggle",
           "unbindswitch --reload lid:on",
-          "bindgesture --exact swipe:3:up nop wlfz_rt1",
+          "bindgesture --exact --input-device=0:0:wlfz_synth_ptr_0 swipe:3:up seat - cursor press button1",
           "unbindgesture swipe:3:up",
           '[app_id="wlfz\\.(w0|w1)"] focus',
           '[title="(wlfz|foo)+ w[0-9]?"] floating toggle',
           '[con_mark="wlfz_r[12]"] scratchpad show'):
     check("allowed %r" % c, policy_ok(c))
 
-cov = [ctlgen_cov.gen(r, xwl=i % 2 == 0) for i in range(20000)]
+cov = [ctlgen_cov.gen(r, xwl=i % 2 == 0, synth=i % 3 != 0) for i in range(20000)]
 XWL_ONLY = r"\[[^]]*\b(class|instance|window_role|window_type|id)="
 check("cov_no_xwayland_criteria_without_xwl",
       not any(re.search(XWL_ONLY, ctlgen_cov.gen(r)) for _ in range(5000)))
+check("cov_no_synth_without_synth_flag",
+      not any("synth " in ctlgen_cov.gen(r, synth=False) for _ in range(5000)))
 bad = sorted({c for c in cov if not policy_ok(c)})
 check("cov_commands_pass_policy (%d)" % len(cov), not bad, bad[:10])
 for fam, pat in (("chain_comma", r".*, ?\S.*"), ("chain_semicolon", r".*; ?\S.*"),
@@ -135,10 +137,15 @@ for fam, pat in (("chain_comma", r".*, ?\S.*"), ("chain_semicolon", r".*; ?\S.*"
                  ("input_scroll_button_lock", r"input \S+ scroll_button_lock (enabled|disabled)"),
                  ("bar", r"bar .*"), ("mode", r"mode .*"),
                  ("bindsym", r"bindsym .*"), ("unbind", r"unbind.*"),
+                 ("bindsym_scroll_trigger", r"bindsym .* button[4-7] .*; .*synth ptr2? scroll .*"),
+                 ("bindsym_mouse_trigger", r"bindsym .* (button[1-9]|BTN_\w+) .*; synth ptr2? click .*"),
+                 ("bindsym_key_trigger", r"bindsym .* .*; synth kbd2? tap .*"),
+                 ("bindsym_seat_cursor", r"bindsym .* seat (\*|seat0|seat1|-) cursor (press|release) .*"),
                  ("bindgesture", r"bindgesture .*"), ("unbindgesture", r"unbindgesture .*"),
                  ("unbindswitch", r"unbindswitch .*"),
                  ("bg", r"output .* (bg|background) .*"), ("criteria_class", r"\[.*class=.*")):
     check("cov_gen_%s" % fam, any(re.fullmatch(pat, c) for c in cov))
+check("syn_has_bind_trigger", any(c.startswith(("bindsym ", "bindcode ", "bindswitch ", "bindgesture ")) for c in syn))
 check("cov_chain_max", max(len(split_commands(c)) for c in cov) == CHAIN_MAX)
 check("quoted_list_value", policy_ok('input type:keyboard xkb_layout "us,de"')
       and not policy_ok("input type:keyboard xkb_layout us,de"))

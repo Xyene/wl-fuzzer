@@ -167,50 +167,285 @@ def gen_mode(r):
     return "mode " + (('"%s"' % m) if r.random() < 0.3 else m)
 
 
-# keys and codes that neither instance.py's INPUT_CONFIG nor a variant
-# binds, so binding and unbinding them never changes the instance's own
-KEYS = ["Mod4+Control+k", "Mod4+Shift+F2", "Mod1+F3", "Mod4+Mod1+a", "Mod4+y",
-        "Mod4+Control+period"]
-CODES = ["Mod4+Control+45", "Mod4+Shift+47", "Mod1+69", "118", "Mod4+29"]
-BOUND = ["nop " + n for n in NOPS] + ["focus left", "focus parent", "floating toggle",
-                                      "layout tabbed", "layout toggle split", "kill",
-                                      "workspace back_and_forth", "mode default"]
-
-
-GESTURES = [
-    "swipe:3:up", "swipe:3:down", "swipe:3:left", "swipe:3:right",
-    "swipe:4:up", "swipe:4:down", "pinch:2:inward", "pinch:2:outward",
-    "pinch:2:clockwise", "pinch:3:counterclockwise", "hold:2", "hold:3", "hold:4",
+# Runtime keys/codes/buttons/switches/gestures for gen_bind, paired with
+# the synth inputs that fire them. Keys avoid INPUT_CONFIG's fixed combos
+# so unbinding them leaves the instance's base bindings intact.
+KEY_TRIGGERS = [
+    ("Mod4+Control+k", "KEY_LEFTMETA KEY_LEFTCTRL KEY_K"),
+    ("Mod4+Shift+F2", "KEY_LEFTMETA KEY_LEFTSHIFT KEY_F2"),
+    ("Mod1+F3", "KEY_LEFTALT KEY_F3"),
+    ("Mod4+Mod1+a", "KEY_LEFTMETA KEY_LEFTALT KEY_A"),
+    ("Mod4+y", "KEY_LEFTMETA KEY_Y"),
+    ("Mod4+Control+period", "KEY_LEFTMETA KEY_LEFTCTRL KEY_DOT"),
+    ("Mod4+a", "KEY_LEFTMETA KEY_A"),
+    ("Mod4+q", "KEY_LEFTMETA KEY_Q"),
+    ("Mod1+x", "KEY_LEFTALT KEY_X"),
+    ("Mod4+Tab", "KEY_LEFTMETA KEY_TAB"),
+    ("F1", "KEY_F1"),
 ]
-GESTURE_BOUND = ["nop " + n for n in NOPS] + [
-    "focus left", "focus parent", "floating toggle", "layout tabbed",
-    "layout toggle split", "workspace back_and_forth",
+KEYS = [k for k, _ in KEY_TRIGGERS]
+CODE_TRIGGERS = [
+    ("Mod4+Control+45", "KEY_LEFTMETA KEY_LEFTCTRL KEY_K"),
+    ("Mod4+Shift+47", "KEY_LEFTMETA KEY_LEFTSHIFT KEY_SEMICOLON"),
+    ("Mod1+69", "KEY_LEFTALT KEY_F3"),
+    ("118", "KEY_INSERT"),
+    ("Mod4+29", "KEY_LEFTMETA KEY_Y"),
+    ("Mod4+38", "KEY_LEFTMETA KEY_A"),
+]
+CODES = [c for c, _ in CODE_TRIGGERS]
+MOUSE_CODE_TRIGGERS = [
+    ("274", "BTN_MIDDLE"),
+    ("273", "BTN_RIGHT"),
+    ("275", "BTN_SIDE"),
+]
+SCROLL_TRIGGERS = [
+    ("button4", "v -1"),
+    ("button5", "v 1"),
+    ("button6", "h -1"),
+    ("button7", "h 1"),
+]
+BUTTON_TRIGGERS = [
+    ("button2", "BTN_MIDDLE"),
+    ("BTN_MIDDLE", "BTN_MIDDLE"),
+    ("button3", "BTN_RIGHT"),
+    ("BTN_RIGHT", "BTN_RIGHT"),
+    ("button8", "BTN_SIDE"),
+    ("BTN_SIDE", "BTN_SIDE"),
+    ("button9", "BTN_EXTRA"),
+    ("BTN_EXTRA", "BTN_EXTRA"),
+    ("BTN_FORWARD", "BTN_FORWARD"),
+    ("BTN_BACK", "BTN_BACK"),
+    ("BTN_TASK", "BTN_TASK"),
+]
+SWITCH_TRIGGERS = [
+    ("lid:on", "synth lid on"),
+    ("lid:off", "synth lid off"),
+    ("lid:toggle", "synth lid toggle"),
+    ("tablet:on", "synth tabletmode on"),
+    ("tablet:off", "synth tabletmode off"),
+    ("tablet:toggle", "synth tabletmode toggle"),
+]
+GESTURE_TRIGGERS = [
+    ("swipe:3:up", "synth ptr swipe 3 0 -200"),
+    ("swipe:3:down", "synth ptr swipe 3 0 200"),
+    ("swipe:3:left", "synth ptr swipe 3 -200 0"),
+    ("swipe:3:right", "synth ptr swipe 3 200 0"),
+    ("swipe:4:up", "synth ptr swipe 4 0 -200"),
+    ("swipe:4:down", "synth ptr swipe 4 0 200"),
+    ("pinch:2:inward", "synth ptr pinch 2 0.5 0"),
+    ("pinch:2:outward", "synth ptr pinch 2 2 0"),
+    ("pinch:2:clockwise", "synth ptr pinch 2 1 45"),
+    ("pinch:3:counterclockwise", "synth ptr pinch 3 1 -45"),
+    ("hold:2", "synth ptr hold 2"),
+    ("hold:3", "synth ptr hold 3"),
+    ("hold:4", "synth ptr hold 4"),
+]
+GESTURES = [g for g, _ in GESTURE_TRIGGERS]
+
+# Bound commands that change seat, cursor, focus or container state (extra weight).
+SEAT_STATE_CMDS = [
+    "seat - cursor press button1",
+    "seat - cursor press button1",
+    "seat - cursor press button1",
+    "seat seat0 cursor press BTN_LEFT",
+    "seat seat0 cursor press BTN_LEFT",
+    "seat - cursor press button3",
+    "seat - cursor release button1",
+    "seat - cursor release BTN_LEFT",
+    "seat - cursor move 30 20",
+    "seat - cursor set 200 200",
+    "seat - shortcuts_inhibitor deactivate",
+    "seat - pointer_constraint escape",
+    "focus left",
+    "focus right",
+    "focus parent",
+    "focus child",
+    "focus next",
+    "focus mode_toggle",
+    "move left",
+    "move right",
+    "move scratchpad",
+    "move to workspace 2",
+    "move position center",
+    "move position cursor",
+    "kill",
+    "floating toggle",
+    "floating enable",
+    "fullscreen toggle",
+    "fullscreen toggle global",
+    "workspace 1",
+    "workspace 2",
+    "workspace next",
+    "workspace prev",
+    "workspace back_and_forth",
+    "layout tabbed",
+    "layout stacking",
+    "layout toggle split",
+    "scratchpad show",
+    "sticky toggle",
+    "mode default",
+    "nop wlfz_rt0",
 ]
 
+_BOUND_DENY_PREFIXES = (
+    "bind", "unbind", "reload", "create_output", "synth ", "input ", "bar ",
+)
+_BOUND_OUT_DENY = (
+    " power", " dpms", " disable", " enable", " toggle", " unplug",
+)
 
-def gen_bind(r):
+
+def _bound_cmd(r):
+    """A single safe allowlisted command for inside bind*, weighted toward
+    seat/cursor/focus/tree state changes and otherwise drawn from ctlgen."""
+    if r.random() < 0.6:
+        return r.choice(SEAT_STATE_CMDS)
+    for _ in range(16):
+        c = ctlgen.gen(r)
+        if ";" in c or "," in c:
+            continue
+        if any(c.startswith(p) for p in _BOUND_DENY_PREFIXES):
+            continue
+        if c.startswith("output ") and any(w in c for w in _BOUND_OUT_DENY):
+            continue
+        return c
+    return r.choice(SEAT_STATE_CMDS)
+
+
+def _mouse_flags_and_pos(r, allow_dev=True):
+    """Pick mouse-binding flags and a pointer target that satisfies them."""
+    mode = r.randrange(5)
+    if mode < 2:
+        flags = ["--whole-window"]
+        if r.random() < 0.25:
+            flags.append("--exclude-titlebar")
+        # Include top-left coordinates (50 50, 100 100) next to @focused:content:
+        # small buffers (64x64..400x300) sit at the tile's top-left corner and
+        # do not always cover the tile center.
+        pos = r.choice(["@focused:content", "@view:0:content", "@focused:center",
+                        "50 50", "100 100"])
+    elif mode == 2:
+        flags = ["--border"]
+        if r.random() < 0.3:
+            flags.append("--exclude-titlebar")
+        pos = r.choice(["@focused:border:right", "@focused:border:left",
+                        "@focused:border:top", "@view:0:border:bottom"])
+    elif mode == 3:
+        flags = []
+        pos = r.choice(["@focused:title", "@view:0:title", "@tab:0"])
+    else:
+        flags = ["--whole-window"] if r.random() < 0.5 else []
+        pos = "@ws:center"
+    if r.random() < 0.3:
+        flags.append("--release")
+    if r.random() < 0.12:
+        flags.append(r.choice(["--locked", "--inhibited"]))
+    dev = "ptr"
+    if allow_dev and r.random() < 0.15:
+        if r.random() < 0.7:
+            flags.append("--input-device=%sptr_0" % SYNTH)
+        else:
+            flags.append("--input-device=%sptr_1" % SYNTH)
+            dev = "ptr2"
+    return "".join(" " + f for f in flags), pos, dev
+
+
+def gen_bind_trigger(r):
+    """Set up a binding and immediately fire it with the matching synth input."""
+    t = r.randrange(12)
+    cmd = _bound_cmd(r)
+    if t < 4:
+        # scroll binding + scroll (handle_pointer_axis)
+        btn, axis = r.choice(SCROLL_TRIGGERS)
+        flags, pos, dev = _mouse_flags_and_pos(r)
+        bind_cmd = "bindsym%s %s %s" % (flags, btn, cmd)
+        src = r.choice(["", "", " wheel", " finger", " continuous"])
+        scroll_cmd = "synth %s scroll %s%s" % (dev, axis, src)
+        if r.random() < 0.8:
+            return "%s; synth %s move %s; %s" % (bind_cmd, dev, pos, scroll_cmd)
+        return "%s; %s" % (bind_cmd, scroll_cmd)
+    if t < 7:
+        # mouse button binding + click (handle_button)
+        flags, pos, dev = _mouse_flags_and_pos(r)
+        if r.random() < 0.15:
+            # button1 / BTN_LEFT: unbind afterwards so normal clicks keep working
+            btn = r.choice(["button1", "BTN_LEFT"])
+            return "bindsym%s %s %s; synth %s click BTN_LEFT %s; unbindsym%s %s" % (
+                flags, btn, cmd, dev, pos, flags, btn)
+        btn, synth_btn = r.choice(BUTTON_TRIGGERS)
+        return "bindsym%s %s %s; synth %s click %s %s" % (flags, btn, cmd, dev, synth_btn, pos)
+    if t < 9:
+        # key binding + synth kbd tap (keyboard.c)
+        sym, keys = r.choice(KEY_TRIGGERS)
+        kflags = r.sample(["--release", "--locked", "--no-repeat", "--to-code",
+                           "--inhibited", "--no-warn"], r.choice([0, 0, 1, 2]))
+        dev = "kbd"
+        if r.random() < 0.2:
+            if r.random() < 0.7:
+                kflags.append("--input-device=%skbd_0" % SYNTH)
+            else:
+                kflags.append("--input-device=%skbd_1" % SYNTH)
+                dev = "kbd2"
+        fstr = "".join(" " + f for f in kflags)
+        return "bindsym%s %s %s; synth %s tap %s" % (fstr, sym, cmd, dev, keys)
+    if t == 9:
+        # bindcode (key or mouse code) + trigger
+        if r.random() < 0.4:
+            code, synth_btn = r.choice(MOUSE_CODE_TRIGGERS)
+            flags, pos, dev = _mouse_flags_and_pos(r)
+            return "bindcode%s %s %s; synth %s click %s %s" % (
+                flags, code, cmd, dev, synth_btn, pos)
+        code, keys = r.choice(CODE_TRIGGERS)
+        cflags = r.sample(["--release", "--locked", "--no-repeat", "--inhibited", "--no-warn"],
+                          r.choice([0, 0, 1, 2]))
+        fstr = "".join(" " + f for f in cflags)
+        return "bindcode%s %s %s; synth kbd tap %s" % (fstr, code, cmd, keys)
+    if t == 10:
+        # switch binding + synth switch
+        sw, trig = r.choice(SWITCH_TRIGGERS)
+        sflags = "".join(" " + f for f in r.sample(["--locked", "--reload", "--no-warn"],
+                                                   r.choice([0, 1, 2])))
+        return "bindswitch%s %s %s; %s" % (sflags, sw, cmd, trig)
+    # gesture binding + synth gesture
+    gest, trig = r.choice(GESTURE_TRIGGERS)
+    gflags = "".join(" " + f for f in r.sample(["--exact", "--no-warn"], r.choice([0, 0, 1])))
+    return "bindgesture%s %s %s; %s" % (gflags, gest, cmd, trig)
+
+
+def gen_bind(r, synth=False):
+    if synth and r.random() < 0.65:
+        return gen_bind_trigger(r)
+    cmd = _bound_cmd(r)
     flags = "".join(" " + f for f in r.sample(["--release", "--locked", "--no-repeat",
                                                "--to-code", "--inhibited", "--no-warn"],
                                               r.choice([0, 0, 1, 2])))
-    t = r.randrange(9)
+    t = r.randrange(12)
     if t < 2:
-        return "bindsym%s %s %s" % (flags, r.choice(KEYS), r.choice(BOUND))
+        return "bindsym%s %s %s" % (flags, r.choice(KEYS), cmd)
     if t == 2:
-        return "unbindsym%s %s" % (r.choice(["", " --to-code", " --release"]), r.choice(KEYS))
+        mflags, _, _ = _mouse_flags_and_pos(r)
+        btn = r.choice([b for b, _ in SCROLL_TRIGGERS + BUTTON_TRIGGERS])
+        return "bindsym%s %s %s" % (mflags, btn, cmd)
     if t == 3:
-        return "bindcode%s %s %s" % (flags.replace(" --to-code", ""), r.choice(CODES), r.choice(BOUND))
+        if r.random() < 0.5:
+            mflags, _, _ = _mouse_flags_and_pos(r, allow_dev=False)
+            btn = r.choice([b for b, _ in SCROLL_TRIGGERS + BUTTON_TRIGGERS])
+            return "unbindsym%s %s" % (mflags, btn)
+        return "unbindsym%s %s" % (r.choice(["", " --to-code", " --release"]), r.choice(KEYS))
     if t == 4:
-        return "unbindcode " + r.choice(CODES)
-    sw = r.choice(["lid:on", "lid:off", "lid:toggle", "tablet:on", "tablet:off"])
+        return "bindcode%s %s %s" % (flags.replace(" --to-code", ""), r.choice(CODES), cmd)
     if t == 5:
+        return "unbindcode " + r.choice(CODES)
+    sw = r.choice([s for s, _ in SWITCH_TRIGGERS])
+    if t in (6, 7):
         sflags = "".join(" " + f for f in r.sample(["--locked", "--reload", "--no-warn"],
                                                    r.choice([0, 1, 1, 2])))
-        return "bindswitch%s %s %s" % (sflags, sw, r.choice(["nop " + n for n in NOPS]))
-    if t == 6:
+        return "bindswitch%s %s %s" % (sflags, sw, cmd)
+    if t == 8:
         return "unbindswitch%s %s" % (r.choice(["", " --locked", " --reload"]), sw)
-    if t == 7:
+    if t in (9, 10):
         gflags = "".join(" " + f for f in r.sample(["--exact", "--no-warn"], r.choice([0, 0, 1])))
-        return "bindgesture%s %s %s" % (gflags, r.choice(GESTURES), r.choice(GESTURE_BOUND))
+        return "bindgesture%s %s %s" % (gflags, r.choice(GESTURES), cmd)
     return "unbindgesture%s %s" % (r.choice(["", " --exact"]), r.choice(GESTURES))
 
 
@@ -311,8 +546,8 @@ def gen_chain(r, xwl=False):
     return "".join(parts)
 
 
-def gen(r: random.Random, xwl=False) -> str:
-    t = r.randrange(24)
+def gen(r: random.Random, xwl=False, synth=False) -> str:
+    t = r.randrange(26)
     if t < 5:
         return gen_chain(r, xwl)
     if t < 9:
@@ -323,8 +558,8 @@ def gen(r: random.Random, xwl=False) -> str:
         return gen_bar(r)
     if t == 13:
         return gen_mode(r)
-    if t < 18:
-        return gen_bind(r)
-    if t < 21:
+    if t < 20:
+        return gen_bind(r, synth=synth)
+    if t < 23:
         return gen_output(r)
     return gen_setting(r)
