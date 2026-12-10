@@ -1042,7 +1042,7 @@ def build(casedir, outdir, target=None, protocols=None):
     hc.append(" *   for x in %s; do wayland-scanner client-header $x ${x%%.xml}-client-protocol.h;" % scan)
     hc.append(" *     wayland-scanner private-code $x ${x%.xml}-protocol.c; done")
     cc = ("cc -O0 -g repro.c *-protocol.c $(pkg-config --cflags --libs wayland-client%s)%s -o repro"
-          % (" xcb" if uses_x11 else "", " -lxkbcommon" if uses_keymap else ""))
+          % (" xcb xcb-shape xcb-xfixes" if uses_x11 else "", " -lxkbcommon" if uses_keymap else ""))
     hc.append(" *   %s" % cc)
     hc.append(" * run:")
     env_hint = getattr(targets.load(target), "CTL_ENV", "")

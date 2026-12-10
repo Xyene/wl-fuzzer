@@ -51,7 +51,7 @@ for xml in *.xml; do
 done
 EXTRA=""
 grep -q RT_USE_KEYMAP repro.c && EXTRA="-lxkbcommon"
-grep -q "^#define WLFZ_X11" repro.c && EXTRA="$EXTRA $(pkg-config --libs xcb)"
+grep -q "^#define WLFZ_X11" repro.c && EXTRA="$EXTRA $(pkg-config --cflags --libs xcb xcb-shape xcb-xfixes)"
 shopt -s nullglob
 cc -O0 -g -Wall -Wno-unused-function -o repro repro.c *-protocol.c \
 	$(pkg-config --cflags --libs wayland-client) $EXTRA
