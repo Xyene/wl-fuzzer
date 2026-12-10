@@ -171,13 +171,26 @@ def make_upload(model):
     return UploadFailGen(weight=w, globals=model.globals) if w > 0 else None
 
 
+def max_wait_ms():
+    """Per-program total wait cap (ms) for this worker's mutator."""
+    v = os.environ.get("WLFZ_MAX_WAIT_MS")
+    if v is not None and v != "":
+        try:
+            return max(0, int(v))
+        except ValueError:
+            pass
+    return Mutator.MAX_WAIT_MS
+
+
 def make_txn():
     """Slow-ack snippet source for the mutator (--txn-weight), or None."""
     w = int(os.environ.get("WLFZ_TXN_WEIGHT", "0"))
     if w <= 0:
         return None
-    t = targets.load(current_spec().target)
-    return TxnGen(weight=w, cmds=getattr(t, "txn_ctl", None), wait_budget=Mutator.MAX_WAIT_MS)
+    spec = current_spec()
+    t = targets.load(spec.target)
+    return TxnGen(weight=w, cmds=getattr(t, "txn_ctl", None),
+                  timeout_ms=spec.txn_timeout or 200, wait_budget=max_wait_ms())
 
 
 def make_proto(model):
@@ -647,7 +660,7 @@ class Worker:
                  last_k, mock, run_until, rng_seed=1234, ubsan_nonfatal=False,
                  config_variants=False, state_checks=None, exit_reports=False,
                  x11_spec=None, ndebug_spec=None, primers=None, skip_prime=False,
-                 state_feedback=True, lsan=False):
+                 state_feedback=True, lsan=False, txn_timeout=None, max_wait_ms=None):
         self.wid = wid
         # (wid, has X11) of the workers that prime the corpus from the
         # seeds, which they split; None: worker 0 primes them all
@@ -655,6 +668,8 @@ class Worker:
         self.skip_prime = skip_prime
         self._state_feedback_enabled = state_feedback
         self.lsan = bool(lsan)
+        self.txn_timeout = int(txn_timeout) if txn_timeout is not None else None
+        self.max_wait_ms = int(max_wait_ms) if max_wait_ms is not None else None
         self.config_variants = config_variants
         self.x11_spec = x11_spec       # --x11-workers: this worker's X11 spec
         self.ndebug_spec = ndebug_spec  # --ndebug-workers: this worker's NDEBUG spec
@@ -1218,12 +1233,15 @@ class Worker:
         and so its method weights, depend on the target and build."""
         return Mutator(self.model, make_ctl(), corpus=[], rng=self.rng, x11=make_x11(),
                        upload=make_upload(self.model),
-                       txn=make_txn(), proto=make_proto(self.model))
+                       txn=make_txn(), proto=make_proto(self.model),
+                       max_wait_ms=max_wait_ms())
 
     def _apply_spec(self):
-        """Switch this process to its --x11-workers or --ndebug-workers
-        build (the parent built the Worker under the main spec)."""
-        if self.x11_spec is None and self.ndebug_spec is None:
+        """Switch this process to its --x11-workers, --ndebug-workers,
+        --fast-txn-workers or wait-budget settings (the parent built the
+        Worker under the main spec)."""
+        if (self.x11_spec is None and self.ndebug_spec is None
+                and self.txn_timeout is None and self.max_wait_ms is None):
             return
         if self.x11_spec is not None:
             # this process only: its instances, findings (repro.json,
@@ -1240,6 +1258,10 @@ class Worker:
             self.coverage = False
             self.state_mode = "off"
             self.state_fn = self.state_env = self.replay_env = None
+        if self.txn_timeout is not None:
+            set_spec(current_spec().with_txn_timeout(self.txn_timeout))
+        if self.max_wait_ms is not None:
+            os.environ["WLFZ_MAX_WAIT_MS"] = str(self.max_wait_ms)
         # the mutator was built under the parent's spec: rebuild it, or its
         # sources and weights stay the main build's (an X11 worker never
         # drew m_x11, whose weight was 0 there)
@@ -1558,6 +1580,8 @@ class Worker:
                          "hang": status.get("hang")}
                 if confirm_status is not None:
                     repro["confirm_stack_sig"] = confirm_status.get("stack_sig")
+                if spec.txn_timeout is not None:
+                    repro["txn_timeout"] = spec.txn_timeout
                 with open(os.path.join(d, "repro.json"), "w") as f:
                     json.dump(repro, f, indent=2)
                 stacks = status.get("hang_stacks") or ""
@@ -1667,6 +1691,8 @@ class Worker:
                 "ubsan_nonfatal": bool(self.ubsan_nonfatal),
                 "exit_code": st.get("exit_code"), "signal": st.get("signal"),
             }
+            if spec.txn_timeout is not None:
+                repro["txn_timeout"] = spec.txn_timeout
             with open(os.path.join(d, "repro.json"), "w") as f:
                 json.dump(repro, f, indent=2)
             with open(os.path.join(d, "report.txt"), "w") as f:
@@ -1767,6 +1793,8 @@ class Worker:
                 }
                 if kind == "state":
                     repro["state_checks"] = self.state_checks or "all"
+                if spec.txn_timeout is not None:
+                    repro["txn_timeout"] = spec.txn_timeout
                 if status.get("enum") is not None:
                     repro["enum"] = status["enum"]
                 for uk in ("freed_sig", "alloc_sig", "uaf_key"):
@@ -2046,6 +2074,27 @@ def cmd_run(args):
             sys.stderr.write("[engine] target %r has no instance variants "
                              "(instance_variant)\n" % current_spec().target)
             sys.exit(2)
+    fast_txn_wids = set()
+    if args.fast_txn_workers:
+        if not (0 < args.fast_txn_workers <= workers):
+            sys.stderr.write("[engine] --fast-txn-workers needs 1..%d\n" % workers)
+            sys.exit(2)
+        if args.fast_txn_ms <= 0:
+            sys.stderr.write("[engine] --fast-txn-ms must be > 0\n")
+            sys.exit(2)
+        if current_spec().txn_timeout is not None:
+            sys.stderr.write("[engine] --fast-txn-workers and --txn-timeout exclude each other\n")
+            sys.exit(2)
+        if not getattr(current_spec().module(), "HAS_TXN_TIMEOUT", False):
+            sys.stderr.write("[engine] target %r does not support --fast-txn-workers\n"
+                             % current_spec().target)
+            sys.exit(2)
+        n_fast = args.fast_txn_workers
+        fast_txn_wids = {wid for wid in range(workers)
+                         if (wid * n_fast) // workers != ((wid + 1) * n_fast) // workers}
+    if args.max_wait_ms is not None and args.max_wait_ms < 0:
+        sys.stderr.write("[engine] --max-wait-ms must be >= 0\n")
+        sys.exit(2)
     shared = Shared(workers)
     fp = build_fingerprint(current_spec(), mock=args.mock) if not args.no_cov else None
     virgin_loaded = (not getattr(args, "reprime", False) and fp is not None
@@ -2109,6 +2158,14 @@ def cmd_run(args):
         lsan_wid = non_nd[-1] if non_nd else 0
     procs = []
     for wid in range(workers):
+        w_txn = args.fast_txn_ms if wid in fast_txn_wids else None
+        eff_txn = w_txn if w_txn is not None else current_spec().txn_timeout
+        if args.max_wait_ms is not None:
+            w_max_wait = args.max_wait_ms
+        elif eff_txn is not None:
+            w_max_wait = min(Mutator.MAX_WAIT_MS, max(120, eff_txn * 3))
+        else:
+            w_max_wait = None
         w = Worker(wid, args.build, out, shared, args.seeds, not args.no_cov,
                    args.restart_n, args.last_k, args.mock, run_until,
                    rng_seed=args.rng_seed, ubsan_nonfatal=args.ubsan_nonfatal,
@@ -2121,7 +2178,8 @@ def cmd_run(args):
                    exit_reports=args.exit_reports, primers=primers,
                    skip_prime=virgin_loaded,
                    state_feedback=(sf_workers is None or wid in sf_workers),
-                   lsan=(wid == lsan_wid))
+                   lsan=(wid == lsan_wid),
+                   txn_timeout=w_txn, max_wait_ms=w_max_wait)
         p = mp.Process(target=w.run, name="w%d" % wid)
         p.start()
         procs.append(p)
@@ -2232,6 +2290,9 @@ def write_stats(path, shared, workers, args, final=False):
         "config_variant_workers": getattr(args, "config_variant_workers", None),
         "x11_workers": getattr(args, "x11_workers", None),
         "ndebug_workers": getattr(args, "ndebug_workers", None),
+        "fast_txn_workers": getattr(args, "fast_txn_workers", 0),
+        "fast_txn_ms": getattr(args, "fast_txn_ms", None) if getattr(args, "fast_txn_workers", 0) else None,
+        "max_wait_ms": getattr(args, "max_wait_ms", None),
         "execs_by_build": {k.split(":", 1)[1]: v for k, v in sorted(c.items())
                            if k.startswith("execs_build:")},
         "x11_kill": bool(getattr(args, "x11_kill", False)),
@@ -2848,6 +2909,19 @@ def main():
                         "toplevel acks late, only its newest configure, never, or "
                         "commits late while the tree changes; the waits past the "
                         "compositor's transaction timeout cost time (default 0: off)")
+    r.add_argument("--fast-txn-workers", dest="fast_txn_workers", type=int, default=0,
+                   metavar="N",
+                   help="run N workers (spread across X11, variant and plain workers) "
+                        "with --txn-timeout FAST_TXN_MS and a scaled wait budget, "
+                        "keeping the remaining workers at the target default (0: off)")
+    r.add_argument("--fast-txn-ms", dest="fast_txn_ms", type=int, default=40,
+                   metavar="MS",
+                   help="compositor transaction timeout in ms for --fast-txn-workers "
+                        "(default 40)")
+    r.add_argument("--max-wait-ms", dest="max_wait_ms", type=int, default=None,
+                   metavar="MS",
+                   help="cap total wait ms per mutated program (default: 600, or "
+                        "max(120, 3*txn_timeout) on fast-txn workers)")
     r.add_argument("--proto-weight", dest="proto_weight", type=int, default=0,
                    help="mutator weight of multi-step protocol flows "
                         "(engine/protogen.py): sandboxed clients of a security "

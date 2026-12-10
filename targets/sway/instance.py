@@ -304,7 +304,7 @@ class SwayInstance(Instance):
 
     def __init__(self, worker_id=0, build="asan", root=None, coverage=True,
                  uninstrumented_pixman=False, plain_root=None, variant=None,
-                 libinput_uinput=False, **kw):
+                 libinput_uinput=False, txn_timeout=None, **kw):
         if root is None:
             if build not in VARIANTS:
                 raise ValueError("unknown build %r" % build)
@@ -315,6 +315,7 @@ class SwayInstance(Instance):
         self.synth_input = has_synth_input(root=root)
         # config profiles appended to the config (variants.py)
         self.variant = variants.canonical(variant) if variant else None
+        self.txn_timeout = int(txn_timeout) if txn_timeout is not None else None
         self.libinput_uinput = bool(libinput_uinput or os.environ.get("WLFZ_SWAY_LIBINPUT") == "1")
         self._uinput = None
         self.xwayland = has_xwayland(build=build if root == build_root(build) else None,
@@ -348,8 +349,12 @@ class SwayInstance(Instance):
             "plain-input" if has_synth_input(build=build) else "plain")
 
     def argv(self):
-        return [os.path.join(self.root, "bin/sway"), "-c", os.path.join(self.dir, "config")] + \
-            (["-d"] if self.debug_log else [])
+        cmd = [os.path.join(self.root, "bin/sway"), "-c", os.path.join(self.dir, "config")]
+        if self.txn_timeout is not None:
+            cmd += ["-D", "txn-timeout=%d" % self.txn_timeout]
+        if self.debug_log:
+            cmd.append("-d")
+        return cmd
 
     def setup(self, env):
         cfg = [CONFIG.format(xwayland="force" if self.xwayland else "disable")]

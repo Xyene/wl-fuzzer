@@ -19,8 +19,9 @@ CTL_ENV = "SWAYSOCK"
 # file the client's checkpoints write GET_TREE replies to (state_features)
 STATE_ENV = "WLFZ_STATE_OUT"
 INSTANCE_ARGS = ("build=asan|planted|plain[-input][-ndebug][-xwl] (or root=PREFIX), "
-                 "variant=PROFILES, libinput_uinput=BOOL")
+                 "variant=PROFILES, libinput_uinput=BOOL, txn_timeout=MS")
 HAS_LIBINPUT_UINPUT = True
+HAS_TXN_TIMEOUT = True
 # programs with `x11` ops, loaded next to the other seeds when X11 is on
 X11_SEEDS = os.path.join(HERE, "seeds-xwl")
 

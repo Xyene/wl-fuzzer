@@ -35,10 +35,11 @@ DEFAULT_CLIENT = os.path.join(REPO, "client", "build", "wlfz-client")
 
 
 class TargetSpec:
-    FIELDS = ("target", "build", "root", "compositor", "client", "variant", "libinput_uinput")
+    FIELDS = ("target", "build", "root", "compositor", "client", "variant", "libinput_uinput",
+              "txn_timeout")
 
     def __init__(self, target=None, build=None, root=None, compositor=None, client=None,
-                 variant=None, libinput_uinput=False):
+                 variant=None, libinput_uinput=False, txn_timeout=None):
         self.target = target or os.environ.get("WLFZ_TARGET") or "none"
         self.build = build
         self.root = root
@@ -46,6 +47,7 @@ class TargetSpec:
         self.client = client or DEFAULT_CLIENT
         self.variant = variant or None
         self.libinput_uinput = bool(libinput_uinput)
+        self.txn_timeout = int(txn_timeout) if txn_timeout is not None else None
         if self.variant:
             if self.compositor:
                 raise SystemExit("--variant needs a target launcher, not --compositor")
@@ -58,6 +60,14 @@ class TargetSpec:
             if not getattr(self.module(), "HAS_LIBINPUT_UINPUT", False):
                 raise SystemExit("--libinput-uinput: target %r does not support uinput libinput "
                                  "devices" % self.target)
+        if self.txn_timeout is not None:
+            if self.txn_timeout <= 0:
+                raise SystemExit("--txn-timeout must be > 0 (got %d)" % self.txn_timeout)
+            if self.compositor:
+                raise SystemExit("--txn-timeout needs a target launcher, not --compositor")
+            if not getattr(self.module(), "HAS_TXN_TIMEOUT", False):
+                raise SystemExit("--txn-timeout: target %r does not support a configurable "
+                                 "transaction timeout" % self.target)
 
     def has_variants(self):
         """True when the target boots instance variants: it defines
@@ -79,6 +89,8 @@ class TargetSpec:
         ap.add_argument("--libinput-uinput", action="store_true", default=False,
                         help="enable wlroots libinput backend with simulated uinput devices "
                              "(requires /dev/uinput)")
+        ap.add_argument("--txn-timeout", dest="txn_timeout", type=int, default=None, metavar="MS",
+                        help="compositor transaction timeout in ms (e.g. sway -Dtxn-timeout=MS)")
 
     @classmethod
     def from_args(cls, a):
@@ -88,6 +100,8 @@ class TargetSpec:
         d = {k: getattr(self, k) for k in self.FIELDS}
         if not d.get("libinput_uinput"):
             d.pop("libinput_uinput", None)
+        if d.get("txn_timeout") is None:
+            d.pop("txn_timeout", None)
         return json.dumps(d, sort_keys=True)
 
     @classmethod
@@ -112,6 +126,8 @@ class TargetSpec:
                 out += ["--" + k, v]
         if self.libinput_uinput:
             out.append("--libinput-uinput")
+        if self.txn_timeout is not None:
+            out += ["--txn-timeout", str(self.txn_timeout)]
         if self.client != DEFAULT_CLIENT:
             out += ["--client", self.client]
         return out
@@ -131,6 +147,12 @@ class TargetSpec:
         d["variant"] = variant
         return TargetSpec(**d)
 
+    def with_txn_timeout(self, txn_timeout):
+        """A copy of this spec with another transaction timeout (ms or None)."""
+        d = {k: getattr(self, k) for k in self.FIELDS}
+        d["txn_timeout"] = txn_timeout
+        return TargetSpec(**d)
+
     def instance(self, worker_id=0, coverage=True, **kw):
         if self.compositor:
             return CommandInstance(shlex.split(self.compositor), worker_id=worker_id,
@@ -146,4 +168,6 @@ class TargetSpec:
             kw["variant"] = self.variant
         if self.libinput_uinput:
             kw["libinput_uinput"] = True
+        if self.txn_timeout is not None:
+            kw["txn_timeout"] = self.txn_timeout
         return Inst(worker_id=worker_id, coverage=coverage, **kw)
