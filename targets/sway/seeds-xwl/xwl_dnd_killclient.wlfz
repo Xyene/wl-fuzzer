@@ -1,0 +1,66 @@
+# wlfz v1
+# xwl/dnd_killclient: XDnD target client killed mid-drag via XKillClient
+x11 connect x0
+x11 connect x1
+x11 create x1 w0 root 0 0 640 480
+x11 dndtarget x1 w0 accept=1 action=copy finish=1
+x11 map w0
+x11 sync x1
+wait 60
+x11 sync x1
+
+connect c0
+bind c0 comp wl_compositor 6
+bind c0 shm wl_shm 1
+bind c0 wm xdg_wm_base 5
+bind c0 seat wl_seat 9
+bind c0 ddm wl_data_device_manager 3
+bind c0 vpm zwlr_virtual_pointer_manager_v1 2
+req vpm.create_virtual_pointer o:seat new:vptr
+roundtrip c0
+req seat.get_pointer new:ptr
+req ddm.get_data_device new:dd o:seat
+req comp.create_surface new:s0
+req wm.get_xdg_surface new:xs0 o:s0
+req xs0.get_toplevel new:tl0
+req tl0.set_title s:"wlfz-dnd-killclient"
+req s0.commit
+roundtrip c0
+req xs0.ack_configure u:$ev!:xs0.configure.0
+req shm.create_pool new:pool h:shm:8192000:80 i:8192000
+req pool.create_buffer new:b0 i:0 i:636 i:773 i:5120 u:1
+req s0.attach o:b0 i:0 i:0
+req s0.damage_buffer i:0 i:0 i:636 i:773
+req s0.commit
+roundtrip c0
+wait 20
+roundtrip c0
+req xs0.ack_configure u:$ev!:xs0.configure.0
+req s0.commit
+roundtrip c0
+wait 20
+
+req vptr.motion_absolute u:1 u:960 u:400 u:1280 u:800
+req vptr.frame
+req vptr.button u:2 u:272 u:1
+req vptr.frame
+roundtrip c0
+roundtrip c0
+req ddm.create_data_source new:src0
+req src0.offer s:"text/plain;charset=utf-8"
+req src0.set_actions u:1
+req dd.start_drag o:src0 o:s0 o:null u:$ev:ptr.button.0
+roundtrip c0
+req vptr.motion_absolute u:3 u:200 u:400 u:1280 u:800
+req vptr.frame
+roundtrip c0
+x11 sync x1
+x11 killclient x0 w0
+x11 sync x0
+req vptr.button u:4 u:272 u:0
+req vptr.frame
+roundtrip c0
+req src0.destroy
+req vptr.destroy
+roundtrip c0
+x11 disconnect x0

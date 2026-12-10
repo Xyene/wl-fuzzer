@@ -1,0 +1,56 @@
+# wlfz v1
+# xwl/shape: Shape extension input/bounding/clip rectangles, empty input shape, reset to none, ShapeSelectInput, and pointer hit-testing inside/outside shape
+x11 connect x0
+x11 log x0
+x11 create x0 w0 root 0 0 640 480 ev=button,motion,enter,focus,structure,property
+x11 prop w0 _NET_WM_NAME UTF8_STRING 8 s:"wlfz-shape"
+x11 shape w0 select 1
+x11 map w0
+x11 sync x0
+wait 20
+x11 sync x0
+
+connect c0
+bind c0 seat wl_seat 9
+bind c0 vpm zwlr_virtual_pointer_manager_v1 2
+req vpm.create_virtual_pointer o:seat new:vptr
+roundtrip c0
+
+# Input shape with two rectangles; hit-test inside and outside
+x11 shape w0 input 50,50,200,200 300,50,100,100
+x11 sync x0
+req vptr.motion_absolute u:1 u:100 u:100 u:1280 u:800
+req vptr.frame
+req vptr.motion_absolute u:2 u:10 u:10 u:1280 u:800
+req vptr.frame
+roundtrip c0
+x11 sync x0
+
+# Bounding shape + clip shape
+x11 shape w0 bounding 0,0,400,300
+x11 sync x0
+req vptr.motion_absolute u:3 u:150 u:150 u:1280 u:800
+req vptr.frame
+roundtrip c0
+x11 shape w0 clip 0,0,200,200
+x11 sync x0
+
+# Empty input shape (click-through) then reset both input and bounding to none
+x11 shape w0 input empty
+x11 sync x0
+req vptr.motion_absolute u:4 u:150 u:150 u:1280 u:800
+req vptr.frame
+roundtrip c0
+x11 shape w0 input none
+x11 shape w0 bounding none
+x11 sync x0
+req vptr.motion_absolute u:5 u:150 u:150 u:1280 u:800
+req vptr.frame
+roundtrip c0
+x11 shape w0 select 0
+x11 sync x0
+
+req vptr.destroy
+roundtrip c0
+x11 destroy w0
+x11 sync x0
