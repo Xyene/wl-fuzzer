@@ -31,11 +31,13 @@ extern const struct wl_interface wlfz_wl_registry_interface;
 #define MAX_XFER_FDS 64
 /* registry roundtrip of `connect cN sec`: a listener that isn't committed
  * yet never accepts, so don't wait the full roundtrip timeout for it */
-#define SEC_CONNECT_MS 300
-#define TAINTED_PROBE_MS 300
+#define SEC_CONNECT_MS 50
+#define TAINTED_PROBE_MS 25
 /* implicit syncs (disconnect / program end); raw garbage often desyncs the
- * stream for good, so tainted clients only get a short grace period */
-#define IMPLICIT_SYNC_MS(c) ((c)->tainted ? 250 : ROUNDTRIP_TIMEOUT_MS)
+ * stream for good, and an uncommitted security-context listener never accepts,
+ * so those clients only get a short grace period */
+#define IMPLICIT_SYNC_MS(c) ((c)->tainted ? TAINTED_PROBE_MS : \
+			     (c)->sec_unaccepted ? SEC_CONNECT_MS : ROUNDTRIP_TIMEOUT_MS)
 /* state checkpoints (target_checkpoint): one before the first op, at
  * most STATE_CHECKPOINTS_MAX spread evenly over the program's sync points
  * (ctl and roundtrip ops that ran), and a final one; each may take
@@ -107,6 +109,7 @@ struct client {
 	uint32_t next_raw_id;
 	int live;
 	bool tainted;
+	bool sec_unaccepted;    /* `connect cN sec` registry sync timed out */
 	bool err_logged;
 	char errmsg[512];
 	struct obj **srv;
@@ -1717,8 +1720,11 @@ static int op_connect(struct ctx *x, const struct op *op)
 	int r = do_sync(x, ci, op->sec ? SEC_CONNECT_MS : ROUNDTRIP_TIMEOUT_MS);
 	if (r == -2)
 		return 2;
-	if (r == 1)
+	if (r == 1) {
+		if (op->sec)
+			c->sec_unaccepted = true;
 		trace("    connect: registry roundtrip timed out\n");
+	}
 	client_check(x, ci);
 	return 0;
 }
@@ -2579,15 +2585,27 @@ static int op_roundtrip(struct ctx *x, const struct op *op)
 	}
 	struct client *cc = &x->c[ci];
 	int64_t t0 = now_ms();
-	/* a client that wrote raw garbage is often desynced for good: probe
-	 * the compositor early instead of waiting the full 2 s */
-	int r = do_sync(x, ci, cc->tainted ? TAINTED_PROBE_MS : ROUNDTRIP_TIMEOUT_MS);
+	/* a client that wrote raw garbage is often desynced for good, and an
+	 * uncommitted security-context listener may never accept: probe the
+	 * compositor early instead of waiting the full 2 s */
+	bool probe_early = cc->tainted || cc->sec_unaccepted;
+	int probe_ms = cc->tainted ? TAINTED_PROBE_MS : SEC_CONNECT_MS;
+	int r = do_sync(x, ci, probe_early ? probe_ms : ROUNDTRIP_TIMEOUT_MS);
 	client_check(x, ci);
-	if (r == 1 && cc->tainted && !cc->dead && compositor_alive(x, 500, true) != 1) {
-		int rest = ROUNDTRIP_TIMEOUT_MS - (int)(now_ms() - t0);
-		if (rest > 0 && !past_deadline(x)) {
-			r = do_sync(x, ci, rest);
-			client_check(x, ci);
+	if (r == 0)
+		cc->sec_unaccepted = false;
+	int alive = -2;
+	if (r == 1 && probe_early && !cc->dead) {
+		alive = compositor_alive(x, 500, true);
+		if (alive != 1) {
+			int rest = ROUNDTRIP_TIMEOUT_MS - (int)(now_ms() - t0);
+			if (rest > 0 && !past_deadline(x)) {
+				r = do_sync(x, ci, rest);
+				client_check(x, ci);
+				if (r == 0)
+					cc->sec_unaccepted = false;
+				alive = -2;
+			}
 		}
 	}
 	if (r == -2)
@@ -2597,7 +2615,8 @@ static int op_roundtrip(struct ctx *x, const struct op *op)
 		 * our sync; if the compositor itself still answers a fresh
 		 * connection, this client is just stuck: end it instead of
 		 * burning the program's time budget on further roundtrips */
-		int alive = compositor_alive(x, 500, true);
+		if (alive == -2)
+			alive = compositor_alive(x, 500, true);
 		if (alive == 1) {
 			struct client *c = &x->c[ci];
 			c->dead = true;
