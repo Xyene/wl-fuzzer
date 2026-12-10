@@ -201,6 +201,38 @@
   ],
   "persistent": "creates a HEADLESS-N output (outputs accumulate)"
  },
+ "valid/synth_bindings_key.wlfz": {
+  "allow_errors": false,
+  "desc": "runtime key, bindcode and bindswitch bindings (--release, --locked, --to-code, --no-repeat, --input-device) fired by synth keyboard and switch, then unbound",
+  "expect": [
+   "xdg_toplevel.configure"
+  ],
+  "experr": null,
+  "ifaces": [
+   "wl_compositor",
+   "wl_seat",
+   "wl_shm",
+   "xdg_wm_base",
+   "zxdg_decoration_manager_v1"
+  ],
+  "persistent": "synth devices are reset at the end; outputs made with create_output accumulate"
+ },
+ "valid/synth_bindings_scroll.wlfz": {
+  "allow_errors": false,
+  "desc": "runtime scroll and mouse bindings (--whole-window, --border, --exclude-titlebar, --release, titlebar) fired by synth pointer scroll and click, then unbound",
+  "expect": [
+   "xdg_toplevel.configure"
+  ],
+  "experr": null,
+  "ifaces": [
+   "wl_compositor",
+   "wl_seat",
+   "wl_shm",
+   "xdg_wm_base",
+   "zxdg_decoration_manager_v1"
+  ],
+  "persistent": "synth devices are reset at the end; outputs made with create_output accumulate"
+ },
  "valid/synth_floating_move_resize.wlfz": {
   "allow_errors": false,
   "desc": "floating window: title drag (move_floating), border and corner drags (resize_floating), Super+drag move/resize, keys with modifiers and bindings",

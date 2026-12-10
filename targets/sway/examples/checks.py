@@ -8,6 +8,11 @@ CHECKS = {
         and not r["protocol_errors"] and not r["client_dead"]
         and r["ctl_failed"] in ([36, 37, 38],
                                 [4, 5, 6] + list(range(21, 32)) + [36, 37, 38, 39]),
+    # bindsym/bindcode/bindswitch setup + synth trigger + unbind + 6 denied binds;
+    # on a build without synth-input.patch the 7 synth commands land in ctl_failed
+    "bindings": lambda r: skips(r) == ["skip:ctl_denied"] * 6
+        and not r["protocol_errors"] and not r["client_dead"]
+        and r["ctl_failed"] in ([], [15, 16, 17, 20, 22, 23, 29]),
     # sendsize / name / connect sec / wl_fixes: all 70000 bytes arrive; the
     # sandboxed client has no screencopy; the bind after destroy_registry
     "data_flows": lambda r: skips(r) == ["skip:no_global", "skip:dead"]
