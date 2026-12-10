@@ -95,6 +95,17 @@ EV_MASKS = ["key,focus", "key,button,focus,structure,property",
             "button,motion,enter,structure", "structure,property,focus"]
 PTR_MASKS = ["button", "button,motion", "button,motion,enter"]
 WARP = [0, 1, 10, 100, 199, 300]
+CURSOR_GLYPHS = [0, 24, 34, 52, 58, 60, 68, 70, 108, 116, 132, 150, 152]
+DND_ACTIONS = ["copy", "move", "ask", "private", "none"]
+SHAPE_RECTS = ["0,0,160,120", "20,20,200,150", "50,50,100,100",
+               "0,0,320,240", "180,10,120,80", "10,10,40,40"]
+STARTUP_MSGS = [
+    "remove: ID=wlfz-launch-0001_TIME12345",
+    'remove: ID="wlfz-app-0042_TIME0" SCREEN=0',
+    "remove: ID=wlfz-short_TIME0",
+    "new: ID=wlfz-launch-0002_TIME99 NAME=wlfz SCREEN=0",
+    "change: ID=wlfz-launch-0002_TIME99 NAME=xterm",
+]
 
 _CONNECT_RE = re.compile(r"^x[0-3]$")
 
@@ -360,7 +371,7 @@ class X11Gen:
             return X("msg", conn, about, "_NET_WM_STATE", action, p1, p2, rng.choice([1, 2]), 0)
         if kind == "moveresize":
             # 0-7 resize edges, 8 move, 9/10 keyboard size/move, 11 cancel
-            d = rng.choice(list(range(12)) + [8, 8, 4, 11, 12])
+            d = rng.randint(0, 11)
             return X("msg", conn, about, "_NET_WM_MOVERESIZE", _pos(rng), _pos(rng), d,
                      rng.choice([1, 0, 3]), 1)
         if kind == "active":
@@ -466,10 +477,52 @@ class X11Gen:
         out.append(X("sync", conn))
         return out
 
+    def startup_info_lines(self, rng, conn, w):
+        """Multi-part _NET_STARTUP_INFO_BEGIN + _NET_STARTUP_INFO messages:
+        20-byte chunks, NUL-terminated, on the same window."""
+        msg = rng.choice(STARTUP_MSGS).encode("utf-8") + b"\x00"
+        out = []
+        for off in range(0, len(msg), 20):
+            chunk = msg[off:off + 20]
+            atom = "_NET_STARTUP_INFO_BEGIN" if off == 0 else "_NET_STARTUP_INFO"
+            out.append(X("msg", conn, w, atom, "fmt=8", sval(chunk)))
+        return out
+
+    def cursor_line(self, rng, conn, w):
+        kind = rng.choice(["font", "font", "pixmap", "none", "hide", "show"])
+        if kind == "font":
+            return X("cursor", w, "font", rng.choice(CURSOR_GLYPHS))
+        if kind == "pixmap":
+            return X("cursor", w, "pixmap")
+        if kind == "none":
+            return X("cursor", w, "none")
+        where = w if rng.random() < 0.7 else "root"
+        return X("hidecursor" if kind == "hide" else "showcursor", conn, where)
+
+    def shape_line(self, rng, w):
+        r = rng.random()
+        if r < 0.15:
+            return X("shape", w, "select", rng.choice([0, 1]))
+        kind = rng.choice(["input", "input", "bounding", "clip"])
+        if r < 0.35:
+            return X("shape", w, kind, "none")
+        if r < 0.5:
+            return X("shape", w, kind, "empty")
+        rects = rng.sample(SHAPE_RECTS, rng.randint(1, 3))
+        return X("shape", w, kind, *rects)
+
+    def dndtarget_line(self, rng, conn, w):
+        if rng.random() < 0.12:
+            return X("dndtarget", conn, "none")
+        acc = rng.choice([1, 1, 1, 0])
+        act = rng.choice(DND_ACTIONS)
+        fin = rng.choice([1, 1, 0])
+        return X("dndtarget", conn, w, "accept=%d" % acc, "action=%s" % act, "finish=%d" % fin)
+
     def input_line(self, rng, conn, w, st):
         """One input op of an X client (input=True only)."""
-        kind = rng.choice(["grab_kbd", "grab_kbd", "grab_ptr", "ungrab", "focus", "focus",
-                           "select", "warp"])
+        kind = rng.choice(["grab_kbd", "grab_kbd", "grab_ptr", "grab_ptr", "ungrab", "focus",
+                           "focus", "select", "warp", "cursor", "hide_show"])
         where = w if rng.random() < 0.75 else "root"
         if kind == "grab_kbd":
             return X("grab", conn, where, "kbd", *(["owner"] if rng.random() < 0.5 else []))
@@ -478,6 +531,9 @@ class X11Gen:
             if rng.random() < 0.3:
                 extra.append("confine=" + rng.choice([w, "root"]))
             extra.append("ev=" + rng.choice(PTR_MASKS))
+            if rng.random() < 0.5:
+                cm = rng.choice(["font:%d" % rng.choice(CURSOR_GLYPHS), "pixmap", "none"])
+                extra.append("cursor=" + cm)
             return X("grab", conn, where, "ptr", *extra)
         if kind == "ungrab":
             return X("ungrab", conn, rng.choice(["kbd", "ptr"]))
@@ -485,6 +541,10 @@ class X11Gen:
             return X("focus", w, "revert=" + rng.choice(["parent", "pointer", "none"]))
         if kind == "select":
             return X("select", conn, where, rng.choice(EV_MASKS))
+        if kind == "cursor":
+            return self.cursor_line(rng, conn, w)
+        if kind == "hide_show":
+            return X(rng.choice(["hidecursor", "showcursor"]), conn, where)
         return X("warp", conn, where, rng.choice(WARP), rng.choice(WARP))
 
     def single(self, rng, st):
@@ -499,20 +559,29 @@ class X11Gen:
                 out.append(X("sync", conn))
             return out
         r = rng.random()
-        if r < 0.35:
+        if r < 0.30:
             out = [self.prop_line(rng, w, st)]
-        elif r < 0.6:
-            out = [self.msg_line(rng, conn, w, st)]
-        elif r < 0.72:
+        elif r < 0.50:
+            if rng.random() < 0.15:
+                out = self.startup_info_lines(rng, conn, w)
+            else:
+                out = [self.msg_line(rng, conn, w, st)]
+        elif r < 0.60:
             out = [self.configure_line(rng, w, st)]
-        elif r < 0.84:
-            out = [X(rng.choice(["map", "unmap", "unmap", "destroy"]), w)]
+        elif r < 0.68:
+            out = [self.shape_line(rng, w)]
+        elif r < 0.76:
+            out = [self.cursor_line(rng, conn, w)]
+        elif r < 0.80:
+            out = [self.dndtarget_line(rng, conn, w)]
         elif r < 0.88:
-            out = [X("focus", w)]
+            out = [X(rng.choice(["map", "unmap", "unmap", "destroy"]), w)]
         elif r < 0.91:
+            out = [X("focus", w)]
+        elif r < 0.93:
             tops = [t for t in st.live(toplevel=True) if t != w]
             out = [X("reparent", w, rng.choice(tops + ["root"]), _pos(rng), _pos(rng))]
-        elif r < 0.96:
+        elif r < 0.97:
             sel = rng.choice(SELECTIONS)
             out = [rng.choice([X("selown", conn, sel, w), X("selown", conn, sel, "none"),
                                X("convsel", w, sel, rng.choice(TARGETS), "WLFZ_SEL")])]
@@ -960,9 +1029,23 @@ class X11Gen:
             out += [X("selown", a, "_NET_SYSTEM_TRAY_S0", "none"), X("sync", a)]
         return out
 
+    def shape_snippet(self, rng, st):
+        """A mapped window whose input and bounding shapes change (rects,
+        empty, reset to none) with ShapeSelectInput enabled."""
+        out = []
+        w = self._pick_top(rng, st, out)
+        conn = st.owner(w)
+        out.append(X("shape", w, "select", 1))
+        for _ in range(rng.randint(1, 3)):
+            out.append(self.shape_line(rng, w))
+            out.append(X("sync", conn))
+        if rng.random() < 0.5:
+            out += [X("shape", w, rng.choice(["input", "bounding"]), "none"), X("sync", conn)]
+        return out
+
     def struct_snippet(self, rng, st):
         kind = rng.choice(["hints", "hints", "storm", "storm", "orflip", "orflip",
-                           "adopt", "adopt", "into", "tray", "tray"])
+                           "adopt", "adopt", "into", "tray", "tray", "shape"])
         return getattr(self, kind + "_snippet")(rng, st)
 
     # ---- program mutation -------------------------------------------------
@@ -1045,6 +1128,14 @@ class X11Gen:
             l.set_field(1, "segv" if f[1] == "kill" else "kill")
         elif f and f[0] == "attr" and len(f) == 3:
             l.set_field(2, "or=0" if f[2] == "or=1" else "or=1")
+        elif f and f[0] == "cursor" and len(f) >= 2:
+            conn = st.owner(f[1]) or (st.conns[0] if st.conns else "x0")
+            prog.lines[i] = self.cursor_line(rng, conn, f[1])
+        elif f and f[0] == "shape" and len(f) >= 2:
+            prog.lines[i] = self.shape_line(rng, f[1])
+        elif f and f[0] == "dndtarget" and len(f) >= 3 and f[1] in CONNS + ["x2", "x3"]:
+            w = f[2] if f[2] != "none" else (st.live()[0] if st.live() else "none")
+            prog.lines[i] = self.dndtarget_line(rng, f[1], w) if w != "none" else l
         elif self.structure and f and f[0] == "reparent" and len(f) >= 5 and \
                 rng.random() < 0.5:
             # the other parent: root or another window

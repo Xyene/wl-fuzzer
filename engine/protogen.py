@@ -1245,7 +1245,8 @@ class ProtoGen:
                 s.x11("focus", xw)
                 s.x11("sync", x)
 
-        if rng.random() < 0.5:
+        mode = rng.choice(["w2x", "x2w", "takeover"])
+        if mode == "w2x":
             # a Wayland source, read by an X client
             dm, kbd, dd = wl_client()
             self._window(s, c, "selw", full=False)
@@ -1285,7 +1286,7 @@ class ProtoGen:
                 s.req("%s.set_selection" % dd, "o:null", "u:$ev:%s.enter.0" % kbd)
             s.rt(c)
             s.x11("sync", x)
-        else:
+        elif mode == "x2w":
             # an X owner, read by a Wayland client
             # wlroots takes an X selection only while an X window has the focus
             x_window(True)
@@ -1315,62 +1316,164 @@ class ProtoGen:
                 s.rt(c)
             s.req("%s.destroy" % off)
             s.rt(c)
+        else:
+            # selection handoff: Wayland owns -> X takes (XFixes owner change)
+            # -> Wayland reads -> Wayland retakes while X owns -> X reads
+            s.ctl("add", "ptr")
+            dm, kbd, dd = wl_client()
+            ptr = s.n("ptr")
+            s.req("%s.get_pointer" % s.n("seat"), "new:" + ptr)
+            self._window(s, c, "selw", full=True)
+            size = rng.choice([12, 300, 4000])
+            s.add("sendsize", c, size)
+            src1 = s.n("src1")
+            s.req("%s.create_source" % dm if prim else "%s.create_data_source" % dm, "new:" + src1)
+            for m in TEXT_MIMES:
+                s.req("%s.offer" % src1, sq(m))
+            s.req("%s.set_selection" % dd, "o:" + src1, "u:$ev:%s.enter.0" % kbd)
+            s.rt(c)
+            # X takes ownership while Wayland owns it (proxy loses ownership)
+            x_window(True)
+            s.x11("selown", x, sel, xw, "data=%d" % rng.choice([32, 300, 4000]))
+            s.x11("sync", x)
+            s.x11("sync", x)
+            s.rt(c)
+            # Wayland focuses back, reads X's selection, then retakes it
+            s.ctl("ptr_move", ("view", 0, "content"))
+            s.ctl("ptr_press")
+            s.ctl("ptr_release")
+            s.rt(c, 2)
+            off = s.n("off")
+            s.add("name", off, "o:$ev:%s.selection.0" % dd)
+            s.req("%s.receive" % off, sq(rng.choice(TEXT_MIMES)), "h:pipe_w")
+            s.rt(c)
+            s.x11("sync", x)
+            s.rt(c)
+            src2 = s.n("src2")
+            s.req("%s.create_source" % dm if prim else "%s.create_data_source" % dm, "new:" + src2)
+            for m in TEXT_MIMES:
+                s.req("%s.offer" % src2, sq(m))
+            s.req("%s.set_selection" % dd, "o:" + src2, "u:$ev:%s.button.0" % ptr)
+            s.rt(c)
+            # X receives SelectionClear, focuses and reads the new Wayland selection
+            s.x11("focus", xw)
+            s.x11("sync", x)
+            s.x11("convsel", xw, sel, "UTF8_STRING", prop)
+            s.x11("sync", x)
+            s.rt(c)
+            s.x11("sync", x)
+            s.x11("getprop", xw, prop)
+            s.req("%s.destroy" % off)
+            s.rt(c)
 
     def _xdnd(self, s, free, xfree):
         rng = s.rng
         c, x = free[0], xfree[0]
         xw = s.n("xw")
-        prop = s.n("DND")
-        s.ctl("add", "ptr")
+        use_vp = "zwlr_virtual_pointer_manager_v1" in self.gl and rng.random() < 0.5
+        if not use_vp:
+            s.ctl("add", "ptr")
+        # plan: normal drop (copy/move/ask/private), cancel (accept=0 / source destroy),
+        # target destroyed or client killed mid-drag (drag_focus_destroy) or
+        # post-drop before finish (drop_focus_destroy)
+        plan = rng.choice(["drop", "drop", "drop", "cancel", "kill_drag", "kill_drop"])
+        accept = 0 if (plan == "cancel" and rng.random() < 0.7) else 1
+        xact = rng.choice(["copy", "move", "ask", "private"]) if accept else rng.choice(["none", "copy"])
+        finish = 0 if plan == "kill_drop" else (1 if rng.random() < 0.85 else 0)
         s.x11("connect", x)
         s.x11("create", x, xw, "root", 0, 0, 640, 480)
-        s.x11("prop", xw, "XdndAware", "ATOM", 32, 5)
+        s.x11("dndtarget", x, xw, "accept=%d" % accept, "action=%s" % xact, "finish=%d" % finish)
         s.x11("map", xw)
         s.x11("sync", x)
+        if use_vp:
+            s.wait(50)
+            s.x11("sync", x)
         s.add("connect", c)
         seat = s.bind(c, "seat", "wl_seat", 9)
         ddm = s.bind(c, "ddm", "wl_data_device_manager", 3)
+        vptr = None
+        if use_vp:
+            vpm = s.bind(c, "vpm", "zwlr_virtual_pointer_manager_v1",
+                         min(2, self.gl["zwlr_virtual_pointer_manager_v1"]))
+            vptr = s.n("vptr")
+            s.req("%s.create_virtual_pointer" % vpm, "o:" + seat, "new:" + vptr)
         s.rt(c)
         ptr = s.n("ptr")
         s.req("%s.get_pointer" % seat, "new:" + ptr)
         dd = s.n("dd")
         s.req("%s.get_data_device" % ddm, "new:" + dd, "o:" + seat)
         w = self._window(s, c, "dndw")
-        s.ctl("ptr_move", ("focused", "content"))
-        s.ctl("ptr_press")
+        # X window mapped first (left half: view 0), Wayland window second (right half: view 1)
+        if use_vp:
+            s.req("%s.motion_absolute" % vptr, "u:1", "u:960", "u:400", "u:1280", "u:800")
+            s.req("%s.frame" % vptr)
+            s.req("%s.button" % vptr, "u:2", "u:272", "u:1")
+            s.req("%s.frame" % vptr)
+        else:
+            s.ctl("ptr_move", ("focused", "content"))
+            s.ctl("ptr_press")
         s.rt(c, 2)
-        s.add("sendsize", c, rng.choice([12, 300, 70000]))
+        size = rng.choice([12, 300, 70000])
+        s.add("sendsize", c, size)
         mimes = rng.sample(MIMES, rng.randint(1, 5))
-        src = self._source(s, c, ddm, mimes, rng.choice(DND_ACTIONS))
+        src_actions = rng.choice([1, 2, 4, 3, 7])
+        src = self._source(s, c, ddm, mimes, src_actions)
         s.req("%s.start_drag" % dd, "o:" + src, "o:" + w.surf, "o:null", "u:$ev:%s.button.0" % ptr)
         s.rt(c)
-        # the X window mapped first: it is view 0, the source's window view 1
-        for _ in range(rng.randint(0, 2)):
-            s.ctl("ptr_move", ("view", rng.choice([0, 1]), rng.choice(["content", "center", "title"])))
-        s.ctl("ptr_move", ("view", 0, "content"))
+        if use_vp:
+            s.req("%s.motion_absolute" % vptr, "u:3", "u:200", "u:400", "u:1280", "u:800")
+            s.req("%s.frame" % vptr)
+            if rng.random() < 0.4:
+                s.req("%s.motion_absolute" % vptr, "u:4", "u:240", "u:420", "u:1280", "u:800")
+                s.req("%s.frame" % vptr)
+            s.rt(c)
+        else:
+            for _ in range(rng.randint(0, 2)):
+                s.ctl("ptr_move", ("view", rng.choice([0, 1]), rng.choice(["content", "center", "title"])))
+            s.ctl("ptr_move", ("view", 0, "content"))
+        # x answers XdndEnter/XdndPosition with XdndStatus; second sync lets XWM handle it
         s.x11("sync", x)
-        accept = rng.random() < 0.8
-        if accept:
-            act = rng.choice(["XdndActionCopy", "XdndActionMove", "XdndActionAsk"])
-            s.x11("msg", x, xw, "XdndStatus", "w:" + xw, 1, 0, 0, "a:" + act)
-            s.x11("sync", x)
-        # dropped on the X window, or back on the source's own window
-        s.ctl("ptr_move", ("view", 0 if rng.random() < 0.85 else 1, "center"))
-        s.ctl("ptr_release")
         s.x11("sync", x)
-        s.rt(c)
-        if accept:
-            s.x11("convsel", xw, "XdndSelection", rng.choice(["UTF8_STRING", "TARGETS", "text/html"]),
-                  prop)
+        if plan == "kill_drag":
+            # target window destroyed or X client dies mid-drag (drag_focus_destroy)
+            r = rng.random()
+            if r < 0.5:
+                s.x11("destroy", xw)
+                s.x11("sync", x)
+            elif r < 0.8 or not (self.xfer and self.kill):
+                s.x11("disconnect", x)
+            else:
+                s.x11("killclient", x, xw)
+            s.rt(c)
+        elif plan == "cancel" and accept == 1:
+            s.req("%s.destroy" % src)
+            s.rt(c)
+        if use_vp:
+            s.req("%s.button" % vptr, "u:5", "u:272", "u:0")
+            s.req("%s.frame" % vptr)
+            s.rt(c)
+        else:
+            s.ctl("ptr_release")
+        if plan != "kill_drag":
+            # x reads XdndDrop, calls ConvertSelection; c writes data; x reads SelectionNotify + sends XdndFinished
             s.x11("sync", x)
             s.rt(c)
-            s.x11("sync", x)
-            s.x11("getprop", xw, prop)
-            if rng.random() < 0.8:
-                s.x11("msg", x, xw, "XdndFinished", "w:" + xw, 1, "a:XdndActionCopy")
-            elif rng.random() < 0.5:
-                s.x11("destroy", xw)      # the target goes away before finishing
-            s.x11("sync", x)
+            if plan == "kill_drop":
+                r = rng.random()
+                if r < 0.5:
+                    s.x11("destroy", xw)
+                    s.x11("sync", x)
+                elif r < 0.8 or not (self.xfer and self.kill):
+                    s.x11("disconnect", x)
+                else:
+                    s.x11("killclient", x, xw)
+            else:
+                rounds = 4 if size >= 65536 else 2
+                for _ in range(rounds):
+                    s.x11("sync", x)
+                    s.rt(c)
+        if use_vp:
+            s.req("%s.destroy" % vptr)
         s.rt(c)
 
     # -- data transfers across Xwayland (xfer) --------------------------------

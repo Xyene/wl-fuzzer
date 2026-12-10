@@ -27,9 +27,9 @@ from targets.sway import protocmds  # noqa: E402
 
 PINNED = {
     "ctlgen": "079ea630dce199b6",
-    "m_proto": "8532b63f165556b1",
-    "mut:c3": "83aa311d3c4887ac",
-    "mut:plain": "424d40d92fba9153",
+    "m_proto": "5696aa0be1404dde",
+    "mut:c3": "48436128ca2966e1",
+    "mut:plain": "742f111453635e30",
     "proto:dnd": "38421cc27f08e037",
     "proto:fixes": "4692309fac5c043f",
     "proto:kinds": "b5fa23dec22e4ff8",
@@ -42,8 +42,8 @@ PINNED = {
     "proto:wlr_out": "b63efc07ac39b3f1",
     "proto:wlr_seat": "f70f5039564cc749",
     "proto:wlsel": "a60f9db9802be8b6",
-    "proto:xdnd": "4139b181d9687ec0",
-    "proto:xsel": "2dfd223843f9c972",
+    "proto:xdnd": "d478dac5af1340e6",
+    "proto:xsel": "9aa58cb1e352e507",
 }
 
 T = targets.load("sway")
