@@ -161,15 +161,19 @@ def run_client(argv, env, timeout, on_checkpoint, keep_stderr=False):
     return (None if timed_out else proc.returncode), b"".join(err)
 
 
-def violations(inst, phase, checks=None, recheck=RECHECK_S):
+def violations(inst, phase, checks=None, recheck=RECHECK_S, ignore=None):
     """Violations of the instance's state checks (`checks`: the target's
     names, None for its default set) that persist over `recheck` seconds;
-    [] when the instance has no checks."""
+    [] when the instance has no checks. Violations already in `ignore`
+    don't trigger the recheck sleep on their own: if every violation seen
+    on the first check is in `ignore`, return them immediately."""
     fn = getattr(inst, "state_check", None)
     if fn is None:
         return []
     v = fn(phase, checks)
     if not v:
         return []
+    if ignore and not (set(v) - set(ignore)):
+        return sorted(v)
     time.sleep(recheck)
     return sorted(set(v) & set(fn(phase, checks)))

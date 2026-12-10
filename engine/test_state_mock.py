@@ -148,5 +148,39 @@ check("off_no_state", not state, list(state))
 check("off_no_exit", not [r for _d, r in crashes.values() if r.get("kind") == "exit"])
 shutil.rmtree(tmp, ignore_errors=True)
 
+# checkpoint.violations skips the recheck sleep when every violation is
+# already in `ignore`, and still sleeps when a new violation appears
+sys.path.insert(0, os.path.dirname(HERE))
+import time
+from harness import checkpoint as _cp
+
+
+class _StubInst:
+    def __init__(self, seq):
+        self.seq = list(seq)
+        self.calls = 0
+
+    def state_check(self, phase, checks=None):
+        self.calls += 1
+        return self.seq[min(self.calls - 1, len(self.seq) - 1)]
+
+
+st_known = _StubInst([["ipc:invalid_json(percent)"]])
+t0 = time.monotonic()
+v_known = _cp.violations(st_known, "post", recheck=0.25, ignore={"ipc:invalid_json(percent)"})
+dt_known = time.monotonic() - t0
+check("violations_ignore_skips_recheck",
+      v_known == ["ipc:invalid_json(percent)"] and st_known.calls == 1 and dt_known < 0.1,
+      (v_known, st_known.calls, dt_known))
+
+st_new = _StubInst([["ipc:invalid_json(percent)", "tree:empty_split"],
+                    ["ipc:invalid_json(percent)", "tree:empty_split"]])
+t0 = time.monotonic()
+v_new = _cp.violations(st_new, "post", recheck=0.05, ignore={"ipc:invalid_json(percent)"})
+dt_new = time.monotonic() - t0
+check("violations_new_runs_recheck",
+      v_new == ["ipc:invalid_json(percent)", "tree:empty_split"] and st_new.calls == 2 and dt_new >= 0.04,
+      (v_new, st_new.calls, dt_new))
+
 print("\nFAILS:", FAIL)
 sys.exit(1 if FAIL else 0)

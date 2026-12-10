@@ -1204,7 +1204,7 @@ class Worker:
         """The program's windows are still up: check the state, without
         crediting the IPC requests' coverage to the program."""
         snap = self.bk.cov_read() if self.coverage else None
-        v = self.bk.state_check("checkpoint", self.state_checks)
+        v = self.bk.state_check("checkpoint", self.state_checks, ignore=self._state_prev)
         cmd = self.bk.checkpoint_cmd()
         if v:
             self._cp_viol = v
@@ -1417,7 +1417,7 @@ class Worker:
         """State violations after the case (clients gone) and at its
         checkpoint, less those already there after the previous case:
         a state left by an earlier case is not this one's finding."""
-        post = self.bk.state_check("post", self.state_checks)
+        post = self.bk.state_check("post", self.state_checks, ignore=self._state_prev)
         post_state = self.bk.last_state() if post else None
         prev, self._state_prev = self._state_prev, set(post)
         new = [(v, cp_state) for v in cp_viol if v not in prev] + \

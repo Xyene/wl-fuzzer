@@ -309,7 +309,7 @@ class MockBackend:
     def status(self): return self.inst.status()
     def needs_restart(self): return False
     def ubsan_scan(self, final=None): return self.inst.ubsan_scan(final)
-    def state_check(self, phase, checks=None): return self.inst.state_check(phase, checks)
+    def state_check(self, phase, checks=None, ignore=None): return self.inst.state_check(phase, checks)
     def checkpoint_cmd(self): return ""
     def client_state_check(self, results, checks=None): return []
     def last_state(self): return {"mock": sorted(self.inst._state["post"])}
@@ -386,11 +386,11 @@ class InstanceBackend:
         Xwayland did not come back after a program killed it."""
         return bool(getattr(self.inst, "needs_restart", False))
 
-    def state_check(self, phase, checks=None):
+    def state_check(self, phase, checks=None, ignore=None):
         """Persisting state violations (harness/checkpoint.py), [] if the
         target has no state checks."""
         try:
-            return checkpoint.violations(self.inst, phase, checks)
+            return checkpoint.violations(self.inst, phase, checks, ignore=ignore)
         except Exception:
             return []
 
