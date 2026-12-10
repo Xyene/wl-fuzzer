@@ -719,6 +719,7 @@ class Worker:
         self._state_prev = set()       # post-program violations of the last case
         self._cp_viol = []             # checkpoint violations of the last exec
         self._cp_state = None          # the state they were seen in
+        self._cp_enum = {}             # invalid-enum details of the last exec
         self._fuzz_boot = False        # the instance is a fuzzing one (not a re-run)
         self._boots = 0
         # --state-feedback: off, observe (count states only) or keep (also
