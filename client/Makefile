@@ -30,7 +30,7 @@ X11_CFLAGS = -DWLFZ_X11 $(shell pkg-config --cflags xcb xcb-shape xcb-xfixes)
 LIBS += $(shell pkg-config --libs xcb xcb-shape xcb-xfixes)
 endif
 GEN = build/gen
-SRCS = src/main.c src/parse.c src/run.c src/json.c src/x11.c $(TARGET_SRCS)
+SRCS = src/main.c src/parse.c src/run.c src/json.c src/pixel.c src/x11.c $(TARGET_SRCS)
 HDRS = src/wlfz.h src/wlfz_meta.h src/target.h src/x11.h
 GEN_ARGS = $(foreach x,$(XML) $(TARGET_XML) ../protocols,--xml $(x)) \
 	$(if $(TARGET_GLOBALS),--globals $(TARGET_GLOBALS),)

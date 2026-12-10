@@ -1,0 +1,24 @@
+# wlfz v1
+# Show a colour per quadrant on a whole output, and read it back.
+ctl "output HEADLESS-1 mode 640x480"
+ctl "output HEADLESS-1 scale 1"
+connect c0
+bind c0 comp wl_compositor 4
+bind c0 shm wl_shm 1
+bind c0 wm xdg_wm_base 2
+req comp.create_surface new:surf
+req wm.get_xdg_surface new:xs o:surf
+req xs.get_toplevel new:top
+req top.set_fullscreen o:null
+req surf.commit
+roundtrip c0
+req xs.ack_configure u:$ev:xs.configure.0
+req shm.create_pool new:pool h:shm:quad:640x480 i:1228800
+req pool.create_buffer new:buf i:0 i:640 i:480 i:2560 u:0
+req surf.attach o:buf i:0 i:0
+req surf.commit
+wait 100
+roundtrip c0
+req xs.ack_configure u:$ev:xs.configure.0
+req surf.commit
+pixel 0 0,0 ff0000 -1,0 00ff00 0,-1 0000ff -1,-1 ffff00

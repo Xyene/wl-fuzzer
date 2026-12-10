@@ -244,6 +244,9 @@ struct ctx {
 	bool lock_armed[MAX_CLIENTS];
 	bool lock_abandoned, lock_off;
 	struct jbuf lockleak;
+	struct jbuf pixelj;     /* pixel: the mismatches */
+	int npixel_fail;
+	bool pixel_bad;         /* a mismatch, or no capture */
 	int nlockleak;
 	/* keyboard-focus delivery check (KEY_F20 = evdev 190 sent at checkpoint) */
 #define FOCUS_PROBE_KEY 190u
@@ -3188,6 +3191,57 @@ static int op_mark(struct ctx *x, const struct op *op)
 	return rc;
 }
 
+/* pixel: sync every client, then compare points of an output capture. Tries
+ * again for PIXEL_SETTLE_MS, as a commit takes a few frames to show. */
+static int op_pixel(struct ctx *x, const struct op *op)
+{
+	for (int ci = 0; ci < MAX_CLIENTS; ci++) {
+		if (!x->c[ci].connected || x->c[ci].dead)
+			continue;
+		int r = do_sync(x, ci, ROUNDTRIP_TIMEOUT_MS);
+		client_check(x, ci);
+		if (r == -2)
+			return 2;
+	}
+	int64_t end = now_ms() + PIXEL_SETTLE_MS;
+	int bad;
+	for (;;) {
+		const char *why = pixel_grab(op->k, op->px, op->npx, x->deadline);
+		if (why) {
+			printf("wlfz-pixel FAIL, no capture: %s\n", why);
+			fflush(stdout);
+			x->pixel_bad = true;
+			add_skip(x, why);
+			return 1;
+		}
+		bad = 0;
+		for (int i = 0; i < op->npx; i++)
+			bad += !op->px[i].in_range || op->px[i].got != op->px[i].want;
+		if (!bad || now_ms() >= end || past_deadline(x))
+			break;
+		struct timespec ts = {0, 20000000};
+		nanosleep(&ts, NULL);
+	}
+	for (int i = 0; i < op->npx; i++) {
+		const struct pixel_point *p = &op->px[i];
+		char got[16] = "outside";
+		if (p->in_range)
+			snprintf(got, sizeof got, "%06x", p->got);
+		bool ok = p->in_range && p->got == p->want;
+		if (ok) {
+			printf("wlfz-pixel %d,%d %s ok\n", p->x, p->y, got);
+			continue;
+		}
+		printf("wlfz-pixel %d,%d %s FAIL, expected %06x\n", p->x, p->y, got, p->want);
+		x->pixel_bad = true;
+		jb_fmt(&x->pixelj, "%s{\"op_index\": %d, \"x\": %d, \"y\": %d, "
+		       "\"want\": \"%06x\", \"got\": \"%s\"}", x->npixel_fail++ ? ", " : "",
+		       x->cur_op, p->x, p->y, p->want, got);
+	}
+	fflush(stdout);
+	return 0;
+}
+
 /* xfercheck, at the end of the program, before X11 hangs up: let every
  * reader drain while the owners answer, then
  *   short: a reader got EOF before all of an owner's text, while that
@@ -3354,7 +3408,7 @@ static void xfer_json(struct ctx *x, struct jbuf *b)
 
 static const char *op_names[] = {
 	"connect", "disconnect", "bind", "req", "rawreq", "raw", "roundtrip", "dispatch", "ctl", "wait",
-	"x11", "name", "sendsize", "drain", "xfercheck", "mark",
+	"x11", "name", "sendsize", "drain", "xfercheck", "mark", "pixel",
 };
 
 /* ---- program driver ---- */
@@ -3561,6 +3615,8 @@ static void write_result(struct ctx *x, const struct program *p, FILE *out)
 			jb_fmt(&b, "%s\"c%d\"", first ? "" : ", ", i);
 			first = false;
 		}
+	jb_raw(&b, "], \"pixel_fail\": [");
+	jb_raw(&b, x->pixelj.s ? x->pixelj.s : "");
 	jb_raw(&b, "], \"target\": ");
 	jb_cstr(&b, target_name);
 	if (x->data_sent || x->data_received)
@@ -3719,6 +3775,7 @@ static struct ctx *ctx_create(const struct program *p, const struct run_opts *ro
 	jb_init(&x->cdead);
 	jb_init(&x->ctlfail);
 	jb_init(&x->lockleak);
+	jb_init(&x->pixelj);
 	target_program_begin();
 	x11_program_begin();
 	for (int i = 0; i < p->nops; i++)
@@ -3789,6 +3846,7 @@ static bool exec_op(struct ctx *x, const struct op *op, int idx)
 		r = 0;
 		break;
 	case OP_MARK: r = op_mark(x, op); break;
+	case OP_PIXEL: r = op_pixel(x, op); break;
 	}
 	if (r != 1 && !x->connect_failed)
 		x->ops_executed++;
@@ -3948,7 +4006,8 @@ static int ctx_finish(struct ctx *x, const struct program *p, const struct run_o
 	write_result(x, p, ro->result);
 
 	int rc = x->timed_out && !x->responsive ? EXIT_TIMEOUT :
-		 x->connect_failed ? EXIT_CONNECT : EXIT_OK;
+		 x->connect_failed ? EXIT_CONNECT :
+		 x->pixel_bad ? EXIT_PIXEL : EXIT_OK;
 	for (int i = 0; i < x->nobjs; i++)
 		free_obj(x->objs[i]);
 	free(x->objs);
@@ -3964,6 +4023,7 @@ static int ctx_finish(struct ctx *x, const struct program *p, const struct run_o
 	jb_free(&x->cdead);
 	jb_free(&x->ctlfail);
 	jb_free(&x->lockleak);
+	jb_free(&x->pixelj);
 	jb_free(&x->kbdj);
 	jb_free(&x->kmap_stale);
 	for (int ci = 0; ci < MAX_CLIENTS; ci++)

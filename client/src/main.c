@@ -112,9 +112,11 @@ int main(int argc, char **argv)
 				rc = r;
 				break;
 			}
+			if (r == EXIT_PIXEL)
+				rc = r;
 		}
 	}
-	if (rc == EXIT_OK && parse_failed)
+	if ((rc == EXIT_OK || rc == EXIT_PIXEL) && parse_failed)
 		rc = EXIT_PARSE;
 	if (o.result && fclose(o.result) != 0 && rc == EXIT_OK)
 		rc = EXIT_INTERNAL;

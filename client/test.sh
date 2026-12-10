@@ -84,6 +84,23 @@ if [ -r /dev/udmabuf ] && [ -w /dev/udmabuf ]; then
 	step $([ $rc = 0 ] && grep -q '"skipped": \[\]' $OUT/uok.jsonl && ! grep -q "ERROR: AddressSanitizer\|runtime error:\|LeakSanitizer" $OUT/uok.err && echo 0 || echo 1) "h:udmabuf fd creation (exit $rc)"
 fi
 
+# 3c3. pixel: a mismatch and an output that doesn't exist -> exit 1, bad specs -> exit 2
+if [ "$T" = sway ]; then
+	sed 's/^pixel .*/pixel 0 0,0 123456 99999999,0 0/' ../targets/sway/examples/pixel.wlfz > $OUT/pxbad.wlfz
+	$BIN --result $OUT/pxbad.jsonl $OUT/pxbad.wlfz >/dev/null 2>&1; rc=$?
+	step $([ $rc = 2 ] && echo 0 || echo 1) "bad pixel position -> exit 2 (got $rc)"
+	sed 's/^pixel .*/pixel 0 0,0 123456 16000,0 000000/' ../targets/sway/examples/pixel.wlfz > $OUT/pxmis.wlfz
+	$BIN --result $OUT/pxmis.jsonl $OUT/pxmis.wlfz > $OUT/pxmis.out 2>$OUT/pxmis.err; rc=$?
+	step $([ $rc = 1 ] && grep -q '^wlfz-pixel 0,0 ff0000 FAIL, expected 123456$' $OUT/pxmis.out \
+		&& grep -q '^wlfz-pixel 16000,0 outside FAIL' $OUT/pxmis.out \
+		&& grep -q '"want": "123456", "got": "ff0000"' $OUT/pxmis.jsonl \
+		&& ! grep -q "ERROR: AddressSanitizer\|runtime error:\|LeakSanitizer" $OUT/pxmis.err && echo 0 || echo 1) "pixel mismatch -> exit 1 (got $rc)"
+	printf 'connect c0\npixel 63 0,0 000000\n' > $OUT/pxout.wlfz
+	$BIN --result $OUT/pxout.jsonl $OUT/pxout.wlfz >/dev/null 2>$OUT/pxout.err; rc=$?
+	step $([ $rc = 1 ] && grep -q 'skip:pixel_no_output' $OUT/pxout.jsonl \
+		&& ! grep -q "ERROR: AddressSanitizer\|runtime error:\|LeakSanitizer" $OUT/pxout.err && echo 0 || echo 1) "pixel without the output -> exit 1 (got $rc)"
+fi
+
 # 3d. interactive mode (--interactive) and mark op
 cat > $OUT/inter.wlfz <<'EOF'
 connect c0

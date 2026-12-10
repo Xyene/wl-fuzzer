@@ -26,6 +26,7 @@ One operation per line. `#` starts a comment.
 | `roundtrip c0` | sync: wait until the compositor has processed everything sent so far |
 | `dispatch c0` | read and dispatch pending events |
 | `wait 20` | sleep 20 ms |
+| `pixel 0 10,20 ff0000 -1,-1 000000` | capture output 0 and check the colour of points on it (negative: from the right or bottom edge); a mismatch makes `wlfz-client` exit 1 |
 | `disconnect c0` | close the connection |
 | `connect c1 sec` | connect as a sandboxed client, through the last `h:listen_sock` given to a security context |
 | `name off o:$ev:dd.enter.4` | name the object in an event arg (here a drag's `wl_data_offer`) |
@@ -42,6 +43,7 @@ Arguments are typed by a prefix:
 | `o:name`, `o:null` | a previously created object, or null |
 | `new:name` | create a new object and name it |
 | `h:shm:SIZE:...` | a file descriptor, here a shared memory file of SIZE bytes |
+| `h:shm:solid:WxH:RRGGBB`, `h:shm:quad:WxH`, `h:shm:checker:WxH` | shared memory holding a picture: one colour, a colour per quadrant, a checkerboard |
 | `$ev:obj.event.N` | the N-th argument of the last `event` received on `obj` |
 | `$ev!:obj.event.N` | like `$ev`, but each received value can be used only once |
 | `$serial` | the last serial sent by the compositor |
