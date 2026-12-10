@@ -118,7 +118,12 @@ def option_key(line):
         name, b = mode_binding(line)
         return ("mode", name) + split_binding(b)[0]
     if t[0] == "bar":
-        return tuple(t[:4]) if t[2] in ("colors", "bindsym", "bindcode") else tuple(t[:3])
+        if t[1] == "id":
+            return ("bar", "id")
+        if t[2] in ("colors", "bindsym", "bindcode", "tray_bindsym", "tray_bindcode",
+                    "output", "tray_output"):
+            return tuple(t[:4])
+        return tuple(t[:3])
     if t[0] in BIND:
         return split_binding(line)[0]
     if t[0] in ("for_window", "assign", "no_focus"):
