@@ -73,7 +73,20 @@ struct obj {
 	struct obj *deps[MAX_OBJ_DEPS];
 	int ndeps;
 	struct evrec **evs;     /* meta->nev pointers, lazily */
+	uint32_t gname;         /* bound objects: the registry name of the global */
+	/* wl_keyboard: the surface of the last enter without a leave, and
+	 * KB_* flags */
+	struct obj *kfocus;
+	unsigned kb;
 };
+
+/* wl_keyboard flags: a keymap came; a sync after the keyboard was made
+ * returned (done); a keymap came before that sync's done (ok: the seat
+ * had a keyboard when the server made it, so it got the enter of a
+ * focused client then, wlr seat_client_create_keyboard) */
+#define KB_KEYMAP 1u
+#define KB_DONE 2u
+#define KB_OK 4u
 
 #define MAX_ENUM_PEND 64
 #define MAX_ENUM_ACCEPTED 64
@@ -221,13 +234,22 @@ struct ctx {
 	unsigned focus_hit_mask;
 	char *client_app_ids[MAX_CLIENTS][MAX_CLIENT_APPIDS];
 	int n_client_app_ids[MAX_CLIENTS];
-	/* frame-callback liveness check */
-#define MAX_FRAME_SURFS 32
+	/* surfaces, for the frame-callback liveness check and the keyboard
+	 * focus report (kbd) */
+#define MAX_FRAME_SURFS 64
 	struct {
 		struct obj *surf;
 		struct obj *xs;
 		struct obj *tl;
 		char *app_id;
+		/* kbd: role ('t'oplevel, 'p'opup, 's'ubsurface, 'l'ayer,
+		 * loc'k'), the popup's parent xdg_surface or the subsurface's
+		 * parent wl_surface, and the toplevel's last app_id and title
+		 * as sent (also when empty) */
+		char role;
+		struct obj *parent;
+		char *k_app_id;
+		char *k_title;
 		bool pend_damage;
 		bool pend_attach;
 		bool pend_buf;
@@ -242,6 +264,15 @@ struct ctx {
 		int64_t since_ctl_ms;
 	} fsurfs[MAX_FRAME_SURFS];
 	int nfsurfs;
+	bool fsurfs_full;       /* a surface was made with the table full */
+	/* keyboard focus report (checkpoint command 'k'): wl_keyboard
+	 * enter/leave events so far; an xdg_popup.grab was sent (a popup
+	 * grab drops enters, wlr xdg_keyboard_grab_enter, and nothing
+	 * resends them when it ends) */
+	uint64_t kbd_events;
+	bool kbd_grab;
+	bool kbd_stable;
+	struct jbuf kbdj;       /* the report, made at the checkpoint */
 	bool frame_bad_buf;
 	int64_t last_ctl_ms;
 	/* invalid-enum conformance oracle: requests with invalid enum/bitfield
@@ -662,6 +693,19 @@ static int dispatcher(const void *data, void *target, uint32_t opcode,
 	    !strcmp(o->meta->name, "wl_keyboard") && !strcmp(msg->name, "key") &&
 	    args[2].u == FOCUS_PROBE_KEY && args[3].u == 1)
 		x->focus_hit_mask |= (1u << ci);
+	if (o && o->meta && !strcmp(o->meta->name, "wl_keyboard")) {
+		if (!strcmp(msg->name, "keymap")) {
+			o->kb |= KB_KEYMAP;
+		} else if (!strcmp(msg->name, "enter") || !strcmp(msg->name, "leave")) {
+			struct obj *s = args[1].o ?
+				wl_proxy_get_user_data((struct wl_proxy *)args[1].o) : NULL;
+			if (msg->name[0] == 'e')
+				o->kfocus = s;
+			else if (!s || s == o->kfocus)
+				o->kfocus = NULL;
+			x->kbd_events++;
+		}
+	}
 	if (o && o->meta && !strcmp(o->meta->name, "wl_callback") && !strcmp(msg->name, "done")) {
 		for (int k = 0; k < x->nfsurfs; k++)
 			if (x->fsurfs[k].last_cb == o)
@@ -1112,6 +1156,21 @@ static int sync_dispatcher(const void *data, void *target, uint32_t opcode,
 	return 0;
 }
 
+/* a sync on ci returned: every keyboard ci made before it has had its
+ * keymap by now if the seat had a keyboard when the server made it */
+static void kbd_commit(struct ctx *x, int ci)
+{
+	for (int i = 0; i < x->nobjs; i++) {
+		struct obj *o = x->objs[i];
+		if (o->client != ci || o->gen != x->c[ci].gen || (o->kb & KB_DONE) ||
+		    !o->meta || strcmp(o->meta->name, "wl_keyboard"))
+			continue;
+		o->kb |= KB_DONE;
+		if (o->kb & KB_KEYMAP)
+			o->kb |= KB_OK;
+	}
+}
+
 /* 0 done, 1 roundtrip timeout, -1 client died, -2 program deadline */
 static int do_sync(struct ctx *x, int ci, int timeout_ms)
 {
@@ -1162,10 +1221,12 @@ static int do_sync(struct ctx *x, int ci, int timeout_ms)
 		x->timed_out = true;
 	if (rc == 0 && lock && x->lock_obj == lock)
 		x->lock_armed[ci] = true;
-	if (rc == 0 && !c->dead && !wl_display_get_error(c->d))
+	if (rc == 0 && !c->dead && !wl_display_get_error(c->d)) {
 		enum_commit_pending(x, ci);
-	else if (rc == -1)
+		kbd_commit(x, ci);
+	} else if (rc == -1) {
 		c->n_enum_pend = 0;
+	}
 	return rc;
 }
 
@@ -1806,6 +1867,7 @@ static int op_bind(struct ctx *x, const struct op *op)
 		return 0;
 	}
 	struct obj *no = new_obj(x, ci, m, wl_proxy_get_id(np), ver, np);
+	no->gname = g->name;
 	wl_proxy_add_dispatcher(np, dispatcher, x, no);
 	name_obj(x, no, op->name, true);
 	trace("    bound %s v%u as %s#%u\n", m->name, ver, op->name, no->id);
@@ -2120,6 +2182,19 @@ static int op_req(struct ctx *x, const struct op *op)
 				x->fsurfs[k].app_id = strdup(wa[0].s);
 			}
 	}
+	if (!strcmp(o->meta->name, "xdg_toplevel") && op->nargs >= 1 && wa[0].s &&
+	    (!strcmp(op->reqname, "set_app_id") || !strcmp(op->reqname, "set_title"))) {
+		for (int k = 0; k < x->nfsurfs; k++) {
+			if (x->fsurfs[k].tl != o)
+				continue;
+			char **f = op->reqname[4] == 'a' ? &x->fsurfs[k].k_app_id :
+				   &x->fsurfs[k].k_title;
+			free(*f);
+			*f = xstrdup(wa[0].s);
+		}
+	}
+	if (!strcmp(o->meta->name, "xdg_popup") && !strcmp(op->reqname, "grab"))
+		x->kbd_grab = true;
 	if (!strcmp(o->meta->name, "wl_shm_pool") && !strcmp(op->reqname, "create_buffer") &&
 	    op->nargs >= 6) {
 		uint32_t fmt = wa[5].u;
@@ -2217,8 +2292,11 @@ static int op_req(struct ctx *x, const struct op *op)
 			wl_proxy_add_dispatcher(np, dispatcher, x, no);
 			name_obj(x, no, newname, true);
 			if (!strcmp(o->meta->name, "wl_compositor") &&
-			    !strcmp(op->reqname, "create_surface") && x->nfsurfs < MAX_FRAME_SURFS) {
-				x->fsurfs[x->nfsurfs++].surf = no;
+			    !strcmp(op->reqname, "create_surface")) {
+				if (x->nfsurfs < MAX_FRAME_SURFS)
+					x->fsurfs[x->nfsurfs++].surf = no;
+				else
+					x->fsurfs_full = true;
 			} else if (!strcmp(o->meta->name, "xdg_wm_base") &&
 				   !strcmp(op->reqname, "get_xdg_surface") && op->nargs >= 2 &&
 				   wa[1].o) {
@@ -2229,8 +2307,39 @@ static int op_req(struct ctx *x, const struct op *op)
 			} else if (!strcmp(o->meta->name, "xdg_surface") &&
 				   !strcmp(op->reqname, "get_toplevel")) {
 				for (int k = 0; k < x->nfsurfs; k++)
-					if (x->fsurfs[k].xs == o)
+					if (x->fsurfs[k].xs == o) {
 						x->fsurfs[k].tl = no;
+						x->fsurfs[k].role = 't';
+					}
+			} else if (!strcmp(o->meta->name, "xdg_surface") &&
+				   !strcmp(op->reqname, "get_popup")) {
+				struct obj *par = op->nargs >= 2 && wa[1].o ?
+					wl_proxy_get_user_data((struct wl_proxy *)wa[1].o) : NULL;
+				for (int k = 0; k < x->nfsurfs; k++)
+					if (x->fsurfs[k].xs == o) {
+						x->fsurfs[k].role = 'p';
+						x->fsurfs[k].parent = par;
+					}
+			} else if ((!strcmp(o->meta->name, "wl_subcompositor") &&
+				    !strcmp(op->reqname, "get_subsurface")) ||
+				   (!strcmp(o->meta->name, "zwlr_layer_shell_v1") &&
+				    !strcmp(op->reqname, "get_layer_surface")) ||
+				   (!strcmp(o->meta->name, "ext_session_lock_v1") &&
+				    !strcmp(op->reqname, "get_lock_surface"))) {
+				/* the surface is the second arg, a subsurface's
+				 * parent the third */
+				struct obj *so = op->nargs >= 2 && wa[1].o ?
+					wl_proxy_get_user_data((struct wl_proxy *)wa[1].o) : NULL;
+				char role = op->reqname[4] == 's' ? 's' :
+					    op->reqname[4] == 'l' && op->reqname[5] == 'a' ? 'l' : 'k';
+				for (int k = 0; so && k < x->nfsurfs; k++) {
+					if (x->fsurfs[k].surf != so)
+						continue;
+					x->fsurfs[k].role = role;
+					if (role == 's' && op->nargs >= 3 && wa[2].o)
+						x->fsurfs[k].parent = wl_proxy_get_user_data(
+							(struct wl_proxy *)wa[2].o);
+				}
 			} else if (!strcmp(o->meta->name, "wl_surface") &&
 				   !strcmp(op->reqname, "frame")) {
 				for (int k = 0; k < x->nfsurfs; k++)
@@ -2974,6 +3083,151 @@ void run_global_init(const struct run_opts *o)
 			o->policy_path ? o->policy_path : "(none)");
 }
 
+static const char *obj_ev_str(const struct obj *o, const char *ev, int arg)
+{
+	if (!o->meta || !o->evs)
+		return NULL;
+	for (int i = 0; i < o->meta->nev; i++)
+		if (!strcmp(o->meta->evs[i].name, ev))
+			return o->evs[i] && o->evs[i]->sv[arg] ? o->evs[i]->s[arg] : NULL;
+	return NULL;
+}
+
+/* a keyboard whose focus the kbd report can trust: live on a live,
+ * untainted connection, made while the seat had a keyboard (KB_OK), of a
+ * wl_seat that has the keyboard capability, whose global is still there
+ * and that is seat0 (if it said its name; *unnamed is set if not) */
+static bool kbd_usable(struct ctx *x, const struct obj *k, bool *unnamed)
+{
+	const struct client *c = &x->c[k->client];
+	if (!k->alive || k->inert || !(k->kb & KB_OK) || k->gen != c->gen ||
+	    !c->connected || c->dead || c->tainted)
+		return false;
+	const struct obj *seat = NULL;
+	for (int i = 0; i < k->ndeps; i++)
+		if (k->deps[i] && k->deps[i]->meta && !strcmp(k->deps[i]->meta->name, "wl_seat"))
+			seat = k->deps[i];
+	if (!seat || !seat->alive || seat->inert || !seat->have_seat_caps ||
+	    !(seat->seat_caps & 2u))
+		return false;
+	for (int i = 0; i < c->nglobals; i++)
+		if (c->globals[i].name == seat->gname && c->globals[i].removed)
+			return false;
+	const char *nm = obj_ev_str(seat, "name", 0);
+	if (!nm && unnamed)
+		*unnamed = true;
+	return !nm || !strcmp(nm, "seat0");
+}
+
+static int fsurf_find(struct ctx *x, const struct obj *s, bool by_xs)
+{
+	for (int k = 0; s && k < x->nfsurfs; k++)
+		if ((by_xs ? x->fsurfs[k].xs : x->fsurfs[k].surf) == s)
+			return k;
+	return -1;
+}
+
+/* the surface a popup or subsurface (chain) is on, or -1 */
+static int fsurf_root(struct ctx *x, int k)
+{
+	for (int depth = 0; k >= 0 && depth < 16; depth++) {
+		char r = x->fsurfs[k].role;
+		if (r == 'p')
+			k = fsurf_find(x, x->fsurfs[k].parent, true);
+		else if (r == 's')
+			k = fsurf_find(x, x->fsurfs[k].parent, false);
+		else
+			return k;
+	}
+	return -1;
+}
+
+static void kbd_surf_json(struct ctx *x, struct jbuf *b, int ci, int k, const char *role)
+{
+	jb_fmt(b, "{\"client\": \"c%d\", \"role\": \"%s\"", ci, role);
+	if (k >= 0 && role[0] == 't') {
+		jb_raw(b, ", \"app_id\": ");
+		jb_cstr(b, x->fsurfs[k].k_app_id);
+		jb_raw(b, ", \"title\": ");
+		jb_cstr(b, x->fsurfs[k].k_title);
+	}
+	jb_raw(b, "}");
+}
+
+/* the kbd report: which surfaces (as their toplevel) the usable keyboards
+ * of each connection hold, and every live toplevel's app_id and title;
+ * unnamed: a usable keyboard's wl_seat sent no name (v1), so with several
+ * seats it may be another seat's */
+static void kbd_json(struct ctx *x, struct jbuf *b)
+{
+	unsigned mask = 0;
+	bool unnamed = false;
+	for (int i = 0; i < x->nobjs; i++) {
+		struct obj *o = x->objs[i];
+		if (o->meta && !strcmp(o->meta->name, "wl_keyboard") && kbd_usable(x, o, &unnamed))
+			mask |= 1u << o->client;
+	}
+	jb_fmt(b, ", \"kbd\": {\"pid\": %d, \"stable\": %s, \"grab\": %s, \"full\": %s, "
+	       "\"unnamed\": %s, \"clients\": [", (int)getpid(),
+	       x->kbd_stable ? "true" : "false", x->kbd_grab ? "true" : "false",
+	       x->fsurfs_full ? "true" : "false", unnamed ? "true" : "false");
+	bool first = true;
+	for (int ci = 0; ci < MAX_CLIENTS; ci++)
+		if (mask & (1u << ci)) {
+			jb_fmt(b, "%s\"c%d\"", first ? "" : ", ", ci);
+			first = false;
+		}
+	jb_raw(b, "], \"held\": [");
+	/* one entry per connection and held surface (or role, when it is
+	 * not one we know) */
+	struct { int ci; int k; const char *role; } seen[16];
+	int nseen = 0;
+	first = true;
+	for (int i = 0; i < x->nobjs; i++) {
+		struct obj *o = x->objs[i];
+		if (!o->meta || strcmp(o->meta->name, "wl_keyboard") || !kbd_usable(x, o, NULL) ||
+		    !o->kfocus || !o->kfocus->alive)
+			continue;
+		int k = fsurf_root(x, fsurf_find(x, o->kfocus, false));
+		const char *role = "unknown";
+		if (k >= 0) {
+			struct obj *tl = x->fsurfs[k].tl;
+			char r = x->fsurfs[k].role;
+			role = r == 't' && tl && tl->alive ? "toplevel" : r == 'l' ? "layer" :
+			       r == 'k' ? "lock" : "other";
+		}
+		bool dup = false;
+		for (int j = 0; j < nseen; j++)
+			if (seen[j].ci == o->client && seen[j].k == k && !strcmp(seen[j].role, role))
+				dup = true;
+		if (dup || nseen == (int)(sizeof seen / sizeof seen[0]))
+			continue;
+		seen[nseen].ci = o->client;
+		seen[nseen].k = k;
+		seen[nseen++].role = role;
+		if (!first)
+			jb_raw(b, ", ");
+		first = false;
+		kbd_surf_json(x, b, o->client, k, role);
+	}
+	jb_raw(b, "], \"toplevels\": [");
+	first = true;
+	for (int k = 0; k < x->nfsurfs; k++) {
+		struct obj *so = x->fsurfs[k].surf, *tl = x->fsurfs[k].tl;
+		/* a tainted connection's toplevels may have changed by raw
+		 * requests: left out, so their views match nothing */
+		if (x->fsurfs[k].role != 't' || !so || !so->alive || !tl || !tl->alive ||
+		    tl->gen != x->c[tl->client].gen || !x->c[tl->client].connected ||
+		    x->c[tl->client].dead || x->c[tl->client].tainted)
+			continue;
+		if (!first)
+			jb_raw(b, ", ");
+		first = false;
+		kbd_surf_json(x, b, tl->client, k, "toplevel");
+	}
+	jb_raw(b, "]}");
+}
+
 static void write_result(struct ctx *x, const struct program *p, FILE *out)
 {
 	struct jbuf b;
@@ -3010,6 +3264,8 @@ static void write_result(struct ctx *x, const struct program *p, FILE *out)
 	if (x->data_sent || x->data_received)
 		jb_fmt(&b, ", \"data\": {\"sent\": %llu, \"received\": %llu}",
 		       (unsigned long long)x->data_sent, (unsigned long long)x->data_received);
+	if (x->kbdj.s)
+		jb_raw(&b, x->kbdj.s);
 	if (x->o->checkpoint) {
 		bool has_aids = false;
 		for (int ci = 0; ci < MAX_CLIENTS; ci++)
@@ -3247,6 +3503,29 @@ int run_program(const struct program *p, const struct run_opts *ro)
 	if (ro->checkpoint && !x->timed_out && !x->connect_failed) {
 		char cp_cmd[32] = "";
 		checkpoint_wait(cp_cmd, sizeof cp_cmd);
+		if (strchr(cp_cmd, 'k')) {
+			/* the caller has read the compositor's focus: sync, and
+			 * report which surfaces the keyboards hold. Unstable if
+			 * an enter or leave came after the last sync (the
+			 * compositor moved the focus around the caller's read) */
+			uint64_t kev = x->kbd_events;
+			int64_t saved_dl = x->deadline;
+			int64_t end = now_ms() + 250;
+			bool synced = true;
+			if (end > x->deadline)
+				x->deadline = end;
+			for (int ci = 0; ci < MAX_CLIENTS; ci++) {
+				if (!x->c[ci].connected || x->c[ci].dead)
+					continue;
+				if (do_sync(x, ci, 200) != 0)
+					synced = false;
+				client_check(x, ci);
+			}
+			x->deadline = saved_dl;
+			x->kbd_stable = synced && x->kbd_events == kev;
+			jb_init(&x->kbdj);
+			kbd_json(x, &x->kbdj);
+		}
 		if (strchr(cp_cmd, 'p')) {
 			x->focus_probing = true;
 			int64_t saved_dl = x->deadline;
@@ -3357,11 +3636,15 @@ int run_program(const struct program *p, const struct run_opts *ro)
 	jb_free(&x->cdead);
 	jb_free(&x->ctlfail);
 	jb_free(&x->lockleak);
+	jb_free(&x->kbdj);
 	for (int ci = 0; ci < MAX_CLIENTS; ci++)
 		for (int k = 0; k < x->n_client_app_ids[ci]; k++)
 			free(x->client_app_ids[ci][k]);
-	for (int k = 0; k < x->nfsurfs; k++)
+	for (int k = 0; k < x->nfsurfs; k++) {
 		free(x->fsurfs[k].app_id);
+		free(x->fsurfs[k].k_app_id);
+		free(x->fsurfs[k].k_title);
+	}
 	free(x);
 	return rc;
 }
