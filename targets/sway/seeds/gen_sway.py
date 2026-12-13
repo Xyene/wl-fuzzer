@@ -977,6 +977,33 @@ p.disconnect("c0")
 p.ctl("synth touch tap @ws:center")
 p.ctl("synth reset")
 
+# The keyboard-focus check (statecheck kbd_focus_mismatch) compares, at the
+# checkpoint, sway's focused view with the surface the client's keyboard
+# holds: this seed keeps its keyboard until then, so it ends without
+# `synth reset`.
+p = V("synth_kbd_fullscreen_move_current", "keyboard focus: with two outputs, a fullscreen window on "
+      "the other output is moved by criteria to the focused workspace (move to workspace current) "
+      "and becomes sway's focus; it must get wl_keyboard.enter",
+      expect=["wl_keyboard.enter"], persistent="a synth keyboard stays (read at the checkpoint); "
+      "outputs made with create_output accumulate")
+p.connect("c0")
+p.ctl("synth add kbd")
+p.rt("c0")
+p.seat_devs("c0", ptr=False)
+p.rt("c0")
+p.ctl("create_output")
+p.ctl("focus output right")
+p.toplevel("c0", "f")
+p.ctl("[app_id=wlfz.f] fullscreen enable")
+p.rt("c0")
+p.ack("f_xs")
+p.r("f.commit")
+p.ctl("focus output left")
+p.toplevel("c0", "w")
+p.rt("c0")
+p.ctl("[app_id=wlfz.f] move to workspace current")
+p.rt("c0")
+
 
 # ---- transaction timing: a client slow to ack while the tree changes ----
 # sway waits up to 200 ms (txn_timeout) for resized views to ack and commit,

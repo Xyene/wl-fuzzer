@@ -1,0 +1,57 @@
+# wlfz v1
+# valid/synth_kbd_fullscreen_move_current: keyboard focus: with two outputs, a fullscreen window on the other output is moved by criteria to the focused workspace (move to workspace current) and becomes sway's focus; it must get wl_keyboard.enter
+# expect: wl_keyboard.enter
+# PERSISTENT: a synth keyboard stays (read at the checkpoint); outputs made with create_output accumulate
+
+connect c0
+ctl "synth add kbd"
+roundtrip c0
+bind c0 c0_seat wl_seat 9
+req c0_seat.get_keyboard new:c0_kbd
+roundtrip c0
+ctl "create_output"
+ctl "focus output right"
+bind c0 c0_wm xdg_wm_base 5
+bind c0 c0_comp wl_compositor 6
+req c0_comp.create_surface new:f
+req c0_wm.get_xdg_surface new:f_xs o:f
+req f_xs.get_toplevel new:f_t
+req f_t.set_title s:"wlfz f"
+req f_t.set_app_id s:"wlfz.f"
+req f.commit
+roundtrip c0
+req c0_wm.pong u:$ev:c0_wm.ping.0
+req f_xs.ack_configure u:$ev:f_xs.configure.0
+bind c0 c0_shm wl_shm 2
+req c0_shm.create_pool new:f_buf_pool h:shm:120000:80 i:120000
+req f_buf_pool.create_buffer new:f_buf i:0 i:200 i:150 i:800 u:1
+req f.attach o:f_buf i:0 i:0
+req f.damage_buffer i:0 i:0 i:200 i:150
+req f.commit
+roundtrip c0
+req f_xs.ack_configure u:$ev:f_xs.configure.0
+req f.commit
+ctl "[app_id=wlfz.f] fullscreen enable"
+roundtrip c0
+req f_xs.ack_configure u:$ev:f_xs.configure.0
+req f.commit
+ctl "focus output left"
+req c0_comp.create_surface new:w
+req c0_wm.get_xdg_surface new:w_xs o:w
+req w_xs.get_toplevel new:w_t
+req w_t.set_title s:"wlfz w"
+req w_t.set_app_id s:"wlfz.w"
+req w.commit
+roundtrip c0
+req w_xs.ack_configure u:$ev:w_xs.configure.0
+req c0_shm.create_pool new:w_buf_pool h:shm:120000:80 i:120000
+req w_buf_pool.create_buffer new:w_buf i:0 i:200 i:150 i:800 u:1
+req w.attach o:w_buf i:0 i:0
+req w.damage_buffer i:0 i:0 i:200 i:150
+req w.commit
+roundtrip c0
+req w_xs.ack_configure u:$ev:w_xs.configure.0
+req w.commit
+roundtrip c0
+ctl "[app_id=wlfz.f] move to workspace current"
+roundtrip c0
