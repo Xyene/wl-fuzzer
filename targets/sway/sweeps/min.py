@@ -3,8 +3,8 @@
 
   min.py --root PREFIX --out DIR --match KIND:SUBSTR [--confirm 3] PROG
 
-KIND is crash, exit, ubsan, tree or proto (the bucket kinds of run.py
---summarize); a candidate is kept when one of its signals of that kind
+KIND is crash, exit, ubsan, tree, proto or kbd (the bucket kinds of run.py
+--summarize; kbd runs the candidates with run.py --kbd); a candidate is kept when one of its signals of that kind
 contains SUBSTR (for crashes: "KIND STACK_SIG", for UBSan sites:
 "LOC STACK_SIG"). Uses engine/ddmin.py with run.py's runner, so the
 instance and bindings are the sweep's. Writes DIR/min.wlfz, DIR/min.json
@@ -35,6 +35,8 @@ def signals(res):
         out.append(("ubsan", "%s %s" % (s.get("loc"), s.get("stack_sig"))))
     for t in res.get("tree") or []:
         out.append(("tree", t))
+    for t in res.get("kbd") or []:
+        out.append(("kbd", t))
     for p in res.get("proto") or []:
         out.append(("proto", p))
     return out
@@ -66,7 +68,7 @@ def main():
         p = os.path.join(a.out, "cand.wlfz")
         with open(p, "w") as f:
             f.write("# wlfz v1\n" + "".join(sub_lines))
-        res = R.run_one(a.root, a.client, [p], a.wid)
+        res = R.run_one(a.root, a.client, [p], a.wid, kbd=kind == "kbd")
         return res
 
     def pred(idx):
@@ -88,7 +90,7 @@ def main():
                 + "".join(final))
     conf = []
     for _ in range(a.confirm):
-        res = R.run_one(a.root, a.client, [out], a.wid)
+        res = R.run_one(a.root, a.client, [out], a.wid, kbd=kind == "kbd")
         conf.append(res)
     hits = sum(matches(r, kind, sub) for r in conf)
     with open(os.path.join(a.out, "min.json"), "w") as f:

@@ -109,6 +109,12 @@ CHECKS = {
     # keyboard-focus delivery check: synthetic KEY_F20 tap at checkpoint
     "focus_leak": ("client", "a client other than the owner of the tree-focused "
                    "view received a synthetic keyboard probe key"),
+    # keyboard-focus state check: the client's "kbd" report at checkpoint,
+    # kbd:focus_mismatch(DETAIL)
+    "kbd_focus_mismatch": ("client", "sway's focused view (GET_SEATS) is not the client "
+                           "surface holding the keyboard (its last wl_keyboard.enter "
+                           "without a leave), or a client view holds it while sway "
+                           "focuses another node"),
     # frame-callback liveness checks at checkpoint
     "frame_stuck": ("client", "a visible view with a damaged commit and frame callback "
                     "did not receive wl_callback.done within 350 ms"),
@@ -1031,6 +1037,106 @@ def check_focus_delivery(snap, results, prog_text="", enabled=DEFAULT):
     if not leaked:
         return []
     return ["focus:leak(%s)" % _norm_app_id(aid)]
+
+
+# the keyboard can go to a surface while sway's focus stays on a view: a
+# session lock's surface (seat_set_focus, seat_send_focus), and an
+# override-redirect X11 window (unmanaged_handle_map and
+# unmanaged_handle_request_activate call seat_set_focus_surface without
+# unfocus), made with `x11 create ... or` or `x11 attr W or=1`
+_KBD_SKIP_RE = re.compile(r"ext_session_lock|^x11 create .*\bor\b|^x11 attr \S+ or=1", re.M)
+
+
+def _kbd_key(app_id, title):
+    """A view's (app_id, title), or None if it can't be compared: the
+    client writes each byte >= 0x7f as its own \\u00XX, sway sends UTF-8."""
+    for s in (app_id, title):
+        if s is not None and (not isinstance(s, str) or any(ord(c) >= 0x7f for c in s)):
+            return None
+    return (app_id, title)
+
+
+def check_kbd_focus(snap, results, prog_text="", enabled=DEFAULT, lock_left=False):
+    """Compare sway's keyboard focus (GET_SEATS, GET_TREE) with the surface
+    the client's keyboards hold (its "kbd" report, taken after a sync that
+    follows the snapshot). Returns ['kbd:focus_mismatch(DETAIL)'] with
+    DETAIL: no_enter (sway focuses a view of the client, which holds no
+    surface), other_view (a view of the client holds the keyboard, sway
+    focuses another view), held_ws / held_con (a view holds the keyboard,
+    sway focuses a workspace or a split container). Views are matched by
+    (app_id, title), only where that is unique on both sides."""
+    if "kbd_focus_mismatch" not in enabled or not snap or not snap.get("tree") or not results:
+        return []
+    if lock_left or _KBD_SKIP_RE.search(prog_text or ""):
+        return []
+    r = results[-1] if isinstance(results, list) else results
+    if not isinstance(r, dict):
+        return []
+    # (the client leaves out tainted connections: their keyboards and
+    # toplevels may have changed by raw requests)
+    kb = r.get("kbd")
+    if not isinstance(kb, dict) or not kb.get("stable") or kb.get("grab") or kb.get("full"):
+        return []
+    clients = set(kb.get("clients") or ())
+    if not clients:
+        return []
+    # seat0 only: the client's keyboards are seat0's (by wl_seat.name)
+    seats = snap.get("seats")
+    if not isinstance(seats, list):
+        return []
+    seat0 = [s for s in seats if isinstance(s, dict) and s.get("name") == "seat0"]
+    if len(seat0) != 1 or (len(seats) > 1 and kb.get("unnamed")):
+        return []
+    fid = seat0[0].get("focus")
+    if not fid:
+        # a layer surface holds the keyboard (seat_set_focus_layer
+        # unfocuses the node), or nothing does
+        return []
+    tree = snap["tree"]
+    if not any(o.get("name") != "__i3" for o in tree.get("nodes") or []):
+        return []
+    pid = kb.get("pid")
+    focus = None
+    tree_keys = {}
+    for n, _p, _ws, _s, _t, _g in _walk(tree):
+        if n.get("id") == fid:
+            focus = n
+        if _is_view(n) and n.get("shell") == "xdg_shell" and n.get("pid") == pid:
+            k = _kbd_key(n.get("app_id"), n.get("name"))
+            tree_keys.setdefault(k, []).append(n)
+    if focus is None or focus.get("type") not in ("con", "floating_con", "workspace"):
+        return []
+    if _is_view(focus) and (focus.get("shell") != "xdg_shell" or focus.get("pid") != pid):
+        return []           # another client's view, or Xwayland's
+    cl_keys = {}
+    for t in kb.get("toplevels") or ():
+        k = _kbd_key(t.get("app_id"), t.get("title"))
+        cl_keys.setdefault(k, []).append(t.get("client"))
+
+    def ident(key):
+        """(the view, its client) if key names one view on both sides"""
+        if key is None or len(tree_keys.get(key, ())) != 1 or len(cl_keys.get(key, ())) != 1:
+            return None
+        return tree_keys[key][0], cl_keys[key][0]
+
+    held = {}
+    for h in kb.get("held") or ():
+        held.setdefault(h.get("client"), []).append(h)
+    if any(h.get("role") != "toplevel" for hs in held.values() for h in hs):
+        return []           # a layer or lock surface, or one we can't place
+    out = set()
+    if _is_view(focus):
+        fv = ident(_kbd_key(focus.get("app_id"), focus.get("name")))
+        if fv is not None and fv[1] in clients and not held.get(fv[1]):
+            out.add("no_enter")
+    for hs in held.values():
+        for h in hs:
+            hv = ident(_kbd_key(h.get("app_id"), h.get("title")))
+            if hv is None or hv[0].get("id") == fid:
+                continue
+            out.add("other_view" if _is_view(focus) else
+                    "held_ws" if focus.get("type") == "workspace" else "held_con")
+    return ["kbd:focus_mismatch(%s)" % d for d in sorted(out)]
 
 
 _FRAME_SKIP_RE = re.compile(
