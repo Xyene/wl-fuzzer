@@ -197,6 +197,10 @@ A target is `targets/<name>/` with:
    a check name with a low-cardinality detail (they are bucket keys);
    `phase` is "checkpoint" (the program's windows still mapped) or "post"
    (its clients gone); `checks` is the `--state-checks` value.
+   Optionally `checkpoint_cmd()`, the command letters the client gets
+   back at the checkpoint (e.g. sway's `k`: report the keyboard focus),
+   and `client_state_check(results, checks)`, violations from the state
+   read at the checkpoint and the client's result together.
 
 A compositor that needs no setup and no ctl can be fuzzed without a target
 package: `--target none --compositor "CMD ARGS"` boots it with

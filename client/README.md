@@ -57,7 +57,10 @@
    stdin (or EOF, at most 30 s; the wait isn't counted against the 5 s
    budget). The engine and `repro.py --state-checks` read the
    compositor's state there. A program that timed out or failed to
-   connect gets no checkpoint.
+   connect gets no checkpoint. The reply line may hold command letters:
+   `k` syncs every connection and records the keyboard focus (`kbd`
+   below), `p` reads the focus-probe key, `f` waits for pending frame
+   callbacks.
 
 Additions (all backwards compatible):
 
@@ -169,6 +172,21 @@ Additions (all backwards compatible):
     `zwlr_layer_surface_v1.set_keyboard_interactivity` v1..v3) are
     allowlisted (`WLFZ_ENUM_NO_ALLOWLIST=1` disables the allowlist for
     sweeps).
+  - `kbd` (checkpoint command `k`): `{pid, stable, grab, full, unnamed,
+    clients, held, toplevels}`. `clients`: connections with a usable
+    keyboard (live and not inert, on a connection that is not tainted,
+    made while the seat had a keyboard: its keymap came before the next
+    sync returned; of a `wl_seat` with the keyboard capability whose
+    global is still there and that is `seat0` if it sent its name;
+    `unnamed`: one of them did not). `held`: per connection, the surfaces its usable
+    keyboards hold (the last `enter` without a `leave`), each as
+    `{client, role}` with role `toplevel` (a popup or subsurface counts
+    as the toplevel it is on; then also `app_id` and `title`, as last
+    sent), `layer`, `lock`, `other` or `unknown`. `toplevels`: every live
+    toplevel of an untainted connection as `{client, role, app_id, title}`. `stable`: no `enter` or
+    `leave` came during the command's sync. `grab`: an `xdg_popup.grab`
+    was sent. `full`: more surfaces were made than the client tracks
+    (64), so `held` and `toplevels` may miss some.
   - `compositor_responsive`: null unless `timeout`; see deviation 4.
 - **Index convention.** `op_index` and the indices in `skipped` and
   `degraded` are 0-based over op lines. Blank and comment lines are not
