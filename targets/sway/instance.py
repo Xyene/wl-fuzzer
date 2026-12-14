@@ -1,5 +1,6 @@
-"""sway under test: headless wlroots backend, pixman renderer, a minimal
-config, and sway's IPC socket for readiness, liveness and ctl.
+"""sway under test: headless wlroots backend, pixman renderer (or gles2 /
+vulkan on a render node, see renderer=), a minimal config, and sway's IPC
+socket for readiness, liveness and ctl.
 
 Builds come from targets/sway/build.sh, which installs each variant to
 $WLFZ_SWAY_BUILDS/inst-VARIANT/opt/sway (default targets/sway/build/):
@@ -25,6 +26,7 @@ import socket
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 
 from harness import classify
@@ -37,6 +39,20 @@ from targets.sway import xwl
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 XCURSOR_DIR = os.path.join(HERE, "fixtures", "icons")
+# wlroots renderers an instance can run (WLR_RENDERER); the GPU ones render
+# on WLFZ_SWAY_RENDER_DEVICE through the system's Mesa
+RENDERERS = ("pixman", "gles2", "vulkan")
+DEFAULT_RENDER_DEVICE = "/dev/dri/renderD128"
+# Mesa is not built with ASan and keeps allocations at exit
+# (LeakSanitizer, --lsan-worker): suppressed on GPU renderers
+GPU_LSAN_SUPP = os.path.join(HERE, "lsan-gpu.supp")
+# libdrm's per-driver libraries: built (instrumented) with the install's
+# libdrm, but only Mesa's drivers load them, never sway or wlroots. GPU
+# instances load the system's copies: the instrumented ones trip UBSan in
+# libdrm itself and add driver edges to the coverage map.
+DRM_DRIVER_LIBS = ("libdrm_amdgpu.so.1", "libdrm_radeon.so.1", "libdrm_intel.so.1",
+                   "libdrm_nouveau.so.2")
+SYSTEM_LIB_DIRS = ("/usr/lib/x86_64-linux-gnu", "/lib/x86_64-linux-gnu", "/usr/lib64", "/usr/lib")
 BUILD_DIR = os.environ.get("WLFZ_SWAY_BUILDS", os.path.join(HERE, "build"))
 _BASE_VARIANTS = ("asan", "planted", "plain", "asan-input", "planted-input", "plain-input")
 _SUFFIXES = ("", "-ndebug", "-xwl", "-ndebug-xwl")
@@ -304,7 +320,7 @@ class SwayInstance(Instance):
 
     def __init__(self, worker_id=0, build="asan", root=None, coverage=True,
                  uninstrumented_pixman=False, plain_root=None, variant=None,
-                 libinput_uinput=False, txn_timeout=None, **kw):
+                 libinput_uinput=False, txn_timeout=None, renderer=None, **kw):
         if root is None:
             if build not in VARIANTS:
                 raise ValueError("unknown build %r" % build)
@@ -316,6 +332,9 @@ class SwayInstance(Instance):
         # config profiles appended to the config (variants.py)
         self.variant = variants.canonical(variant) if variant else None
         self.txn_timeout = int(txn_timeout) if txn_timeout is not None else None
+        self.renderer = renderer or "pixman"
+        if self.renderer not in RENDERERS:
+            raise ValueError("unknown renderer %r" % self.renderer)
         self.libinput_uinput = bool(libinput_uinput or os.environ.get("WLFZ_SWAY_LIBINPUT") == "1")
         self._uinput = None
         self.xwayland = has_xwayland(build=build if root == build_root(build) else None,
@@ -371,9 +390,11 @@ class SwayInstance(Instance):
             f.write(self._config_text)
         env.update({
             "WLR_BACKENDS": "headless,libinput" if self.libinput_uinput else "headless",
-            "WLR_RENDERER": "pixman",
+            "WLR_RENDERER": self.renderer,
             "WLR_LIBINPUT_NO_DEVICES": "1",
         })
+        if self.renderer != "pixman":
+            self._setup_gpu(env)
         if self.libinput_uinput and not env.get("LIBSEAT_BACKEND") and not env.get("SEATD_SOCK"):
             env["LIBSEAT_BACKEND"] = "noop"
         if os.environ.get("WLFZ_SWAY_XCURSOR", "1") != "0" and os.path.isdir(XCURSOR_DIR):
@@ -381,6 +402,22 @@ class SwayInstance(Instance):
         if self.xwayland:
             env["WLR_XWAYLAND"] = xwl.write_wrapper(self.dir)
             env["WLFZ_XWL_DIR"] = self.dir
+
+    def _setup_gpu(self, env):
+        """The render node and a Mesa shader cache shared by all instances
+        (each instance's HOME is fresh, so Mesa's default cache would be
+        cold on every boot)."""
+        env["WLR_RENDER_DRM_DEVICE"] = (os.environ.get("WLFZ_SWAY_RENDER_DEVICE")
+                                        or DEFAULT_RENDER_DEVICE)
+        cache = os.environ.get("WLFZ_MESA_SHADER_CACHE_DIR") or os.path.join(
+            tempfile.gettempdir(), "wlfz-mesa-shader-cache")
+        try:
+            os.makedirs(cache, exist_ok=True)
+        except OSError:
+            pass
+        env["MESA_SHADER_CACHE_DIR"] = cache
+        if self.sanitized and os.path.exists(GPU_LSAN_SUPP):
+            env["LSAN_OPTIONS"] = "suppressions=" + GPU_LSAN_SUPP
 
     def start(self, timeout=10):
         if self.libinput_uinput:
@@ -604,6 +641,15 @@ class SwayInstance(Instance):
             os.mkdir(d)
             src = os.path.join(self.plain_root, "lib/x86_64-linux-gnu/libpixman-1.so.0")
             os.symlink(os.path.realpath(src), os.path.join(d, "libpixman-1.so.0"))
+            p.insert(0, d)
+        if self.renderer != "pixman":
+            d = os.path.join(self.dir, "drm-system")
+            os.mkdir(d)
+            for name in DRM_DRIVER_LIBS:
+                src = next((os.path.join(s, name) for s in SYSTEM_LIB_DIRS
+                            if os.path.exists(os.path.join(s, name))), None)
+                if src:
+                    os.symlink(os.path.realpath(src), os.path.join(d, name))
             p.insert(0, d)
         return p
 
