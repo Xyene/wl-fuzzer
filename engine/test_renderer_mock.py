@@ -1,0 +1,144 @@
+#!/usr/bin/env python3
+"""Renderer spec option (--renderer pixman|gles2|vulkan): TargetSpec
+round-trip, the sway instance's environment, and a mock campaign that
+records the renderer in repro.json, run.sh, execs_by_build and
+hits_by_build."""
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.dirname(HERE)
+sys.path.insert(0, HERE)
+sys.path.insert(0, REPO)
+
+FAIL = 0
+
+
+def check(n, c, detail=""):
+    global FAIL
+    print(("ok   " if c else "FAIL ") + n + ("" if c else "  " + str(detail)))
+    if not c:
+        FAIL += 1
+
+
+from harness.targetspec import TargetSpec  # noqa: E402
+from targets.sway import instance as sway_instance  # noqa: E402
+from targets.sway.instance import SwayInstance  # noqa: E402
+
+# 1. TargetSpec: the default (pixman, given or not) is left out
+for given in (None, "pixman"):
+    s = TargetSpec(target="sway", build="asan-input", renderer=given)
+    check("spec_default_omits_renderer_%s" % given,
+          s.renderer is None and "renderer" not in json.loads(s.to_json())
+          and "--renderer" not in s.cli_args() and s.renderer_name() == "pixman",
+          (s.to_json(), s.cli_args()))
+
+s_gl = TargetSpec(target="sway", build="asan-input", renderer="gles2")
+j = json.loads(s_gl.to_json())
+check("spec_json_roundtrip", j.get("renderer") == "gles2"
+      and TargetSpec.from_json(s_gl.to_json()).renderer == "gles2", j)
+check("spec_cli_args", s_gl.cli_args()[-2:] == ["--renderer", "gles2"], s_gl.cli_args())
+check("spec_with_variant_keeps_renderer", s_gl.with_variant("gaps").renderer == "gles2")
+check("spec_with_txn_keeps_renderer", s_gl.with_txn_timeout(40).renderer == "gles2")
+
+for bad in (dict(target="none", renderer="gles2"), dict(target="labwc", renderer="vulkan"),
+            dict(target="sway", renderer="softpipe"),
+            dict(target="sway", compositor="sway", renderer="gles2")):
+    rejected = False
+    try:
+        TargetSpec(**bad)
+    except SystemExit:
+        rejected = True
+    check("spec_rejects_%s" % "_".join(str(v) for v in bad.values()), rejected)
+check("spec_none_accepts_pixman", TargetSpec(target="none", renderer="pixman").renderer is None)
+
+# 2. SwayInstance environment
+tmp = tempfile.mkdtemp(prefix="wlfz-renderer-")
+try:
+    root = os.path.join(tmp, "root")
+    os.makedirs(root)
+
+    def env_for(renderer, **environ):
+        inst = SwayInstance(build="asan-input", root=root, renderer=renderer)
+        inst.dir = tempfile.mkdtemp(dir=tmp)
+        old = {k: os.environ.get(k) for k in environ}
+        os.environ.update(environ)
+        try:
+            libs = inst.lib_path()
+            env = {}
+            inst.setup(env)
+        finally:
+            for k, v in old.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+        return inst, env, libs
+
+    _, env, libs = env_for(None)
+    check("pixman_env", env.get("WLR_RENDERER") == "pixman"
+          and not any(k in env for k in ("WLR_RENDER_DRM_DEVICE", "MESA_SHADER_CACHE_DIR",
+                                         "LSAN_OPTIONS")), env)
+    check("pixman_lib_path", not any(p.endswith("drm-system") for p in libs), libs)
+
+    cache = os.path.join(tmp, "cache")
+    inst, env, libs = env_for("vulkan", WLFZ_SWAY_RENDER_DEVICE="/dev/dri/renderD129",
+                              WLFZ_MESA_SHADER_CACHE_DIR=cache)
+    check("gpu_env", env.get("WLR_RENDERER") == "vulkan"
+          and env.get("WLR_RENDER_DRM_DEVICE") == "/dev/dri/renderD129"
+          and env.get("MESA_SHADER_CACHE_DIR") == cache and os.path.isdir(cache), env)
+    check("gpu_lsan_supp", env.get("LSAN_OPTIONS") == "suppressions=" + sway_instance.GPU_LSAN_SUPP
+          and os.path.exists(sway_instance.GPU_LSAN_SUPP), env.get("LSAN_OPTIONS"))
+    check("gpu_lib_path_first", libs[0] == os.path.join(inst.dir, "drm-system")
+          and os.path.isdir(libs[0]), libs)
+    _, env, _ = env_for("gles2", WLFZ_SWAY_RENDER_DEVICE="", WLFZ_MESA_SHADER_CACHE_DIR="")
+    check("gpu_env_defaults", env.get("WLR_RENDER_DRM_DEVICE") == sway_instance.DEFAULT_RENDER_DEVICE
+          and env.get("MESA_SHADER_CACHE_DIR") == os.path.join(tempfile.gettempdir(),
+                                                               "wlfz-mesa-shader-cache"), env)
+    try:
+        SwayInstance(build="asan-input", root=root, renderer="softpipe")
+        check("instance_rejects_unknown", False)
+    except ValueError:
+        check("instance_rejects_unknown", True)
+    inst = s_gl.instance(worker_id=3, coverage=False)
+    check("spec_instance_renderer", inst.renderer == "gles2", inst.renderer)
+
+    # 3. Mock campaign: repro.json, run.sh, stats.json, hits_by_build.json
+    seeds = os.path.join(tmp, "seeds")
+    os.makedirs(seeds)
+    p1 = ["# wlfz v1", "connect c0", "bind c0 comp wl_compositor 6", "bind c0 wm xdg_wm_base 5",
+          "req comp.create_surface new:surf", "req wm.get_xdg_surface new:xs o:surf",
+          "req xs.get_toplevel new:tl", 'req tl.set_title s:"WLFZ_PLANTED_P1"', "req surf.commit"]
+    open(os.path.join(seeds, "p1.wlfz"), "w").write("\n".join(p1) + "\n")
+    out = os.path.join(tmp, "out")
+    cmd = [sys.executable, "-I", os.path.join(HERE, "fuzz.py"), "run", "--target", "sway",
+           "--build", "mock", "--mock", "--workers", "2", "--renderer", "gles2",
+           "--duration", "8", "--seeds", seeds, "--out", out, "--restart-n", "20",
+           "--rng-seed", "7"]
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    check("mock_run_ok", r.returncode == 0, r.stderr[-1000:])
+    check("engine_logs_renderer", "renderer=gles2" in r.stderr, r.stderr[-500:])
+    cd = os.path.join(out, "crashes")
+    dirs = [os.path.join(cd, d) for d in sorted(os.listdir(cd))] if os.path.isdir(cd) else []
+    check("mock_crash_found", bool(dirs))
+    for d in dirs:
+        rj = json.load(open(os.path.join(d, "repro.json")))
+        sh = open(os.path.join(d, "run.sh")).read()
+        check("repro_records_renderer",
+              rj.get("renderer") == "gles2" and rj["target_spec"].get("renderer") == "gles2", rj)
+        check("run_sh_has_renderer", "--renderer gles2" in sh, sh)
+    st = json.load(open(os.path.join(out, "stats.json")))
+    check("stats_renderer", st.get("renderer") == "gles2", st.get("renderer"))
+    check("stats_execs_by_build", set(st.get("execs_by_build") or {}) == {"mock+gles2"},
+          st.get("execs_by_build"))
+    hb = json.load(open(os.path.join(out, "hits_by_build.json")))
+    check("hits_by_build_renderer", hb and all(set(v) == {"mock+gles2"} for v in hb.values()), hb)
+finally:
+    shutil.rmtree(tmp, ignore_errors=True)
+
+print("\nFAILS:", FAIL)
+sys.exit(1 if FAIL else 0)

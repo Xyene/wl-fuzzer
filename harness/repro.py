@@ -85,6 +85,8 @@ def repro(spec, programs, settle_timeout=2.0,
     client = spec.client
     out = {"crashed": False, "status": None, "client": [], "target": spec.label(),
            "ubsan_nonfatal": not ubsan_halt}
+    if spec.renderer is not None:
+        out["renderer"] = spec.renderer
     if not ubsan_halt:
         out["ubsan_sites"] = []
     if state_checks:

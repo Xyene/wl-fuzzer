@@ -1013,6 +1013,13 @@ class Worker:
         """The target spec of the current instance (with its variant)."""
         return current_spec().with_variant(self.variant)
 
+    def build_label(self):
+        """This worker's build for execs_by_build and hits_by_build: the
+        build name, plus +RENDERER when instances do not run the default
+        renderer (GPU and pixman findings stay apart)."""
+        r = current_spec().renderer
+        return str(self.build) + ("+" + r if r else "")
+
     def pick_variant(self):
         t = current_spec().module()
         self.variant = t.instance_variant(self.vrng, ubsan_halt=not self.ubsan_nonfatal)
@@ -1162,7 +1169,7 @@ class Worker:
         rc, results = self.bk.run_client([path], res_path, timeout=8,
                                          on_checkpoint=self._checkpoint
                                          if self.state_checks else None, env=env)
-        self.bump(**{"execs_build:" + str(self.build): 1})
+        self.bump(**{"execs_build:" + self.build_label(): 1})
         if rc < 0:
             self.bump(client_crashes=1)
         elif rc == 3:
@@ -1515,7 +1522,7 @@ class Worker:
         build and asan on the NDEBUG one."""
         bh = getattr(self.sh, "build_hits", None)
         if bh is not None:
-            k = (key, str(self.build), kind or "")
+            k = (key, self.build_label(), kind or "")
             bh[k] = bh.get(k, 0) + 1
 
     def handle_finding(self, prog, rc, state, status):
@@ -1582,6 +1589,8 @@ class Worker:
                     repro["confirm_stack_sig"] = confirm_status.get("stack_sig")
                 if spec.txn_timeout is not None:
                     repro["txn_timeout"] = spec.txn_timeout
+                if spec.renderer is not None:
+                    repro["renderer"] = spec.renderer
                 with open(os.path.join(d, "repro.json"), "w") as f:
                     json.dump(repro, f, indent=2)
                 stacks = status.get("hang_stacks") or ""
@@ -1693,6 +1702,8 @@ class Worker:
             }
             if spec.txn_timeout is not None:
                 repro["txn_timeout"] = spec.txn_timeout
+            if spec.renderer is not None:
+                repro["renderer"] = spec.renderer
             with open(os.path.join(d, "repro.json"), "w") as f:
                 json.dump(repro, f, indent=2)
             with open(os.path.join(d, "report.txt"), "w") as f:
@@ -1795,6 +1806,8 @@ class Worker:
                     repro["state_checks"] = self.state_checks or "all"
                 if spec.txn_timeout is not None:
                     repro["txn_timeout"] = spec.txn_timeout
+                if spec.renderer is not None:
+                    repro["renderer"] = spec.renderer
                 if status.get("enum") is not None:
                     repro["enum"] = status["enum"]
                 for uk in ("freed_sig", "alloc_sig", "uaf_key"):
@@ -2003,8 +2016,9 @@ def cmd_run(args):
                                                            current_spec().target,
                                                            current_spec().target))
         sys.exit(2)
-    sys.stderr.write("[engine] backend=%s target=%s model=%s workers=%d\n"
-                     % (BACKEND_KIND, current_spec().label(), MODEL_SOURCE, workers))
+    sys.stderr.write("[engine] backend=%s target=%s renderer=%s model=%s workers=%d\n"
+                     % (BACKEND_KIND, current_spec().label(), current_spec().renderer_name(),
+                        MODEL_SOURCE, workers))
     if args.seeds is None:
         args.seeds = [SEEDS]
         tseeds = os.path.join(REPO, "targets", current_spec().target, "seeds")
@@ -2306,6 +2320,7 @@ def write_stats(path, shared, workers, args, final=False):
         "txn_weight": getattr(args, "txn_weight", 0),
         "proto_weight": getattr(args, "proto_weight", 0),
         "variant": current_spec().variant,
+        "renderer": current_spec().renderer_name(),
         "workers_died": c.get("workers_died", 0),
         "state_feedback": getattr(args, "state_feedback", "off"),
         "state_feedback_workers": getattr(args, "state_feedback_workers", None),
