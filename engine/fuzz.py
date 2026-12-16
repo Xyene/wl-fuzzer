@@ -660,8 +660,10 @@ class Worker:
                  last_k, mock, run_until, rng_seed=1234, ubsan_nonfatal=False,
                  config_variants=False, state_checks=None, exit_reports=False,
                  x11_spec=None, ndebug_spec=None, primers=None, skip_prime=False,
-                 state_feedback=True, lsan=False, txn_timeout=None, max_wait_ms=None):
+                 state_feedback=True, lsan=False, txn_timeout=None, max_wait_ms=None,
+                 nogesture=False):
         self.wid = wid
+        self.nogesture = bool(nogesture)   # --nogesture-workers: no gesture bindings
         # (wid, has X11) of the workers that prime the corpus from the
         # seeds, which they split; None: worker 0 primes them all
         self.primers = primers
@@ -718,6 +720,9 @@ class Worker:
         # Otherwise the spec's (--variant, or the one in a repro.json).
         self.config_variants = getattr(self, "config_variants", False)
         self.variant = current_spec().variant
+        self.nogesture = getattr(self, "nogesture", False)
+        if self.nogesture:
+            self.variant = self._no_gesture(self.variant)
         self.vrng = random.Random("variants:%d:%d" % (getattr(self, "rng_seed", 0), self.wid))
         self.ubsan_dir = os.path.join(self.out, "ubsan")
         self._ub_local_hits = {}       # site key -> hits not yet flushed
@@ -1020,9 +1025,16 @@ class Worker:
         r = current_spec().renderer
         return str(self.build) + ("+" + r if r else "")
 
+    def _no_gesture(self, variant):
+        """`variant` without gesture bindings, when the target can."""
+        fn = getattr(current_spec().module(), "no_gesture_variant", None)
+        return fn(variant) if fn else variant
+
     def pick_variant(self):
         t = current_spec().module()
         self.variant = t.instance_variant(self.vrng, ubsan_halt=not self.ubsan_nonfatal)
+        if self.nogesture:
+            self.variant = self._no_gesture(self.variant)
         try:
             with open(os.path.join(self.work, "variants.log"), "a") as f:
                 f.write("%d %s\n" % (time.time(), self.variant))
@@ -2162,6 +2174,14 @@ def cmd_run(args):
     primers = [(wid, wid < (args.x11_workers or 0)) for wid in range(workers)
                if not nd_lo <= wid < nd_hi and (wid < nv or nv == 0)]
 
+    # --nogesture-workers N: the first N odd workers (never worker 0) run
+    # without gesture bindings
+    ng_wids = set(range(1, workers, 2)[:args.nogesture_workers or 0])
+    if args.nogesture_workers and (args.nogesture_workers < 0
+                                   or not hasattr(current_spec().module(), "no_gesture_variant")):
+        sys.stderr.write("[engine] --nogesture-workers needs a target with config variants "
+                         "(no_gesture_variant) and N >= 0\n")
+        sys.exit(2)
     sf_workers = None
     if args.state_feedback != "off" and args.state_feedback_workers is not None:
         cov_wids = [wid for wid in range(workers) if not (nd_lo <= wid < nd_hi)]
@@ -2193,7 +2213,8 @@ def cmd_run(args):
                    skip_prime=virgin_loaded,
                    state_feedback=(sf_workers is None or wid in sf_workers),
                    lsan=(wid == lsan_wid),
-                   txn_timeout=w_txn, max_wait_ms=w_max_wait)
+                   txn_timeout=w_txn, max_wait_ms=w_max_wait,
+                   nogesture=wid in ng_wids)
         p = mp.Process(target=w.run, name="w%d" % wid)
         p.start()
         procs.append(p)
@@ -2304,6 +2325,7 @@ def write_stats(path, shared, workers, args, final=False):
         "config_variant_workers": getattr(args, "config_variant_workers", None),
         "x11_workers": getattr(args, "x11_workers", None),
         "ndebug_workers": getattr(args, "ndebug_workers", None),
+        "nogesture_workers": getattr(args, "nogesture_workers", None),
         "fast_txn_workers": getattr(args, "fast_txn_workers", 0),
         "fast_txn_ms": getattr(args, "fast_txn_ms", None) if getattr(args, "fast_txn_workers", 0) else None,
         "max_wait_ms": getattr(args, "max_wait_ms", None),
@@ -2864,6 +2886,13 @@ def main():
                         "Worker 0 primes the corpus, so the X11 seeds run with an X "
                         "server. --config-variant-workers takes the last workers, so the "
                         "two sets don't overlap while their sum <= --workers")
+    r.add_argument("--nogesture-workers", dest="nogesture_workers", type=int, default=None,
+                   metavar="N",
+                   help="the first N odd-numbered workers (never worker 0) run without "
+                        "gesture bindings (sway: the `nogestures` config profile, so the "
+                        "default `bindgesture swipe:3` bindings don't swallow synthetic "
+                        "swipes, and a random variant's `gestures` profile is dropped); "
+                        "their findings record the variant")
     r.add_argument("--ndebug-workers", dest="ndebug_workers", type=int, default=None,
                    metavar="N",
                    help="N workers fuzz the target's NDEBUG build (sway: BUILD-ndebug, "

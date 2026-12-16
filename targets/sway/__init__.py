@@ -212,6 +212,11 @@ def instance_variant(rng, ubsan_halt=True):
     return variants.pick(rng, ubsan_halt=ubsan_halt)
 
 
+def no_gesture_variant(variant):
+    """`variant` (or none) with no gesture bindings (--nogesture-workers)."""
+    return variants.without_gestures(variant)
+
+
 def variant_text(variant):
     """The config lines a variant adds (written next to crash repros)."""
     return variants.render(variant)

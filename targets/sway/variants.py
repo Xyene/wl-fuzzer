@@ -573,9 +573,18 @@ def p_vars(r):
     return lines[:8] + _some(r, lines[8:], 4, 9)
 
 
+def p_nogestures(r):
+    """No gesture bindings: instance.py skips its default GESTURE_CONFIG
+    (`bindgesture swipe:3:*`, pinch and hold), which swallow the matching
+    synthetic gestures so that clients never see them. Not drawn by pick();
+    the engine adds it (--nogesture-workers). Excludes `gestures`."""
+    return ["# no gesture bindings"]
+
+
 PROFILES = {
     "bindings": p_bindings,
     "gestures": p_gestures,
+    "nogestures": p_nogestures,
     "mouse": p_mouse,
     "layout": p_layout,
     "rules": p_rules,
@@ -606,6 +615,8 @@ def parse(variant):
             out[name] = int(seed) if seed else 0
         except ValueError:
             raise ValueError("bad seed %r for profile %r" % (seed, name))
+    if "gestures" in out and "nogestures" in out:
+        raise ValueError("profiles 'gestures' and 'nogestures' exclude each other in %r" % (variant,))
     return [(n, out[n]) for n in PROFILES if n in out]
 
 
@@ -631,6 +642,19 @@ def render(variant, lcms2=True):
     return "\n".join(text) + "\n"
 
 
+def without_gestures(variant):
+    """`variant` with no gesture bindings at all: its `gestures` profile
+    dropped and `nogestures` added (parse() rejects both together)."""
+    parts = [(n, sd) for n, sd in parse(variant) if n != "gestures"]
+    if not any(n == "nogestures" for n, _ in parts):
+        parts.append(("nogestures", 0))
+    return "+".join("%s:%d" % (n, sd) for n, sd in sorted(parts, key=lambda x: list(PROFILES).index(x[0])))
+
+
+def has_nogestures(variant):
+    return any(n == "nogestures" for n, _ in parse(variant))
+
+
 def gestures_allowed(ubsan_halt):
     """The same gate as instance.py's GESTURE_CONFIG: bindgesture makes
     sway run gesture_to_string, a UBSan report on unfixed sway."""
@@ -640,7 +664,8 @@ def gestures_allowed(ubsan_halt):
 
 def pick(rng, ubsan_halt=True):
     """A random variant: 1-4 distinct profiles, each with a seed."""
-    names = [n for n in PROFILES if n != "gestures" or gestures_allowed(ubsan_halt)]
+    names = [n for n in PROFILES if n != "nogestures"
+             and (n != "gestures" or gestures_allowed(ubsan_halt))]
     k = rng.choices([k for k, _ in PICK_WEIGHTS], weights=[w for _, w in PICK_WEIGHTS])[0]
     chosen = set(rng.sample(names, min(k, len(names))))
     return "+".join("%s:%d" % (n, rng.randrange(10000)) for n in PROFILES if n in chosen)

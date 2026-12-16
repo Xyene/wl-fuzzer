@@ -169,6 +169,13 @@ workers share one coverage map, so the X11 build must have the same
 coverage layout as the build: the target's `x11_build` returns it only
 then.
 
+`--nogesture-workers N` makes the first N odd-numbered workers (never
+worker 0) run without gesture bindings: the sway default config's
+`bindgesture swipe:3` and friends swallow synthetic swipes, so gesture
+events never reach clients on the other workers. Their variant gets the
+`nogestures` profile (with a random variant's `gestures` profile dropped)
+and findings record it like any other variant.
+
 `--ndebug-workers K` makes K workers fuzz the target's release-style
 build, compiled with `NDEBUG` as distributions ship it (sway:
 `BUILD-ndebug`, see
