@@ -908,6 +908,26 @@ Each check holds on a correct sway in any state a program can leave:
   toplevels are left out too, so their views match nothing).
   `targets/sway/sweeps/run.py --kbd` runs it on
   sweep programs made with `gen_sweep.py --keep-devices`.
+- Keymap delivery (`kbd_keymap_stale`): a seat's clients must get each
+  keymap its keyboard takes. The client checks after each roundtrip
+  that every live `wl_keyboard` of a virtual keyboard's seat last got
+  a keymap of the format that virtual keyboard last uploaded (`keymap`
+  in its result, see client/README.md). That holds only while the
+  virtual keyboard is the seat's keyboard, so the check is limited to
+  programs where it is the only one: exactly one virtual keyboard made,
+  no `raw`/`rawreq`, no other keyboard device on any seat in the
+  checkpoint's `GET_SEATS`, and no `ctl` that adds, removes, moves or
+  reconfigures input devices (`synth kbd|kbd2|add|reset|remove|unplug`,
+  `seat`, `input`, `reload`). sway makes a keyboard the seat's keyboard
+  on its keys and modifiers, and on configure only when the seat has
+  none, and one removed hands over only to a keyboard with a keymap
+  (`sway_keyboard_destroy`). On an instance where an earlier program's
+  focus probe or `synth` left a keyboard, the check does not apply.
+  Findings: `kbd:keymap_stale(no_keymap)` (a keyboard kept an XKB
+  keymap after the virtual keyboard uploaded `NO_KEYMAP`) and
+  `kbd:keymap_stale(xkb)`. The generic seed
+  `virtual_keyboard_keymap_switch` and the `vkmap` flow
+  (`--proto-weight`) keep a keyboard live across such switches.
 - Frame-callback liveness (`frame_stuck`, `frame_hidden_done`): tracks
   per-surface `wl_surface.frame` callbacks committed with damage and a
   valid buffer; flags `frame:stuck` when a visible, unoccluded view does

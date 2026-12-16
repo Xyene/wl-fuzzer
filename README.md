@@ -216,7 +216,9 @@ compositor to act in order. Each insertion is one whole flow on clients
 the program doesn't use: a security context with sandboxed clients,
 drag and drop between two windows by touch or pointer with a drag icon,
 a tablet tool's cursor set by `wp_cursor_shape_v1` and `set_cursor`,
-`wl_fixes`, screencopy with the cursor overlaid while it moves,
+`wl_fixes`, screencopy with the cursor overlaid while it moves, a
+virtual keyboard switching between an XKB keymap and `NO_KEYMAP` while a
+`wl_keyboard` of its seat stays live (`vkmap`),
 Wayland-to-Wayland clipboard/primary/data-control paste (`wlsel`),
 `zwlr_output_manager_v1` test/apply configurations (`outmgr`), wlroots
 object-lifetime sequences (transient seat destruction during active
