@@ -619,6 +619,54 @@ nout = ksnap(10)
 nout["tree"]["nodes"] = [o for o in nout["tree"]["nodes"] if o.get("name") == "__i3"]
 check("kbd_skip_no_output", S.check_kbd_focus(nout, kres([HELD_W])) == [])
 
+# keymap delivery check (kbd_keymap_stale): the client's keymap report
+# against the checkpoint's seat devices
+VKDEV = {"type": "keyboard", "name": "wlr_virtual_keyboard_v1"}
+SYNTHDEV = {"type": "keyboard", "name": "wlfz synth kbd 0"}
+
+
+def kmsnap(devices=(VKDEV,), seats=1):
+    s = snap([ws(5, "1", "HEADLESS-1")])
+    s["seats"] = [{"name": "seat%d" % i, "focus": 5, "devices": list(devices) if i == 0 else []}
+                  for i in range(seats)]
+    return s
+
+
+def kmres(stale=({"got": 1, "want": 0},), vks=1, raw=False, final=True):
+    return [{"keymap": {"vks": vks, "raw": raw, "final": final, "judged": 1,
+                        "stale": [dict(e, op=7, client="c0") for e in stale]}}]
+
+
+KS = "kbd:keymap_stale(%s)"
+check("keymap_in_default", "kbd_keymap_stale" in S.DEFAULT)
+check("keymap_stale_no_keymap", S.check_kbd_keymap(kmsnap(), kmres()) == [KS % "no_keymap"])
+check("keymap_stale_xkb", S.check_kbd_keymap(kmsnap(), kmres([{"got": 0, "want": 1}]))
+      == [KS % "xkb"])
+check("keymap_stale_both", S.check_kbd_keymap(
+    kmsnap(), kmres([{"got": 1, "want": 0}, {"got": 0, "want": 1}]))
+      == [KS % "no_keymap", KS % "xkb"])
+check("keymap_ok", S.check_kbd_keymap(kmsnap(), kmres(())) == [])
+check("keymap_no_report", S.check_kbd_keymap(kmsnap(), [{}]) == [])
+check("keymap_disabled", S.check_kbd_keymap(kmsnap(), kmres(),
+                                           enabled=S.names("-kbd_keymap_stale")) == [])
+check("keymap_vk_gone_ok", S.check_kbd_keymap(kmsnap(()), kmres()) == [KS % "no_keymap"])
+check("keymap_two_seats_one_kbd", S.check_kbd_keymap(kmsnap(seats=2), kmres())
+      == [KS % "no_keymap"])
+check("keymap_skip_synth_present", S.check_kbd_keymap(kmsnap((VKDEV, SYNTHDEV)), kmres()) == [])
+check("keymap_skip_other_only", S.check_kbd_keymap(kmsnap((SYNTHDEV,)), kmres()) == [])
+check("keymap_skip_two_vks", S.check_kbd_keymap(kmsnap((VKDEV, VKDEV)), kmres()) == [])
+check("keymap_skip_many_vks_made", S.check_kbd_keymap(kmsnap(), kmres(vks=2)) == [])
+check("keymap_skip_raw", S.check_kbd_keymap(kmsnap(), kmres(raw=True)) == [])
+check("keymap_skip_not_final", S.check_kbd_keymap(kmsnap(), kmres(final=False)) == [])
+check("keymap_skip_no_seats", S.check_kbd_keymap(dict(kmsnap(), seats=None), kmres()) == [])
+for cmd in ("synth kbd tap KEY_A", "synth kbd2 press KEY_B", "synth add kbd", "synth reset",
+            "synth remove kbd", "synth unplug all", "seat seat0 attach *",
+            "input type:keyboard xkb_layout de", "reload"):
+    check("keymap_skip_ctl_" + "_".join(cmd.split()[:2]).replace("*", "x"),
+          S.check_kbd_keymap(kmsnap(), kmres(), 'ctl "%s"\n' % cmd) == [])
+check("keymap_ctl_ptr_ok", S.check_kbd_keymap(kmsnap(), kmres(),
+      'ctl "synth ptr move 10 10"\nctl "floating enable"\n') == [KS % "no_keymap"])
+
 # frame-callback liveness checks
 fr_snap = fw_snap((100, 100, 400, 300), app_id="wlfz.w1")
 fr_snap["tree"]["nodes"][1]["nodes"][0]["floating_nodes"][0]["visible"] = True

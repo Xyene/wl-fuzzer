@@ -115,6 +115,12 @@ CHECKS = {
                            "surface holding the keyboard (its last wl_keyboard.enter "
                            "without a leave), or a client view holds it while sway "
                            "focuses another node"),
+    # keymap delivery check: the client's "keymap" report (its checks after
+    # each roundtrip), kbd:keymap_stale(FORMAT)
+    "kbd_keymap_stale": ("client", "with a virtual keyboard as the only keyboard, a live "
+                         "wl_keyboard of its seat last got a keymap of another format "
+                         "than the virtual keyboard last uploaded (detail: the format "
+                         "it did not get, no_keymap or xkb)"),
     # frame-callback liveness checks at checkpoint
     "frame_stuck": ("client", "a visible view with a damaged commit and frame callback "
                     "did not receive wl_callback.done within 350 ms"),
@@ -1137,6 +1143,56 @@ def check_kbd_focus(snap, results, prog_text="", enabled=DEFAULT, lock_left=Fals
             out.add("other_view" if _is_view(focus) else
                     "held_ws" if focus.get("type") == "workspace" else "held_con")
     return ["kbd:focus_mismatch(%s)" % d for d in sorted(out)]
+
+
+# commands that add, remove, move or reconfigure input devices: another
+# keyboard can become the seat's keyboard (sway sets it on a keyboard's key
+# or modifiers, and on configure when the seat has none), and one removed
+# hands over only to a keyboard with a keymap (sway_keyboard_destroy)
+_KEYMAP_SKIP_RE = re.compile(
+    r"^[ \t]*ctl[ \t].*\b(synth[ \t]+(kbd2?|add|reset|remove|unplug)|seat|input|reload)\b",
+    re.M)
+# the name wlroots gives a virtual keyboard's input device
+VK_DEVICE_NAME = "wlr_virtual_keyboard_v1"
+_KEYMAP_DETAIL = {0: "no_keymap", 1: "xkb"}
+
+
+def check_kbd_keymap(snap, results, prog_text="", enabled=DEFAULT):
+    """The client's keymap report: after each roundtrip, with one virtual
+    keyboard made in the program, it compared the format of the last
+    wl_keyboard.keymap each live keyboard of that seat got with the format
+    the virtual keyboard last uploaded (once syncs show the server
+    handled the upload). That holds only while the virtual keyboard is the
+    seat's keyboard, which here means it is the only one: the checkpoint's
+    seats have no other keyboard device, and the program has no command
+    that adds, removes or reconfigures one. Returns
+    ['kbd:keymap_stale(FORMAT)'], FORMAT the format a keyboard did not get
+    (no_keymap, xkb)."""
+    if "kbd_keymap_stale" not in enabled or not snap or not results:
+        return []
+    r = results[-1] if isinstance(results, list) else results
+    if not isinstance(r, dict):
+        return []
+    km = r.get("keymap")
+    # (final: the client reached its checkpoint, so `snap` is this program's)
+    if not isinstance(km, dict) or km.get("vks") != 1 or km.get("raw") or \
+            not km.get("final") or not km.get("stale"):
+        return []
+    if _KEYMAP_SKIP_RE.search(prog_text or ""):
+        return []
+    seats = snap.get("seats")
+    if not isinstance(seats, list):
+        return []
+    kbds = [d for s in seats if isinstance(s, dict) for d in (s.get("devices") or [])
+            if isinstance(d, dict) and d.get("type") == "keyboard"]
+    if len(kbds) > 1 or any(d.get("name") != VK_DEVICE_NAME for d in kbds):
+        return []
+    out = set()
+    for e in km["stale"]:
+        if isinstance(e, dict) and e.get("want") in _KEYMAP_DETAIL and \
+                e.get("got") in _KEYMAP_DETAIL:
+            out.add("kbd:keymap_stale(%s)" % _KEYMAP_DETAIL[e["want"]])
+    return sorted(out)
 
 
 _FRAME_SKIP_RE = re.compile(

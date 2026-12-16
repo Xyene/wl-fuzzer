@@ -78,6 +78,16 @@ struct obj {
 	 * KB_* flags */
 	struct obj *kfocus;
 	unsigned kb;
+	/* wl_keyboard: the format of the last keymap event (if KB_KEYMAP).
+	 * zwp_virtual_keyboard_v1: the format of the last keymap request
+	 * sent (if vk_set), the tick it was sent at, the tick of the end of
+	 * the first sync on its connection after that (0: none yet), and the
+	 * registry name of the wl_seat it was made on */
+	uint32_t kb_fmt;
+	bool vk_set;
+	uint32_t vk_fmt;
+	uint64_t vk_req_tick, vk_settled_tick;
+	uint32_t vk_gname;
 };
 
 /* wl_keyboard flags: a keymap came; a sync after the keyboard was made
@@ -87,6 +97,11 @@ struct obj {
 #define KB_KEYMAP 1u
 #define KB_DONE 2u
 #define KB_OK 4u
+/* the seat lost the keyboard capability after this keyboard's first
+ * keymap: the server made it inert then. (`inert` is set for any
+ * capabilities event without the keyboard, also one the server sent
+ * before it made the keyboard.) */
+#define KB_CAPLOST 8u
 
 #define MAX_ENUM_PEND 64
 #define MAX_ENUM_ACCEPTED 64
@@ -131,6 +146,7 @@ struct client {
 	uint32_t sv_id, sv_code;
 	char sv_msg[512];
 	int sendsize;           /* bytes written into each data source send fd */
+	uint64_t sync_start_ok; /* ctx.tick at the start of the last sync that returned */
 	struct enum_hit enum_pend[MAX_ENUM_PEND];
 	int n_enum_pend;
 };
@@ -273,6 +289,19 @@ struct ctx {
 	bool kbd_grab;
 	bool kbd_stable;
 	struct jbuf kbdj;       /* the report, made at the checkpoint */
+	/* keymap report (kbd_keymap_stale): virtual keyboards made so far;
+	 * raw requests were sent (they may make, or upload a keymap to,
+	 * one the client does not know of); live wl_keyboards compared with
+	 * the virtual keyboard's last upload, and those whose last keymap
+	 * did not match it (one entry per got/want pair) */
+	uint64_t tick;
+	int nvk;
+	bool kmap_off;
+	int kmap_judged;
+	bool kmap_final;        /* checked after the final sync */
+	struct jbuf kmap_stale;
+	int nkmap_stale;
+	unsigned kmap_seen;     /* bit got * 2 + want: an entry was made */
 	bool frame_bad_buf;
 	int64_t last_ctl_ms;
 	/* invalid-enum conformance oracle: requests with invalid enum/bitfield
@@ -696,6 +725,7 @@ static int dispatcher(const void *data, void *target, uint32_t opcode,
 	if (o && o->meta && !strcmp(o->meta->name, "wl_keyboard")) {
 		if (!strcmp(msg->name, "keymap")) {
 			o->kb |= KB_KEYMAP;
+			o->kb_fmt = args[0].u;
 		} else if (!strcmp(msg->name, "enter") || !strcmp(msg->name, "leave")) {
 			struct obj *s = args[1].o ?
 				wl_proxy_get_user_data((struct wl_proxy *)args[1].o) : NULL;
@@ -825,6 +855,9 @@ static int dispatcher(const void *data, void *target, uint32_t opcode,
 			    (!strcmp(oo->meta->name, "wl_keyboard") && !(o->seat_caps & 2u)) ||
 			    (!strcmp(oo->meta->name, "wl_touch") && !(o->seat_caps & 4u)))
 				oo->inert = true;
+			if (!strcmp(oo->meta->name, "wl_keyboard") && !(o->seat_caps & 2u) &&
+			    (oo->kb & KB_KEYMAP))
+				oo->kb |= KB_CAPLOST;
 		}
 	}
 	if (o && o->meta && mm && ci >= 0 &&
@@ -1171,6 +1204,84 @@ static void kbd_commit(struct ctx *x, int ci)
 	}
 }
 
+/* a sync on ci that started at tick t0 returned at t1: the server has
+ * handled each keymap request sent on ci before t0, and sent its
+ * wl_keyboard.keymap events to every client by t1 */
+static void kmap_settle(struct ctx *x, int ci, uint64_t t0, uint64_t t1)
+{
+	for (int i = 0; i < x->nobjs; i++) {
+		struct obj *o = x->objs[i];
+		if (o->client == ci && o->gen == x->c[ci].gen && o->vk_set &&
+		    !o->vk_settled_tick && o->vk_req_tick < t0)
+			o->vk_settled_tick = t1;
+	}
+}
+
+static bool global_gone(const struct client *c, uint32_t gname)
+{
+	for (int i = 0; i < c->nglobals; i++)
+		if (c->globals[i].name == gname && c->globals[i].removed)
+			return true;
+	return false;
+}
+
+static bool kmap_conn_ok(struct ctx *x, const struct obj *o)
+{
+	const struct client *c = &x->c[o->client];
+	return o->gen == c->gen && c->connected && !c->dead && !c->tainted;
+}
+
+/* kbd_keymap_stale: with one virtual keyboard made in the program, each
+ * live wl_keyboard of its seat must have last got a keymap of the format
+ * the virtual keyboard last uploaded, once syncs show that the server
+ * handled the upload and that the keyboard's connection has read what
+ * the server sent it then. Whether the virtual keyboard is the seat's
+ * keyboard is for the caller to tell (sway: statecheck.check_kbd_keymap,
+ * from the seats' devices and the program's commands). */
+static void kmap_check(struct ctx *x)
+{
+	if (x->nvk != 1 || x->kmap_off)
+		return;
+	struct obj *vk = NULL;
+	for (int i = 0; i < x->nobjs && !vk; i++)
+		if (x->objs[i]->meta && !strcmp(x->objs[i]->meta->name, "zwp_virtual_keyboard_v1"))
+			vk = x->objs[i];
+	if (!vk || !vk->alive || vk->inert || !vk->vk_set || !vk->vk_settled_tick ||
+	    !vk->vk_gname || !kmap_conn_ok(x, vk) || global_gone(&x->c[vk->client], vk->vk_gname))
+		return;
+	for (int i = 0; i < x->nobjs; i++) {
+		struct obj *k = x->objs[i];
+		/* a keyboard made while the seat had no keyboard is inert and
+		 * gets no keymap; one that got a keymap is live until the
+		 * capability goes (KB_CAPLOST) */
+		if (!k->meta || strcmp(k->meta->name, "wl_keyboard") || !k->alive ||
+		    (k->kb & (KB_KEYMAP | KB_DONE | KB_CAPLOST)) != (KB_KEYMAP | KB_DONE) ||
+		    !kmap_conn_ok(x, k))
+			continue;
+		const struct obj *seat = NULL;
+		for (int d = 0; d < k->ndeps; d++)
+			if (k->deps[d] && k->deps[d]->meta && !strcmp(k->deps[d]->meta->name, "wl_seat"))
+				seat = k->deps[d];
+		if (!seat || !seat->alive || seat->inert || seat->gname != vk->vk_gname ||
+		    global_gone(&x->c[k->client], seat->gname))
+			continue;
+		/* the keyboard's connection must have synced after the upload
+		 * (same connection) or after the server handled it */
+		uint64_t need = k->client == vk->client ? vk->vk_req_tick : vk->vk_settled_tick;
+		if (x->c[k->client].sync_start_ok <= need)
+			continue;
+		x->kmap_judged++;
+		if (k->kb_fmt == vk->vk_fmt)
+			continue;
+		unsigned bit = 1u << ((k->kb_fmt ? 2 : 0) + (vk->vk_fmt ? 1 : 0));
+		if (x->kmap_seen & bit)
+			continue;
+		x->kmap_seen |= bit;
+		jb_fmt(&x->kmap_stale, "%s{\"op\": %d, \"client\": \"c%d\", \"got\": %u, \"want\": %u}",
+		       x->nkmap_stale++ ? ", " : "", x->cur_op, k->client, k->kb_fmt, vk->vk_fmt);
+	}
+}
+
 /* 0 done, 1 roundtrip timeout, -1 client died, -2 program deadline */
 static int do_sync(struct ctx *x, int ci, int timeout_ms)
 {
@@ -1180,6 +1291,7 @@ static int do_sync(struct ctx *x, int ci, int timeout_ms)
 	int done = 0;
 	log_client = c;
 	struct obj *lock = x->lock_obj;
+	uint64_t t0 = ++x->tick;
 	struct wl_proxy *cb = wl_proxy_marshal_flags((struct wl_proxy *)c->d, 0,
 						     &wlfz_wl_callback_interface, 1, 0, NULL);
 	if (!cb)
@@ -1224,6 +1336,8 @@ static int do_sync(struct ctx *x, int ci, int timeout_ms)
 	if (rc == 0 && !c->dead && !wl_display_get_error(c->d)) {
 		enum_commit_pending(x, ci);
 		kbd_commit(x, ci);
+		c->sync_start_ok = t0;
+		kmap_settle(x, ci, t0, ++x->tick);
 	} else if (rc == -1) {
 		c->n_enum_pend = 0;
 	}
@@ -2260,6 +2374,13 @@ static int op_req(struct ctx *x, const struct op *op)
 			  x->c[x->lock_obj->client].dead))
 			x->lock_obj = NULL;
 	}
+	if (!strcmp(o->meta->name, "zwp_virtual_keyboard_v1") && !strcmp(op->reqname, "keymap") &&
+	    op->nargs >= 1) {
+		o->vk_set = true;
+		o->vk_fmt = wa[0].u;
+		o->vk_req_tick = ++x->tick;
+		o->vk_settled_tick = 0;
+	}
 	if (mm->destructor)
 		obj_kill(x, o);
 	/* wl_fixes.destroy_registry destroys its argument, a wl_registry:
@@ -2291,6 +2412,14 @@ static int op_req(struct ctx *x, const struct op *op)
 			}
 			wl_proxy_add_dispatcher(np, dispatcher, x, no);
 			name_obj(x, no, newname, true);
+			if (!strcmp(o->meta->name, "zwp_virtual_keyboard_manager_v1") &&
+			    !strcmp(op->reqname, "create_virtual_keyboard")) {
+				x->nvk++;
+				for (int k = 0; k < no->ndeps; k++)
+					if (no->deps[k] && no->deps[k]->meta &&
+					    !strcmp(no->deps[k]->meta->name, "wl_seat"))
+						no->vk_gname = no->deps[k]->gname;
+			}
 			if (!strcmp(o->meta->name, "wl_compositor") &&
 			    !strcmp(op->reqname, "create_surface")) {
 				if (x->nfsurfs < MAX_FRAME_SURFS)
@@ -2423,6 +2552,7 @@ static int op_rawreq(struct ctx *x, const struct op *op)
 	uint32_t target;
 	x->lock_off = true;     /* it may lock or unlock */
 	x->lock_obj = NULL;
+	x->kmap_off = true;
 	x->focus_grab_proto = true;
 	if (op->name) {
 		o = lookup(x, op->name);
@@ -2625,6 +2755,7 @@ static int op_raw(struct ctx *x, const struct op *op)
 	}
 	x->lock_off = true;     /* it may lock or unlock */
 	x->lock_obj = NULL;
+	x->kmap_off = true;
 	x->c[ci].tainted = true;
 	x->c[ci].n_enum_pend = 0;
 	x->tainted_mask |= 1u << ci;
@@ -2741,6 +2872,8 @@ static int op_roundtrip(struct ctx *x, const struct op *op)
 		add_skip(x, "rt_timeout");
 		return 1;
 	}
+	if (r == 0)
+		kmap_check(x);
 	return 0;
 }
 
@@ -3266,6 +3399,12 @@ static void write_result(struct ctx *x, const struct program *p, FILE *out)
 		       (unsigned long long)x->data_sent, (unsigned long long)x->data_received);
 	if (x->kbdj.s)
 		jb_raw(&b, x->kbdj.s);
+	if (x->nvk)
+		jb_fmt(&b, ", \"keymap\": {\"vks\": %d, \"raw\": %s, \"final\": %s, "
+		       "\"judged\": %d, \"stale\": [%s]}",
+		       x->nvk, x->kmap_off ? "true" : "false", x->kmap_final ? "true" : "false",
+		       x->kmap_judged,
+		       x->kmap_stale.s ? x->kmap_stale.s : "");
 	if (x->o->checkpoint) {
 		bool has_aids = false;
 		for (int ci = 0; ci < MAX_CLIENTS; ci++)
@@ -3491,10 +3630,15 @@ int run_program(const struct program *p, const struct run_opts *ro)
 			if (r == -2)
 				break;
 		}
-		if (x->timed_out)
+		if (x->timed_out) {
 			x->cur_op = p->nops;
-		else
+		} else {
+			/* before the checkpoint: the caller's probes there may
+			 * change the seat's keyboard */
+			kmap_check(x);
+			x->kmap_final = true;
 			state_checkpoint(x, p->nops);
+		}
 	}
 	/* --checkpoint: with every window of the program still mapped and the
 	 * server synced, let the caller look at the compositor's state before
@@ -3637,6 +3781,7 @@ int run_program(const struct program *p, const struct run_opts *ro)
 	jb_free(&x->ctlfail);
 	jb_free(&x->lockleak);
 	jb_free(&x->kbdj);
+	jb_free(&x->kmap_stale);
 	for (int ci = 0; ci < MAX_CLIENTS; ci++)
 		for (int k = 0; k < x->n_client_app_ids[ci]; k++)
 			free(x->client_app_ids[ci][k]);
