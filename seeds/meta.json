@@ -1769,6 +1769,23 @@
   ],
   "persistent": null
  },
+ "valid/virtual_keyboard_keymap_switch.wlfz": {
+  "allow_errors": false,
+  "desc": "virtual keyboard keymap XKB, then NO_KEYMAP, then XKB again, while wl_keyboards on two clients stay live (each must follow the format)",
+  "expect": [
+   "wl_keyboard.keymap",
+   "wl_keyboard.key"
+  ],
+  "experr": null,
+  "ifaces": [
+   "wl_compositor",
+   "wl_seat",
+   "wl_shm",
+   "xdg_wm_base",
+   "zwp_virtual_keyboard_manager_v1"
+  ],
+  "persistent": null
+ },
  "valid/virtual_keyboard_typing.wlfz": {
   "allow_errors": false,
   "desc": "virtual keyboard keymap, keys, modifiers into a focused toplevel; re-keymap; destroy",

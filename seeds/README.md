@@ -1,6 +1,6 @@
 # Seed corpus
 
-55 valid + 75 invalid `.wlfz` programs that use only Wayland protocol
+56 valid + 75 invalid `.wlfz` programs that use only Wayland protocol
 requests, so they run against any compositor. Programs that also drive a
 compositor through `ctl` live with their target (for sway:
 `targets/sway/seeds/`).
