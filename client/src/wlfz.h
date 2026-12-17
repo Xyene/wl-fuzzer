@@ -27,7 +27,7 @@ enum exit_code {
 enum op_kind {
 	OP_CONNECT, OP_DISCONNECT, OP_BIND, OP_REQ, OP_RAWREQ, OP_RAW,
 	OP_ROUNDTRIP, OP_DISPATCH, OP_CTL, OP_WAIT, OP_X11, OP_NAME, OP_SENDSIZE,
-	OP_DRAIN, OP_XFERCHECK,
+	OP_DRAIN, OP_XFERCHECK, OP_MARK,
 };
 
 /* token prefix */
@@ -106,6 +106,9 @@ struct program {
 
 /* parse.c */
 int parse_program(const char *path, struct program *p);
+int parse_op_line(const char *line, int lineno, struct op *out, bool *empty,
+		  char *err, size_t errcap);
+void free_op(struct op *op);
 void free_program(struct program *p);
 
 /* util */
@@ -118,9 +121,11 @@ struct run_opts {
 	FILE *result;
 	const char *policy_path;     /* ctl policy file, NULL: none */
 	bool checkpoint;             /* --checkpoint: pause before hanging up */
+	bool interactive;            /* --interactive: read ops from stdin, stream stdout */
 };
 /* returns exit code contribution (0, 3, 4, 5) */
 int run_program(const struct program *p, const struct run_opts *o);
+int run_interactive(const struct run_opts *o);
 void run_global_init(const struct run_opts *o);
 
 /* json.c */

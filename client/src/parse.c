@@ -692,6 +692,24 @@ static int parse_op(struct pstate *ps, struct op *op, char **t, int n)
 		op->ms = ms > 600 ? 600 : (int)ms;
 		return 0;
 	}
+	if (!strcmp(k, "mark")) {
+		op->kind = OP_MARK;
+		op->client = -1;
+		if (n < 2 || n > 3)
+			return perr(ps, "mark NAME [cN]");
+		size_t ml = strlen(t[1]);
+		if (ml == 0 || ml > 128)
+			return perr(ps, "bad mark name");
+		for (size_t i = 0; i < ml; i++) {
+			unsigned char ch = (unsigned char)t[1][i];
+			if (!(isalnum(ch) || ch == '_' || ch == '-' || ch == '.'))
+				return perr(ps, "bad mark name '%.32s'", t[1]);
+		}
+		op->name = xstrndup(t[1], ml);
+		if (n == 3 && parse_client(ps, t[2], &op->client))
+			return -1;
+		return 0;
+	}
 	return perr(ps, "unknown op '%.32s'", k);
 }
 
@@ -703,23 +721,58 @@ static void free_arg(struct arg *a)
 	free(a->new_iface);
 }
 
+void free_op(struct op *op)
+{
+	for (int j = 0; j < op->nargs; j++)
+		free_arg(&op->args[j]);
+	free(op->args);
+	free(op->name);
+	free(op->iface);
+	free(op->reqname);
+	free(op->bytes);
+	memset(op, 0, sizeof *op);
+}
+
 void free_program(struct program *p)
 {
-	for (int i = 0; i < p->nops; i++) {
-		struct op *op = &p->ops[i];
-		for (int j = 0; j < op->nargs; j++)
-			free_arg(&op->args[j]);
-		free(op->args);
-		free(op->name);
-		free(op->iface);
-		free(op->reqname);
-		free(op->bytes);
-	}
+	for (int i = 0; i < p->nops; i++)
+		free_op(&p->ops[i]);
 	free(p->ops);
 	free(p->error);
 	p->ops = NULL;
 	p->nops = 0;
 	p->error = NULL;
+}
+
+int parse_op_line(const char *line, int lineno, struct op *out, bool *empty,
+		  char *err, size_t errcap)
+{
+	struct pstate ps = {.line = lineno};
+	*empty = false;
+	memset(out, 0, sizeof *out);
+	size_t len = strlen(line);
+	if (len > MAX_TOKEN_BYTES * 2) {
+		perr(&ps, "line too long");
+		if (err && errcap)
+			snprintf(err, errcap, "%s", ps.err);
+		return -1;
+	}
+	char *copy = xstrndup(line, len);
+	char **toks = NULL;
+	int ntok = 0;
+	int rc = tokenize(&ps, copy, &toks, &ntok);
+	if (rc == 0 && ntok == 0) {
+		*empty = true;
+	} else if (rc == 0) {
+		rc = parse_op(&ps, out, toks, ntok);
+		if (rc)
+			free_op(out);
+	}
+	free(toks);
+	free(copy);
+	if (rc && err && errcap)
+		snprintf(err, errcap, "%s", ps.err);
+	return rc;
 }
 
 int parse_program(const char *path, struct program *p)
@@ -751,18 +804,16 @@ int parse_program(const char *path, struct program *p)
 		}
 		if (len && line[len - 1] == '\n')
 			line[--len] = '\0';
-		char **toks;
-		int ntok;
-		if (tokenize(&ps, line, &toks, &ntok)) {
+		struct op op;
+		bool empty = false;
+		if (parse_op_line(line, ps.line, &op, &empty, ps.err, sizeof ps.err)) {
 			rc = -1;
 			break;
 		}
-		if (ntok == 0) {
-			free(toks);
+		if (empty)
 			continue;
-		}
 		if (p->nops >= MAX_OPS) {
-			free(toks);
+			free_op(&op);
 			rc = perr(&ps, "more than %d ops", MAX_OPS);
 			break;
 		}
@@ -770,20 +821,13 @@ int parse_program(const char *path, struct program *p)
 			opcap = opcap ? opcap * 2 : 64;
 			struct op *no = realloc(p->ops, opcap * sizeof *no);
 			if (!no) {
-				free(toks);
+				free_op(&op);
 				rc = perr(&ps, "oom");
 				break;
 			}
 			p->ops = no;
 		}
-		struct op *op = &p->ops[p->nops++];
-		memset(op, 0, sizeof *op);
-		int r = parse_op(&ps, op, toks, ntok);
-		free(toks);
-		if (r) {
-			rc = -1;
-			break;
-		}
+		p->ops[p->nops++] = op;
 	}
 	free(line);
 	fclose(f);

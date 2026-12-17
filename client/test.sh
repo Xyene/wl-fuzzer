@@ -72,6 +72,69 @@ printf 'connect c0\nreq shm.create_pool new:p h:shm:solid:0x10:ff0000 i:0\n' > $
 $BIN --result $OUT/patbad.jsonl $OUT/patbad.wlfz 2>/dev/null; rc=$?
 step $([ $rc = 2 ] && grep -q '"parse_error": "line 2' $OUT/patbad.jsonl && echo 0 || echo 1) "bad shm pattern -> exit 2 (got $rc)"
 
+# 3d. interactive mode (--interactive) and mark op
+cat > $OUT/inter.wlfz <<'EOF'
+connect c0
+bind c0 comp wl_compositor 4
+bind c0 shm wl_shm 1
+bind c0 wm xdg_wm_base 2
+mark bound
+req shm.create_pool new:pool h:shm:quad:16x16 i:1024
+req pool.create_buffer new:buf i:0 i:16 i:16 i:64 u:0
+req comp.create_surface new:s
+req wm.get_xdg_surface new:xs o:s
+req xs.get_toplevel new:tl
+req s.commit
+mark configured c0
+req xs.ack_configure u:$ev!:xs.configure.0
+req s.attach o:buf i:0 i:0
+req s.damage i:0 i:0 i:16 i:16
+req s.commit
+mark mapped
+EOF
+$BIN --interactive --result $OUT/inter.jsonl < $OUT/inter.wlfz > $OUT/inter.out 2>$OUT/inter.err; rc=$?
+step $([ $rc = 0 ] \
+	&& grep -q '^wlfz-mark bound$' $OUT/inter.out \
+	&& grep -q '^wlfz-mark configured$' $OUT/inter.out \
+	&& grep -q '^wlfz-mark mapped$' $OUT/inter.out \
+	&& grep -q '^wlfz-ev c0 xs xdg_surface#[0-9]*\.configure(' $OUT/inter.out \
+	&& grep -q '^wlfz-obj c0 tl xdg_toplevel#' $OUT/inter.out \
+	&& grep -q '^wlfz-result ' $OUT/inter.out \
+	&& grep -q '"skipped": \[\]' $OUT/inter.jsonl \
+	&& grep -q '"protocol_errors": \[\]' $OUT/inter.jsonl \
+	&& ! grep -q "ERROR: AddressSanitizer\|runtime error:\|LeakSanitizer" $OUT/inter.err \
+	&& echo 0 || echo 1) "interactive mode and mark op (exit $rc)"
+
+# 3e. interactive mode with chunked stdin (live round-trip between chunks)
+python3 - "$BIN" <<'PYEOF'
+import subprocess, sys
+p = subprocess.Popen([sys.argv[1], "--interactive"],
+                     stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                     stderr=subprocess.PIPE, text=True)
+def wait_mark(name):
+    lines = []
+    for line in p.stdout:
+        line = line.rstrip("\n")
+        lines.append(line)
+        if line == f"wlfz-mark {name}":
+            return lines
+    raise AssertionError(f"EOF before mark {name}")
+
+p.stdin.write("connect c0\nbind c0 comp wl_compositor 4\nmark m1\n")
+p.stdin.flush()
+l1 = wait_mark("m1")
+assert any(l.startswith("wlfz-obj c0 comp wl_compositor#") for l in l1), l1
+p.stdin.write("req comp.create_surface new:s\nmark m2\n")
+p.stdin.flush()
+l2 = wait_mark("m2")
+assert any(l.startswith("wlfz-obj c0 s wl_surface#") for l in l2), l2
+p.stdin.close()
+rest = p.stdout.read()
+assert "wlfz-result " in rest, rest
+assert p.wait(timeout=5) == 0
+PYEOF
+step $? "interactive chunked stdin + live mark sync"
+
 # 4. compositor gone -> exit 3
 WAYLAND_DISPLAY=wayland-nonexistent $BIN --result $OUT/nc.jsonl examples/xdg_toplevel_shm.wlfz 2>/dev/null; rc=$?
 step $([ $rc = 3 ] && grep -q '"connect_failed": true' $OUT/nc.jsonl && echo 0 || echo 1) "connect failure -> exit 3 (got $rc)"
