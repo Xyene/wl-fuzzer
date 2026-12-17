@@ -49,6 +49,13 @@ enum fd_kind {
 	FD_LISTEN_SOCK, FD_PIPE_W_SLOW,
 };
 
+enum shm_pat {
+	SHM_PAT_NONE,
+	SHM_PAT_SOLID,
+	SHM_PAT_QUAD,
+	SHM_PAT_CHECKER,
+};
+
 struct arg {
 	enum arg_kind kind;
 	enum val_src src;
@@ -64,6 +71,10 @@ struct arg {
 	enum fd_kind fdk;
 	uint32_t fd_size;
 	uint8_t fd_byte;
+	enum shm_pat fd_pat;
+	uint32_t fd_w, fd_h;
+	uint32_t fd_cell;
+	uint32_t fd_colors[4];
 };
 
 struct op {

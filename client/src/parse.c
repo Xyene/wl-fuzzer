@@ -264,6 +264,112 @@ static int parse_fixed(const char *s, uint32_t *out)
 	return 0;
 }
 
+static bool parse_argb(const char *s, uint32_t *out)
+{
+	size_t n = strlen(s);
+	if (n != 6 && n != 8)
+		return false;
+	uint32_t v = 0;
+	for (size_t i = 0; i < n; i++) {
+		int h = hexval(s[i]);
+		if (h < 0)
+			return false;
+		v = (v << 4) | (uint32_t)h;
+	}
+	if (n == 6)
+		v |= 0xff000000u;
+	*out = v;
+	return true;
+}
+
+static bool parse_dims(const char *s, uint32_t *w, uint32_t *h)
+{
+	const char *x = strchr(s, 'x');
+	if (!x)
+		return false;
+	char wb[32];
+	size_t wl = (size_t)(x - s);
+	if (wl == 0 || wl >= sizeof wb)
+		return false;
+	memcpy(wb, s, wl);
+	wb[wl] = '\0';
+	int64_t wi, hi;
+	if (!parse_num(wb, 1, 16384, &wi) || !parse_num(x + 1, 1, 16384, &hi))
+		return false;
+	if ((uint64_t)wi * (uint64_t)hi * 4ull > MAX_SHM_ONE)
+		return false;
+	*w = (uint32_t)wi;
+	*h = (uint32_t)hi;
+	return true;
+}
+
+static int parse_shm_pattern(struct pstate *ps, const char *s, struct arg *a)
+{
+	char buf[160];
+	if (strlen(s) >= sizeof buf)
+		return perr(ps, "shm pattern too long");
+	strcpy(buf, s);
+	char *parts[8];
+	int np = 0;
+	for (char *p = buf; p && np < 8; ) {
+		parts[np++] = p;
+		char *c = strchr(p, ':');
+		if (c) {
+			*c = '\0';
+			p = c + 1;
+		} else {
+			p = NULL;
+		}
+	}
+	if (np < 2)
+		return perr(ps, "bad shm pattern '%.32s'", s);
+	if (!parse_dims(parts[1], &a->fd_w, &a->fd_h))
+		return perr(ps, "bad shm pattern dimensions '%.32s'", parts[1]);
+	a->fd_size = a->fd_w * a->fd_h * 4u;
+	if (!strcmp(parts[0], "solid")) {
+		if (np != 3 || !parse_argb(parts[2], &a->fd_colors[0]))
+			return perr(ps, "h:shm:solid:WxH:[AA]RRGGBB");
+		a->fd_pat = SHM_PAT_SOLID;
+		return 0;
+	}
+	if (!strcmp(parts[0], "quad")) {
+		a->fd_colors[0] = 0xffff0000u;
+		a->fd_colors[1] = 0xff00ff00u;
+		a->fd_colors[2] = 0xff0000ffu;
+		a->fd_colors[3] = 0xffffff00u;
+		if (np == 6) {
+			for (int i = 0; i < 4; i++)
+				if (!parse_argb(parts[2 + i], &a->fd_colors[i]))
+					return perr(ps, "bad quad color '%.32s'", parts[2 + i]);
+		} else if (np != 2) {
+			return perr(ps, "h:shm:quad:WxH[:TL:TR:BL:BR]");
+		}
+		a->fd_pat = SHM_PAT_QUAD;
+		return 0;
+	}
+	if (!strcmp(parts[0], "checker")) {
+		a->fd_cell = 8;
+		a->fd_colors[0] = 0xffffffffu;
+		a->fd_colors[1] = 0xff000000u;
+		if (np >= 3) {
+			int64_t cell;
+			if (!parse_num(parts[2], 1, 65536, &cell))
+				return perr(ps, "bad checker cell size '%.32s'", parts[2]);
+			a->fd_cell = (uint32_t)cell;
+		}
+		if (np == 5) {
+			if (!parse_argb(parts[3], &a->fd_colors[0]) ||
+			    !parse_argb(parts[4], &a->fd_colors[1]))
+				return perr(ps, "bad checker colors");
+		} else if (np != 2 && np != 3) {
+			return perr(ps, "h:shm:checker:WxH[:CELL[:C1:C2]]");
+		}
+		a->fd_pat = SHM_PAT_CHECKER;
+		return 0;
+	}
+	return perr(ps, "unknown shm pattern '%.32s'", parts[0]);
+}
+
 static int parse_arg(struct pstate *ps, const char *t, struct arg *a)
 {
 	memset(a, 0, sizeof *a);
@@ -394,8 +500,11 @@ static int parse_arg(struct pstate *ps, const char *t, struct arg *a)
 		bool ro = !strncmp(v, "shm_ro:", 7);
 		if (ro || !strncmp(v, "shm:", 4)) {
 			a->fdk = ro ? FD_SHM_RO : FD_SHM;
+			const char *spec = v + (ro ? 7 : 4);
+			if (isalpha((unsigned char)spec[0]))
+				return parse_shm_pattern(ps, spec, a);
 			char buf[64];
-			snprintf(buf, sizeof buf, "%s", v + (ro ? 7 : 4));
+			snprintf(buf, sizeof buf, "%s", spec);
 			char *c = strchr(buf, ':');
 			if (c) {
 				*c++ = '\0';

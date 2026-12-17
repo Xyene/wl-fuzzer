@@ -77,6 +77,14 @@ Additions (all backwards compatible):
   ack the same serial twice.
 - **`cN_IFACE_K` aliases** for server-created objects are always unique
   per client, unlike `IFACE_K`, whose first creator wins.
+- **`h:shm:solid:WxH:COLOR`**, **`h:shm:quad:WxH[:TL:TR:BL:BR]`**,
+  **`h:shm:checker:WxH[:CELL[:C1:C2]]`** (and `h:shm_ro:...` equivalents):
+  `W * H * 4`-byte memfds filled with ARGB8888 (`0xAARRGGBB`, little-endian)
+  patterns for `wl_shm.create_pool`, usable on any `wl_surface` buffer
+  including cursor surfaces. Each colour is 6 hex digits (`RRGGBB`, opaque
+  alpha `ff`) or 8 hex digits (`AARRGGBB`). `quad` splits at `W/2` and `H/2`
+  and defaults to red, green, blue, yellow (`ff0000`, `00ff00`, `0000ff`,
+  `ffff00`); `checker` defaults to cell size `8` with `ffffff` and `000000`.
 - **`u:$keymap_size`**: the size in bytes, including the trailing NUL, of
   the `h:keymap` keymap, the xkbcommon evdev/pc105/us keymap.
 - **`h:listen_sock`**: a listening AF_UNIX socket on an autobound
