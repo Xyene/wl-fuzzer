@@ -223,6 +223,14 @@ try:
     check("known_crash_reboot_counted",
           sh.counters.get("known_crash_reboots_b:master", 0) >= 1, dict(sh.counters))
 
+    # Shutdown during _flush_ubsan_cross leaves self.bk = None without crashing _loop
+    p_ub_stop = Program.parse(
+        "# wlfz v1\nconnect c0\nreq t.set_title s:WLFZ_MOCK_UBSAN99\nroundtrip c0\n")
+    sh.stop.set()
+    wm.one_case(p_ub_stop)
+    check("stop_during_ubsan_cross_no_crash", wm.bk is None)
+    sh.stop.clear()
+
     wg.bk and wg.bk.stop()
     wm.bk and wm.bk.stop()
 
