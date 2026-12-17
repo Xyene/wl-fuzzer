@@ -24,6 +24,9 @@ CLIENTS = ["c0", "c1", "c2", "c3"]
 # A few generically useful fd tokens.
 FD_TOKENS = ["h:shm:4096", "h:shm:0", "h:shm:65536", "h:shm_ro:4096",
              "h:keymap", "h:devnull", "h:pipe_r", "h:pipe_w", "h:listen_sock"]
+# Linux udmabuf DMA-BUF fd tokens: only enabled when dmabuf=True so pixman
+# campaigns and environments without /dev/udmabuf never emit them.
+UDMABUF_FD_TOKENS = ["h:udmabuf:4096", "h:udmabuf:65536"]
 # fd args whose name says what the compositor accepts: a listening socket
 # (wp_security_context_manager_v1.create_listener) and a pipe read end it
 # polls for hangup
@@ -76,7 +79,8 @@ class Ctl:
 class Mutator:
     def __init__(self, model: Model, ctl: Ctl | None = None,
                  corpus: list[Program] | None = None, rng: random.Random | None = None,
-                 x11=None, upload=None, txn=None, proto=None, max_wait_ms: int | None = None):
+                 x11=None, upload=None, txn=None, proto=None, max_wait_ms: int | None = None,
+                 dmabuf: bool = False):
         self.model = model
         self.rng = rng or random.Random()
         self.corpus = corpus or []
@@ -85,6 +89,8 @@ class Mutator:
         self.upload = upload        # bufgen.UploadFailGen (--upload-fail-weight)
         self.txn = txn              # txngen.TxnGen with --txn-weight
         self.proto = proto          # protogen.ProtoGen with --proto-weight
+        self.dmabuf = bool(dmabuf)
+        self.fd_tokens = list(FD_TOKENS) + (list(UDMABUF_FD_TOKENS) if self.dmabuf else [])
         self.max_wait_ms = self.MAX_WAIT_MS if max_wait_ms is None else max(0, int(max_wait_ms))
         # (weight, method)
         self._weighted = [
@@ -314,7 +320,7 @@ class Mutator:
             tok = FD_BY_NAME.get(arg.get("name"))
             if tok and self.rng.random() < 0.8:
                 return tok
-            return self.rng.choice(FD_TOKENS)
+            return self.rng.choice(self.fd_tokens)
         if t == "object":
             tgt = arg.get("interface")
             o = self._rand_live_obj(st, iface=tgt, client=client)
