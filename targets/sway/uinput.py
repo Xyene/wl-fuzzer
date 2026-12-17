@@ -299,8 +299,14 @@ def get_sysname(fd):
     return name
 
 
-def find_event_node(sysname, sys_root=SYS_ROOT, dev_root=DEV_ROOT, timeout_s=5.0):
+def find_event_node(sysname, sys_root=SYS_ROOT, dev_root=DEV_ROOT, timeout_s=5.0,
+                    require_rw=True):
     """Locate the eventN child and major:minor for `sysname` under `/sys`.
+
+    When `dev_root` is set and `require_rw` is True, waits until the created
+    `/dev/input/eventN` node is readable and writable by the current process
+    (host udev may apply group permissions asynchronously after devtmpfs
+    creates the node).
 
     Returns `(event_name, major, minor, devnode)`.
     """
@@ -309,6 +315,7 @@ def find_event_node(sysname, sys_root=SYS_ROOT, dev_root=DEV_ROOT, timeout_s=5.0
         os.path.join(sys_root, "class", "input", sysname),
     )
     deadline = time.monotonic() + max(0.0, timeout_s)
+    last_unready = None
     while True:
         for base in candidates:
             if not os.path.isdir(base):
@@ -334,9 +341,17 @@ def find_event_node(sysname, sys_root=SYS_ROOT, dev_root=DEV_ROOT, timeout_s=5.0
                 except ValueError:
                     continue
                 devnode = os.path.join(dev_root, "input", ent) if dev_root else None
-                if devnode is None or os.path.exists(devnode):
+                if devnode is None:
                     return ent, major, minor, devnode
+                if os.path.exists(devnode):
+                    if not require_rw or os.access(devnode, os.R_OK | os.W_OK):
+                        return ent, major, minor, devnode
+                    last_unready = devnode
         if time.monotonic() >= deadline:
+            if last_unready is not None:
+                raise OSError(
+                    "event node %s for %s not readable/writable by uid %d"
+                    % (last_unready, sysname, os.getuid()))
             raise OSError("event node for %s did not appear under %s" % (sysname, sys_root))
         time.sleep(0.01)
 
@@ -678,7 +693,7 @@ class UinputDevices:
     def devnodes(self):
         return [d["devnode"] for d in self.devices if d.get("devnode")]
 
-    def _create_one(self, spec, write_udev):
+    def _open_device(self, spec):
         bad_keys = sorted(set(spec["keybits"]) & FORBIDDEN_KBD_KEYCODES)
         if bad_keys:
             raise ValueError("refusing to create uinput device with forbidden keycodes: %r" % bad_keys)
@@ -701,26 +716,6 @@ class UinputDevices:
             created = True
             self.fds.append(fd)
             sysname = get_sysname(fd)
-            event_name, major, minor, devnode = find_event_node(
-                sysname, sys_root=self.sys_root, dev_root=self.dev_root)
-            udev_path = None
-            if write_udev:
-                props = dict(spec["udev_props"])
-                if not self._specs_explicit or self._seat_arg is not None:
-                    props["ID_SEAT"] = self.seat
-                udev_path = write_udev_entry(
-                    major, minor, props, udev_dir=self.udev_dir)
-                self.udev_files.append(udev_path)
-            self.devices.append({
-                "name": spec["name"],
-                "sysname": sysname,
-                "event": event_name,
-                "major": major,
-                "minor": minor,
-                "devnode": devnode,
-                "udev_path": udev_path,
-                "seat": self.seat,
-            })
         except Exception:
             if not created:
                 try:
@@ -728,6 +723,33 @@ class UinputDevices:
                 except OSError:
                     pass
             raise
+        return fd, sysname
+
+    def _register_device(self, spec, sysname, write_udev):
+        event_name, major, minor, devnode = find_event_node(
+            sysname, sys_root=self.sys_root, dev_root=self.dev_root)
+        udev_path = None
+        if write_udev:
+            props = dict(spec["udev_props"])
+            if not self._specs_explicit or self._seat_arg is not None:
+                props["ID_SEAT"] = self.seat
+            udev_path = write_udev_entry(
+                major, minor, props, udev_dir=self.udev_dir)
+            self.udev_files.append(udev_path)
+        self.devices.append({
+            "name": spec["name"],
+            "sysname": sysname,
+            "event": event_name,
+            "major": major,
+            "minor": minor,
+            "devnode": devnode,
+            "udev_path": udev_path,
+            "seat": self.seat,
+        })
+
+    def _create_one(self, spec, write_udev):
+        fd, sysname = self._open_device(spec)
+        self._register_device(spec, sysname, write_udev)
         return fd
 
     def start(self):
@@ -746,8 +768,11 @@ class UinputDevices:
         if not self._specs_explicit:
             self.specs = device_specs(self.worker_id, seat=self.seat)
         try:
-            for spec in self.specs:
-                self._create_one(spec, write_udev)
+            # Create all uinput devices first so host udev applies devnode
+            # permissions for them in parallel before we wait on each node.
+            opened = [(spec, self._open_device(spec)[1]) for spec in self.specs]
+            for spec, sysname in opened:
+                self._register_device(spec, sysname, write_udev)
         except Exception:
             self.stop()
             raise

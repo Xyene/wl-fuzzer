@@ -123,6 +123,20 @@ try:
     check("find_event_node_ok", (ev, maj, mn, node) == (
         "event19", 13, 83, os.path.join(fake_dev, "input", "event19")), (ev, maj, mn, node))
 
+    if os.geteuid() != 0:
+        os.chmod(node, 0o000)
+        try:
+            try:
+                U.find_event_node("input42", sys_root=fake_sys, dev_root=fake_dev, timeout_s=0.03)
+                check("find_event_node_unreadable_raises", False)
+            except OSError as e:
+                check("find_event_node_unreadable_raises", "not readable/writable" in str(e), str(e))
+            ev2, _, _, _ = U.find_event_node(
+                "input42", sys_root=fake_sys, dev_root=fake_dev, timeout_s=0.03, require_rw=False)
+            check("find_event_node_require_rw_false", ev2 == "event19", ev2)
+        finally:
+            os.chmod(node, 0o600)
+
     try:
         U.find_event_node("input999", sys_root=fake_sys, dev_root=fake_dev, timeout_s=0.01)
         check("find_event_node_missing_raises", False)
