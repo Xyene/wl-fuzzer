@@ -72,6 +72,18 @@ printf 'connect c0\nreq shm.create_pool new:p h:shm:solid:0x10:ff0000 i:0\n' > $
 $BIN --result $OUT/patbad.jsonl $OUT/patbad.wlfz 2>/dev/null; rc=$?
 step $([ $rc = 2 ] && grep -q '"parse_error": "line 2' $OUT/patbad.jsonl && echo 0 || echo 1) "bad shm pattern -> exit 2 (got $rc)"
 
+# 3c2. h:udmabuf:SIZE[:BYTE] validation, missing /dev/udmabuf failure, and creation
+printf 'connect c0\nreq dmabuf.add h:udmabuf:0 u:0 u:0 u:64 u:0 u:0\n' > $OUT/ubad.wlfz
+$BIN --result $OUT/ubad.jsonl $OUT/ubad.wlfz 2>/dev/null; rc=$?
+step $([ $rc = 2 ] && grep -q '"parse_error": "line 2: bad udmabuf size' $OUT/ubad.jsonl && echo 0 || echo 1) "h:udmabuf size 0 -> exit 2 (got $rc)"
+printf 'connect c0\nbind c0 shm wl_shm 1\nreq shm.create_pool new:p h:udmabuf:4096:80 i:4096\nroundtrip c0\n' > $OUT/udma.wlfz
+WLFZ_UDMABUF_DEV=/nonexistent/udmabuf $BIN --result $OUT/umiss.jsonl $OUT/udma.wlfz 2>$OUT/umiss.err; rc=$?
+step $([ $rc = 2 ] && grep -q '"parse_error": "line 3: h:udmabuf requires /nonexistent/udmabuf:' $OUT/umiss.jsonl && grep -q 'h:udmabuf requires' $OUT/umiss.err && echo 0 || echo 1) "h:udmabuf missing device -> exit 2 (got $rc)"
+if [ -r /dev/udmabuf ] && [ -w /dev/udmabuf ]; then
+	$BIN --result $OUT/uok.jsonl $OUT/udma.wlfz 2>$OUT/uok.err; rc=$?
+	step $([ $rc = 0 ] && grep -q '"skipped": \[\]' $OUT/uok.jsonl && ! grep -q "ERROR: AddressSanitizer\|runtime error:\|LeakSanitizer" $OUT/uok.err && echo 0 || echo 1) "h:udmabuf fd creation (exit $rc)"
+fi
+
 # 3d. interactive mode (--interactive) and mark op
 cat > $OUT/inter.wlfz <<'EOF'
 connect c0

@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/udmabuf.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -1656,6 +1657,52 @@ static int make_fd(struct ctx *x, const struct arg *t, bool receive, const char 
 		}
 		return fd;
 	}
+	case FD_UDMABUF: {
+		long pg = sysconf(_SC_PAGESIZE);
+		size_t page = pg > 0 ? (size_t)pg : 4096;
+		size_t alloc_sz = ((size_t)t->fd_size + page - 1) & ~(page - 1);
+		if (alloc_sz == 0 || alloc_sz > MAX_SHM_ONE || x->shm_total + alloc_sz > MAX_SHM_TOTAL) {
+			*why = "shm_limit";
+			return -1;
+		}
+		int mfd = memfd_create("wlfz-udmabuf", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+		if (mfd < 0)
+			return -1;
+		if (ftruncate(mfd, (off_t)alloc_sz) < 0) {
+			close(mfd);
+			return -1;
+		}
+		if (t->fd_byte) {
+			void *m = mmap(NULL, alloc_sz, PROT_READ | PROT_WRITE, MAP_SHARED, mfd, 0);
+			if (m != MAP_FAILED) {
+				memset(m, t->fd_byte, t->fd_size);
+				munmap(m, alloc_sz);
+			}
+		}
+		if (fcntl(mfd, F_ADD_SEALS, F_SEAL_SHRINK) < 0) {
+			close(mfd);
+			return -1;
+		}
+		int dev = open(udmabuf_dev_path(), O_RDWR | O_CLOEXEC);
+		if (dev < 0) {
+			close(mfd);
+			*why = "no_udmabuf";
+			return -1;
+		}
+		struct udmabuf_create create = {
+			.memfd = (uint32_t)mfd,
+			.flags = UDMABUF_FLAGS_CLOEXEC,
+			.offset = 0,
+			.size = alloc_sz,
+		};
+		fd = ioctl(dev, UDMABUF_CREATE, &create);
+		close(dev);
+		close(mfd);
+		if (fd < 0)
+			return -1;
+		x->shm_total += alloc_sz;
+		return fd;
+	}
 	case FD_KEYMAP:
 		keymap_init();
 		if (!keymap_str) {
@@ -2681,7 +2728,7 @@ static int op_rawreq(struct ctx *x, const struct op *op)
 		case A_FD:
 			if (t->fdk != FD_CLOSED)
 				nfds++;
-			if (t->fdk == FD_SHM || t->fdk == FD_SHM_RO)
+			if (t->fdk == FD_SHM || t->fdk == FD_SHM_RO || t->fdk == FD_UDMABUF)
 				shm += t->fd_size;
 			break;
 		}
