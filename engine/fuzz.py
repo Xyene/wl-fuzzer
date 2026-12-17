@@ -711,13 +711,14 @@ class Worker:
                  x11_spec=None, ndebug_spec=None, primers=None, skip_prime=False,
                  state_feedback=True, lsan=False, txn_timeout=None, max_wait_ms=None,
                  nogesture=False, build_name=None, worker_spec=None, map_id=0,
-                 write_seed_copies=True):
+                 write_seed_copies=True, cross_builds=None):
         self.wid = wid
         self.nogesture = bool(nogesture)   # --nogesture-workers: no gesture bindings
         self.build_name = build_name       # --build-mix slot name (e.g. "giga", "master")
         self.worker_spec = worker_spec     # --build-mix per-worker TargetSpec
         self.map_id = 0 if map_id is None else int(map_id)
         self.write_seed_copies = bool(write_seed_copies)
+        self.cross_builds = cross_builds   # --build-mix slot dicts for cross-build replay
         # (wid, has X11) of the workers that prime the corpus from the
         # seeds, which they split; None: worker 0 primes them all
         self.primers = primers
@@ -786,6 +787,8 @@ class Worker:
         self.worker_spec = getattr(self, "worker_spec", None)
         self.map_id = getattr(self, "map_id", 0)
         self.write_seed_copies = getattr(self, "write_seed_copies", True)
+        self.cross_builds = getattr(self, "cross_builds", None)
+        self._pending_ubsan_cross = []
         self.rq = ReqStats()
         self._rq_path = os.path.join(self.work, "reqstats.json")
         self._last_periodic = time.time()
@@ -1022,6 +1025,8 @@ class Worker:
         with open(os.path.join(d, "report.txt"), "w") as f:
             f.write(("build: %s\n" % bl if self.build_name else "") + site.get("report", ""))
         self._write_variant(d, self.variant)
+        if self.cross_builds and self.build_name and len(self.cross_builds) > 1:
+            self._pending_ubsan_cross.append((d, dict(site), list(orig_progs), self.spec()))
 
     # --- corpus access (file paths; only new files are added, oldest first)
     def load_corpus(self):
@@ -1114,14 +1119,21 @@ class Worker:
     # --- backend lifecycle
     def spec(self):
         """The target spec of the current instance (with its variant)."""
-        return current_spec().with_variant(self.variant)
+        base = (getattr(self, "ndebug_spec", None)
+                or getattr(self, "x11_spec", None)
+                or getattr(self, "worker_spec", None)
+                or current_spec())
+        txn = getattr(self, "txn_timeout", None)
+        if txn is not None and base.txn_timeout != txn:
+            base = base.with_txn_timeout(txn)
+        return base.with_variant(self.variant)
 
     def build_label(self):
         """This worker's build for execs_by_build and hits_by_build: the
         build name (prefixed with the --build-mix slot name when set),
         plus +RENDERER when instances do not run the default renderer
         (GPU and pixman findings stay apart)."""
-        r = current_spec().renderer
+        r = self.spec().renderer
         base = ("%s:%s" % (self.build_name, self.build)) if self.build_name else str(self.build)
         return base + ("+" + r if r else "")
 
@@ -1521,6 +1533,7 @@ class Worker:
         # variant (if any) of the instance that found them
         if self.write_seed_copies:
             self.save_corpus(prog, "seed%d" % i, found=False)
+        self._flush_ubsan_cross()
 
     def _loop(self):
         while not self.sh.stop.is_set() and time.time() < self.run_until:
@@ -1586,6 +1599,7 @@ class Worker:
         # (not when the re-run ended this instance: the state is a new one's)
         if self.state_checks and self._boots == boots:
             self.check_state(prog, cp_viol, cp_state, cp_enum)
+        self._flush_ubsan_cross()
 
     def check_state(self, prog, cp_viol, cp_state, cp_enum=None):
         """State violations after the case (clients gone) and at its
@@ -1658,6 +1672,254 @@ class Worker:
         elif snew1 and not srepro and self.state_mode == "keep":
             self.bump(state_flaky=1)
 
+    # --- cross-build replay (--build-mix) ---------------------------------
+
+    @staticmethod
+    def _cross_summary_line(cb, cb_status):
+        if not cb:
+            return ""
+        parts = []
+        for name in sorted(cb):
+            r = cb[name]
+            if r.get("error"):
+                parts.append("%s: error (%s)" % (name, r["error"]))
+            elif r.get("reproduced"):
+                parts.append("%s: reproduced [%s]" % (name, r.get("status_kind") or "yes"))
+            elif r.get("status_kind"):
+                parts.append("%s: different [%s]" % (name, r["status_kind"]))
+            else:
+                parts.append("%s: ok" % name)
+        return "cross_build: %s (%s)\n" % (cb_status or "?", ", ".join(parts))
+
+    def _cross_spec_for(self, other, finding_spec):
+        """TargetSpec on another build-mix slot matching this worker's sub-build
+        (x11/ndebug when available) and the finding's variant and txn_timeout."""
+        if getattr(self, "ndebug_spec", None) is not None and other.get("ndebug_spec"):
+            raw = other["ndebug_spec"]
+        elif getattr(self, "x11_spec", None) is not None and other.get("x11_spec"):
+            raw = other["x11_spec"]
+        else:
+            raw = other["spec"]
+        sp = TargetSpec.from_json(raw)
+        if finding_spec.variant != sp.variant:
+            sp = sp.with_variant(finding_spec.variant)
+        if finding_spec.txn_timeout != sp.txn_timeout:
+            sp = sp.with_txn_timeout(finding_spec.txn_timeout)
+        r = sp.renderer
+        lbl = "%s:%s%s" % (other["name"], sp.build, "+" + r if r else "")
+        return sp, lbl
+
+    def _cross_replay(self, mode, progs, target_sig, finding_spec,
+                      own_status=None, ubsan_site=None):
+        """Replay a newly confirmed finding once on every other build in
+        --build-mix and record all builds' results. Stops self.bk first so a
+        worker never runs two compositors (or uinput sets) at once."""
+        if not self.cross_builds or not self.build_name or len(self.cross_builds) < 2:
+            return None, None
+        if self.bk is not None:
+            try:
+                self.bk.stop()
+            except Exception:
+                pass
+            self.bk = None
+            self._fuzz_boot = False
+
+        own_st = own_status or {}
+        results = {
+            self.build_name: {
+                "build": self.build,
+                "build_label": self.build_label(),
+                "reproduced": True,
+                "matched_sig": True,
+                "status_kind": "ubsan" if mode == "ubsan" else (own_st.get("kind") or mode),
+                "stack_sig": (ubsan_site.get("stack_sig") if ubsan_site
+                              else (own_st.get("stack_sig") or target_sig)),
+                "summary": (ubsan_site.get("summary") if ubsan_site
+                            else (own_st.get("summary") or "")),
+            }
+        }
+        paths = []
+        for i, p in enumerate(progs or ()):
+            pp = os.path.join(self.work, "xrep%03d.wlfz" % i)
+            with open(pp, "w") as f:
+                f.write(p.serialize())
+            paths.append(pp)
+        rp = os.path.join(self.work, "xrep.jsonl")
+        checks = self.state_checks or "all"
+
+        for other in self.cross_builds:
+            oname = other["name"]
+            if oname == self.build_name:
+                continue
+            sp, olbl = self._cross_spec_for(other, finding_spec)
+            entry = {
+                "build": sp.build,
+                "build_label": olbl,
+                "reproduced": False,
+                "matched_sig": False,
+                "status_kind": None,
+                "stack_sig": None,
+                "summary": None,
+            }
+            bk = None
+            try:
+                bk = make_backend(
+                    sp.build, self.wid, False, self.mock,
+                    seed=self.rng.randrange(1 << 30),
+                    ubsan_halt=(False if mode == "ubsan" else not self.ubsan_nonfatal),
+                    spec=sp,
+                    **({"detect_leaks": True} if mode == "leak" else {}),
+                )
+                if mode == "boot":
+                    try:
+                        bk.start()
+                    except BootCrash as exc:
+                        st = dict(exc.status or {})
+                        osig = "boot|" + (st.get("stack_sig") or st.get("summary") or "nosig")
+                        entry["status_kind"] = "boot"
+                        entry["stack_sig"] = osig
+                        entry["summary"] = st.get("summary") or "boot crash"
+                        entry["matched_sig"] = (osig == target_sig)
+                        entry["reproduced"] = True
+                else:
+                    bk.start()
+                    seen = set()
+                    def _xcp(_i, _bk=bk, _seen=seen):
+                        _seen.update(_bk.state_check("checkpoint", checks))
+                        return _bk.checkpoint_cmd()
+                    cb = _xcp if mode == "state" else None
+                    nx = sum(1 for p in (progs or ()) if any(l.kind == "xfercheck" for l in p.lines))
+                    timeout = 12 + len(paths) // 4 + 3 * nx
+                    rc, res = bk.run_client(paths, rp, timeout=timeout,
+                                            on_checkpoint=cb, env=self.replay_env)
+                    if mode == "state":
+                        seen.update(self.lock_violations(res))
+                        seen.update(bk.client_state_check(res, checks))
+                    state = bk.settle()
+                    st = bk.status()
+                    if mode == "ubsan":
+                        sites = list(bk.ubsan_scan() or []) + list(bk.ubsan_scan(final=True) or [])
+                        want_k = (ubsan_site or {}).get("key")
+                        want_loc = (ubsan_site or {}).get("loc")
+                        want_type = (ubsan_site or {}).get("type")
+                        matched = next((s for s in sites
+                                        if (want_k and s.get("key") == want_k)
+                                        or (want_loc and s.get("loc") == want_loc
+                                            and s.get("type") == want_type)), None)
+                        if matched is not None:
+                            entry["reproduced"] = True
+                            entry["matched_sig"] = True
+                            entry["status_kind"] = "ubsan"
+                            entry["stack_sig"] = matched.get("stack_sig")
+                            entry["summary"] = matched.get("summary")
+                        elif st:
+                            entry["status_kind"] = st.get("kind")
+                            entry["stack_sig"] = st.get("stack_sig")
+                            entry["summary"] = st.get("summary")
+                    elif mode == "hang":
+                        hung = (state == "hang" or rc == 5)
+                        osig = hang_stack_sig(st) if st else ""
+                        if st:
+                            entry["status_kind"] = st.get("kind") or ("hang" if hung else None)
+                            entry["stack_sig"] = osig or st.get("stack_sig")
+                            entry["summary"] = st.get("summary")
+                        elif hung:
+                            entry["status_kind"] = "hang"
+                        entry["matched_sig"] = bool(hung and (not target_sig or osig == target_sig))
+                        entry["reproduced"] = entry["matched_sig"]
+                    elif mode == "state":
+                        if not st and state == "ok":
+                            seen.update(bk.state_check("post", checks))
+                        want_v = target_sig[len("state|"):] if target_sig.startswith("state|") else target_sig
+                        if not st and state == "ok" and want_v in seen:
+                            entry["reproduced"] = True
+                            entry["matched_sig"] = True
+                            entry["status_kind"] = "state"
+                            entry["stack_sig"] = target_sig
+                            entry["summary"] = want_v
+                        elif st:
+                            entry["status_kind"] = st.get("kind")
+                            entry["stack_sig"] = st.get("stack_sig")
+                            entry["summary"] = st.get("summary")
+                    elif mode in ("exit", "leak"):
+                        if not st and state == "ok":
+                            ex = bk.stop(collect_exit=True)
+                            bk = None
+                            if ex:
+                                osig = (mode + "|") + (ex.get("stack_sig") or ex.get("summary") or "")
+                                entry["status_kind"] = mode
+                                entry["stack_sig"] = osig
+                                entry["summary"] = ex.get("summary")
+                                entry["matched_sig"] = (osig == target_sig)
+                                entry["reproduced"] = entry["matched_sig"]
+                        elif st:
+                            entry["status_kind"] = st.get("kind")
+                            entry["stack_sig"] = st.get("stack_sig")
+                            entry["summary"] = st.get("summary")
+                    else:
+                        if st:
+                            osig = st.get("stack_sig") or ""
+                            entry["status_kind"] = st.get("kind")
+                            entry["stack_sig"] = osig
+                            entry["summary"] = st.get("summary")
+                            entry["matched_sig"] = (not target_sig or osig == target_sig)
+                            entry["reproduced"] = entry["matched_sig"]
+            except Exception as e:
+                entry["error"] = "%s: %s" % (type(e).__name__, str(e)[:120])
+            finally:
+                if bk is not None:
+                    try:
+                        bk.stop()
+                    except Exception:
+                        pass
+            results[oname] = entry
+
+        repro_names = [n for n, r in results.items() if r.get("reproduced")]
+        if len(repro_names) == len(results):
+            cb_status = "both" if len(results) == 2 else "all"
+        elif len(repro_names) == 1:
+            cb_status = "only:" + repro_names[0]
+        else:
+            cb_status = "partial:" + ",".join(sorted(repro_names))
+        self.sh.bump(
+            cross_replays=1,
+            **({"cross_repro_same": 1} if cb_status in ("both", "all") else {"cross_repro_diff": 1}),
+        )
+        return results, cb_status
+
+    def _flush_ubsan_cross(self):
+        """Replay any newly discovered UBSan sites on the other build(s) in
+        --build-mix, then reboot the fuzzing instance cleanly."""
+        pending = getattr(self, "_pending_ubsan_cross", None)
+        if not pending:
+            return
+        self._pending_ubsan_cross = []
+        did = False
+        for d, site, orig_progs, spec in pending:
+            cb, cb_status = self._cross_replay("ubsan", orig_progs, site.get("key") or "",
+                                               spec, ubsan_site=site)
+            if cb is None:
+                continue
+            did = True
+            with bucket_lock(d):
+                sj = os.path.join(d, "site.json")
+                try:
+                    j = json.load(open(sj))
+                    j["cross_build"] = cb
+                    j["cross_build_status"] = cb_status
+                    atomic_json(sj, j, indent=2)
+                except (OSError, ValueError):
+                    pass
+                rt = os.path.join(d, "report.txt")
+                try:
+                    old = open(rt).read()
+                    with open(rt, "w") as f:
+                        f.write(self._cross_summary_line(cb, cb_status) + old)
+                except OSError:
+                    pass
+        if did and not self.sh.stop.is_set():
+            self.boot()
+
     # --- findings (crashes + hangs) ---------------------------------------
 
     def count_build_hit(self, key, kind):
@@ -1720,7 +1982,7 @@ class Worker:
         spec = self.spec()      # the variant the hang happened on
         bl = self.build_label()
 
-        def write_meta(progs, confirmed, confirm_status=None):
+        def write_meta(progs, confirmed, confirm_status=None, cross_build=None, cross_build_status=None):
             with bucket_lock(d):
                 if not confirmed and self.sh.seen_sigs.get(key) == "confirmed":
                     return      # another worker's confirmed finding stands
@@ -1738,6 +2000,9 @@ class Worker:
                 if self.build_name:
                     repro["build_name"] = self.build_name
                     repro["build_label"] = bl
+                if cross_build is not None:
+                    repro["cross_build"] = cross_build
+                    repro["cross_build_status"] = cross_build_status
                 if confirm_status is not None:
                     repro["confirm_stack_sig"] = confirm_status.get("stack_sig")
                 if spec.txn_timeout is not None:
@@ -1755,11 +2020,12 @@ class Worker:
                     os.remove(hs)       # an earlier write's
                 hang = status.get("hang") or {}
                 bline = ("build: %s\n" % bl) if self.build_name else ""
+                cbline = self._cross_summary_line(cross_build, cross_build_status)
                 with open(os.path.join(d, "report.txt"), "w") as f:
-                    f.write("stack_sig: %s\n%skind: hang\nconfirmed: %s\nhang type: %s  "
+                    f.write("stack_sig: %s\n%s%skind: hang\nconfirmed: %s\nhang type: %s  "
                             "cpu: %s  samples: %s  source: %s\n\n--- hot path ---\n%s\n"
                             "\n--- stacks ---\n%s\n\n%s\n--- log tail ---\n%s\n" % (
-                                sig or "(none: bucketed by program %s)" % psha, bline, confirmed,
+                                sig or "(none: bucketed by program %s)" % psha, bline, cbline, confirmed,
                                 hang.get("type"), hang.get("cpu"), hang.get("samples"),
                                 hang.get("source"), "\n".join(hang.get("frames") or []),
                                 stacks, status.get("report", ""), status.get("log_tail", "")))
@@ -1776,7 +2042,8 @@ class Worker:
             with self.sh.vlock:
                 self.sh.seen_sigs[key] = "confirmed"
         if confirmed:
-            write_meta([prog], True, st2)
+            cb, cb_status = self._cross_replay("hang", [prog], sig, spec, own_status=st2 or status)
+            write_meta([prog], True, st2, cross_build=cb, cross_build_status=cb_status)
         elif st2 is not None:
             write_meta(history[-self.last_k:] or [prog], False, st2)
 
@@ -1845,6 +2112,7 @@ class Worker:
         spec = self.spec()
         bl = self.build_label()
         summary = "at boot: %s" % st.get("summary", "crash")
+        cb, cb_status = self._cross_replay("boot", [], sig, spec, own_status=st)
         with bucket_lock(d):
             repro = {
                 "kind": "boot", "build": self.build,
@@ -1858,6 +2126,9 @@ class Worker:
             if self.build_name:
                 repro["build_name"] = self.build_name
                 repro["build_label"] = bl
+            if cb is not None:
+                repro["cross_build"] = cb
+                repro["cross_build_status"] = cb_status
             if spec.txn_timeout is not None:
                 repro["txn_timeout"] = spec.txn_timeout
             if spec.renderer is not None:
@@ -1865,10 +2136,11 @@ class Worker:
             with open(os.path.join(d, "repro.json"), "w") as f:
                 json.dump(repro, f, indent=2)
             bline = ("build: %s\n" % bl) if self.build_name else ""
+            cbline = self._cross_summary_line(cb, cb_status)
             with open(os.path.join(d, "report.txt"), "w") as f:
-                f.write("stack_sig: %s\n%skind: boot\nconfirmed: True minimized: False\n\n%s\n"
+                f.write("stack_sig: %s\n%s%skind: boot\nconfirmed: True minimized: False\n\n%s\n"
                         "\n--- log tail ---\n%s\n" % (
-                            sig, bline, st.get("report", ""), st.get("log_tail", "") or exc.log_tail))
+                            sig, bline, cbline, st.get("report", ""), st.get("log_tail", "") or exc.log_tail))
             if exc.config:
                 with open(os.path.join(d, "config"), "w") as f:
                     f.write(exc.config)
@@ -1946,7 +2218,7 @@ class Worker:
         spec = self.spec()      # the variant the crash happened on
         bl = self.build_label()
 
-        def write_meta(progs, confirmed, minimized=False):
+        def write_meta(progs, confirmed, minimized=False, cross_build=None, cross_build_status=None):
             with bucket_lock(d):
                 if not confirmed and self.sh.seen_sigs.get(sig_hash) == "confirmed":
                     return      # another worker's confirmed finding stands
@@ -1966,6 +2238,9 @@ class Worker:
                 if self.build_name:
                     repro["build_name"] = self.build_name
                     repro["build_label"] = bl
+                if cross_build is not None:
+                    repro["cross_build"] = cross_build
+                    repro["cross_build_status"] = cross_build_status
                 if kind == "state":
                     repro["state_checks"] = self.state_checks or "all"
                 if spec.txn_timeout is not None:
@@ -1980,10 +2255,11 @@ class Worker:
                 with open(os.path.join(d, "repro.json"), "w") as f:
                     json.dump(repro, f, indent=2)
                 bline = ("build: %s\n" % bl) if self.build_name else ""
+                cbline = self._cross_summary_line(cross_build, cross_build_status)
                 with open(os.path.join(d, "report.txt"), "w") as f:
-                    f.write("stack_sig: %s\n%skind: %s\nconfirmed: %s minimized: %s\n\n%s\n"
+                    f.write("stack_sig: %s\n%s%skind: %s\nconfirmed: %s minimized: %s\n\n%s\n"
                             "\n--- log tail ---\n%s\n" % (
-                                sig, bline, status.get("kind"), confirmed, minimized,
+                                sig, bline, cbline, status.get("kind"), confirmed, minimized,
                                 status.get("report", ""), status.get("log_tail", "")))
                 self._write_run_sh(d, len(progs), spec, kind=kind)
                 self._write_variant(d, spec.variant)
@@ -2000,8 +2276,10 @@ class Worker:
             return True   # unconfirmed; step-1 artifact (full ordered history) stands
         with self.sh.vlock:
             self.sh.seen_sigs[sig_hash] = "confirmed"
+        cmode = target.split("|", 1)[0] if target.startswith(("state|", "exit|", "leak|")) else "crash"
         if not minimize:
-            write_meta(repro_progs, confirmed=True)
+            cb, cb_status = self._cross_replay(cmode, repro_progs, target, spec, own_status=status)
+            write_meta(repro_progs, confirmed=True, cross_build=cb, cross_build_status=cb_status)
             return True
         budget = min(180.0, max(20.0, (self.run_until - time.time())))
         try:
@@ -2012,7 +2290,9 @@ class Worker:
         # verify the minimized set still reproduces; else fall back
         if not minimized or not self.reproduces(minimized, target):
             minimized = repro_progs
-        write_meta(minimized, confirmed=True, minimized=True)
+        cb, cb_status = self._cross_replay(cmode, minimized, target, spec, own_status=status)
+        write_meta(minimized, confirmed=True, minimized=True,
+                   cross_build=cb, cross_build_status=cb_status)
         return True
 
     def _write_programs(self, d, progs, sub="programs"):
@@ -2424,6 +2704,7 @@ def cmd_run(args):
                 if not ms.get("virgin_loaded"):
                     seed_writer_mid = ms["id"]
                     break
+        cross_dicts = [s.to_cross_dict() for s in mix_slots] if len(mix_slots) > 1 else None
         for pl in mix_plans:
             wid = pl["wid"]
             w_txn = pl["txn_timeout"]
@@ -2454,7 +2735,8 @@ def cmd_run(args):
                        build_name=pl["build_name"],
                        worker_spec=pl["spec"],
                        map_id=pl["map_id"] or 0,
-                       write_seed_copies=w_write_seeds)
+                       write_seed_copies=w_write_seeds,
+                       cross_builds=cross_dicts)
             p = mp.Process(target=w.run, name="w%d-%s" % (wid, pl["build_name"]))
             p.start()
             procs.append(p)
@@ -2700,6 +2982,9 @@ def write_stats(path, shared, workers, args, final=False):
                 "known_crash_time_pct": round(100.0 * kcrb_s / ws, 2) if ws > 0 else 0.0,
             }
         data["by_build"] = by_b
+        data["cross_replays"] = c.get("cross_replays", 0)
+        data["cross_repro_same"] = c.get("cross_repro_same", 0)
+        data["cross_repro_diff"] = c.get("cross_repro_diff", 0)
     atomic_json(path, data, indent=2)
 
 
