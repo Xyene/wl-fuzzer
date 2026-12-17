@@ -160,43 +160,60 @@ _VIRTUAL_INPUT_NAMES = frozenset({
 })
 
 
-def _is_allowed_uinput_boot_input(dev):
-    """True if a GET_INPUTS entry is allowed at boot in --libinput-uinput mode:
-    either one of our wlfz_uinput_* devices or a non-libinput target
-    synth/virtual device."""
-    if not isinstance(dev, dict):
+def _is_allowed_synth_or_virtual_input(dev):
+    """True if a GET_INPUTS entry is a non-libinput target synth/virtual device."""
+    if not isinstance(dev, dict) or "libinput" in dev:
         return False
     name = dev.get("name") or ""
-    if name.startswith("wlfz_uinput_"):
-        return True
-    if "libinput" in dev:
-        return False
     return (name.startswith("wlfz synth ")
             or name.startswith("wlr_virtual_")
             or name in _VIRTUAL_INPUT_NAMES)
 
 
-def check_libinput_uinput_inputs(inputs, expected_names=None):
+def check_libinput_uinput_inputs(inputs, expected_names=None, worker_id=None):
     """Validate sway's GET_INPUTS list at boot in --libinput-uinput mode.
+    Every libinput device must belong exclusively to this worker (`_wN` suffix
+    and exact membership in `expected_names` when given, with no duplicates),
+    and every non-libinput device must be a target synth/virtual device.
     Returns None when the invariant holds, or a clear error message."""
     if not isinstance(inputs, list):
         return "GET_INPUTS failed during --libinput-uinput boot check"
+    expected_set = set(expected_names) if expected_names is not None else None
+    worker_suffix = ("_w%d" % worker_id) if worker_id is not None else None
     bad = []
+    dups = []
     seen_libinput = set()
     for dev in inputs:
-        if not _is_allowed_uinput_boot_input(dev):
-            if isinstance(dev, dict):
+        if not isinstance(dev, dict):
+            bad.append(repr(dev))
+            continue
+        name = dev.get("name") or ""
+        is_li = "libinput" in dev
+        if is_li or name.startswith("wlfz_uinput_"):
+            allowed = (
+                is_li
+                and name.startswith("wlfz_uinput_")
+                and (worker_suffix is None or name.endswith(worker_suffix))
+                and (expected_set is None or name in expected_set)
+            )
+            if not allowed:
                 bad.append("%r (id=%r, type=%r, libinput=%s)" % (
-                    dev.get("name"), dev.get("identifier"), dev.get("type"),
-                    "libinput" in dev))
+                    dev.get("name"), dev.get("identifier"), dev.get("type"), is_li))
+            elif name in seen_libinput:
+                dups.append(name)
             else:
-                bad.append(repr(dev))
-        elif isinstance(dev, dict) and "libinput" in dev:
-            seen_libinput.add(dev.get("name") or "")
+                seen_libinput.add(name)
+        elif not _is_allowed_synth_or_virtual_input(dev):
+            bad.append("%r (id=%r, type=%r, libinput=%s)" % (
+                dev.get("name"), dev.get("identifier"), dev.get("type"), is_li))
     if bad:
+        scope = "this worker's *%s" % worker_suffix if worker_suffix else "wlfz_uinput_*"
         return ("unexpected input device(s) in --libinput-uinput mode "
-                "(only wlfz_uinput_* and target synth/virtual devices allowed): "
+                "(only %s uinput and target synth/virtual devices allowed): " % scope
                 + ", ".join(bad))
+    if dups:
+        return ("duplicate uinput libinput device(s) in GET_INPUTS: "
+                + ", ".join(sorted(set(dups))))
     if expected_names:
         missing = [n for n in expected_names if n not in seen_libinput]
         if missing:
@@ -337,6 +354,7 @@ class SwayInstance(Instance):
             raise ValueError("unknown renderer %r" % self.renderer)
         self.libinput_uinput = bool(libinput_uinput or os.environ.get("WLFZ_SWAY_LIBINPUT") == "1")
         self._uinput = None
+        self._seatd = None
         self.xwayland = has_xwayland(build=build if root == build_root(build) else None,
                                      root=root)
         self._xwl_status = None
@@ -397,7 +415,16 @@ class SwayInstance(Instance):
         if self.renderer != "pixman":
             self._setup_gpu(env)
         if self.libinput_uinput and not env.get("LIBSEAT_BACKEND") and not env.get("SEATD_SOCK"):
-            env["LIBSEAT_BACKEND"] = "noop"
+            if self._uinput is not None:
+                self._seatd = uinput.MiniSeatd(
+                    os.path.join(self.dir, "seatd.sock"),
+                    seat_name=self._uinput.seat,
+                    allowed_paths=self._uinput.devnodes,
+                ).start()
+                env["LIBSEAT_BACKEND"] = "seatd"
+                env["SEATD_SOCK"] = self._seatd.sock_path
+            else:
+                env["LIBSEAT_BACKEND"] = "noop"
         if os.environ.get("WLFZ_SWAY_XCURSOR", "1") != "0" and os.path.isdir(XCURSOR_DIR):
             env["XCURSOR_PATH"] = XCURSOR_DIR
         if self.xwayland:
@@ -432,13 +459,18 @@ class SwayInstance(Instance):
         try:
             super().start(timeout)
         except Exception:
+            if self._seatd is not None:
+                self._seatd.stop()
+                self._seatd = None
             if self._uinput is not None:
                 self._uinput.stop()
                 self._uinput = None
             raise
         if self.libinput_uinput:
-            expected = self._uinput.names if self._uinput is not None else None
-            err = check_libinput_uinput_inputs(self.ipc(IPC_GET_INPUTS), expected_names=expected)
+            expected = self._uinput.names if self._uinput is not None else []
+            err = check_libinput_uinput_inputs(
+                self.ipc(IPC_GET_INPUTS), expected_names=expected,
+                worker_id=self.worker_id)
             if err:
                 self.stop()
                 raise StartError(err)
@@ -469,6 +501,9 @@ class SwayInstance(Instance):
         finally:
             self.keep_dir = keep
             self._ipcsub_stop()
+            if self._seatd is not None:
+                self._seatd.stop()
+                self._seatd = None
             if self._uinput is not None:
                 self._uinput.stop()
                 self._uinput = None
