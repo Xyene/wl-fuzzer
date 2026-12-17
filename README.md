@@ -26,7 +26,7 @@ One operation per line. `#` starts a comment.
 | `roundtrip c0` | sync: wait until the compositor has processed everything sent so far |
 | `dispatch c0` | read and dispatch pending events |
 | `wait 20` | sleep 20 ms |
-| `pixel 0 10,20 ff0000 -1,-1 000000` | capture output 0 and check the colour of points on it (negative: from the right or bottom edge); a mismatch makes `wlfz-client` exit 1 |
+| `shot 0 /tmp/out.ppm` | save what output 0 shows, for the caller to check |
 | `disconnect c0` | close the connection |
 | `connect c1 sec` | connect as a sandboxed client, through the last `h:listen_sock` given to a security context |
 | `name off o:$ev:dd.enter.4` | name the object in an event arg (here a drag's `wl_data_offer`) |

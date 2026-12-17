@@ -18,25 +18,16 @@
 #define MAX_TOKEN_BYTES 65536
 #define MAX_ARGS 20             /* WL_CLOSURE_MAX_ARGS */
 #define MAX_FDS_MSG 28
-#define MAX_PIXELS 16           /* pixel: points per op */
-#define PIXEL_SETTLE_MS 500     /* pixel: how long to wait for a match */
 #define RAW_ID_BASE 0x00f00000u
 
 enum exit_code {
-	EXIT_OK = 0, EXIT_PIXEL = 1, EXIT_PARSE = 2, EXIT_CONNECT = 3, EXIT_INTERNAL = 4, EXIT_TIMEOUT = 5,
+	EXIT_OK = 0, EXIT_PARSE = 2, EXIT_CONNECT = 3, EXIT_INTERNAL = 4, EXIT_TIMEOUT = 5,
 };
 
 enum op_kind {
 	OP_CONNECT, OP_DISCONNECT, OP_BIND, OP_REQ, OP_RAWREQ, OP_RAW,
 	OP_ROUNDTRIP, OP_DISPATCH, OP_CTL, OP_WAIT, OP_X11, OP_NAME, OP_SENDSIZE,
-	OP_DRAIN, OP_XFERCHECK, OP_MARK, OP_PIXEL,
-};
-
-/* pixel: a point of an output capture */
-struct pixel_point {
-	int32_t x, y;           /* negative: from the right or bottom edge */
-	uint32_t want, got;     /* RRGGBB */
-	bool in_range;
+	OP_DRAIN, OP_XFERCHECK, OP_MARK, OP_SHOT,
 };
 
 /* token prefix */
@@ -104,8 +95,7 @@ struct op {
 	uint8_t *bytes;         /* raw hex / ctl command / x11 sub-command */
 	size_t nbytes;
 	int ms;                 /* wait; sendsize BYTES */
-	struct pixel_point *px; /* pixel; k: the output */
-	int npx;
+	char *path;             /* shot; k: the output */
 };
 
 struct program {
@@ -140,8 +130,8 @@ int run_program(const struct program *p, const struct run_opts *o);
 int run_interactive(const struct run_opts *o);
 void run_global_init(const struct run_opts *o);
 
-/* pixel.c */
-const char *pixel_grab(int output, struct pixel_point *pt, int npt, int64_t deadline);
+/* shot.c */
+const char *shot_save(int output, const char *path, int64_t deadline);
 
 /* json.c */
 struct jbuf { char *s; size_t len, cap; };

@@ -117,24 +117,14 @@ Additions (all backwards compatible):
   counted against the per-program 64 MiB shm budget; optional `BYTE` is
   1-2 hex digits used to fill the first `SIZE` bytes. Program load fails
   with a parse error (exit 2) if `/dev/udmabuf` cannot be opened read-write.
-- **`pixel OUTPUT X,Y RRGGBB [X,Y RRGGBB]...`** (up to 16 points): check
-  what an output shows. Syncs every client, then captures the
-  OUTPUT-th `wl_output` global (from 0) with `zwlr_screencopy_v1`, cursor
-  included, on a connection of its own. X and Y are pixels of the captured
-  buffer, i.e. of the output's mode, before its scale and transform; a
-  negative one counts from the right or bottom edge (`-1,-1` is the last
-  pixel). Colours must match exactly. Mismatches are retried for 500 ms,
-  since a commit can take a few frames to show. Prints a line per point:
-
-  ```
-  wlfz-pixel 100,100 ff0000 ok
-  wlfz-pixel -1,-1 000000 FAIL, expected 3584e4
-  ```
-
-  The result has the mismatches in `pixel_fail`: `[{op_index, x, y, want,
-  got}]`. If there are any, or the output can't be captured (`skip:pixel_*`),
-  the exit code is 1. The engine doesn't generate `pixel`: it is for
-  reproducers.
+- **`shot OUTPUT PATH`**: save what an output shows as a PPM. Syncs every
+  client, then captures the OUTPUT-th `wl_output` global (from 0) with
+  `zwlr_screencopy_v1`, cursor included, on a connection of its own. The
+  image has the pixels of the output's mode, before its scale and
+  transform, unlike one from `grim`, which goes by the logical size.
+  `skip:shot_*` if it can't be captured or written. The client doesn't judge
+  the image: that is for the caller, usually a test that runs
+  `--interactive`. The engine doesn't generate `shot`.
 - **`u:$keymap_size`**: the size in bytes, including the trailing NUL, of
   the `h:keymap` keymap, the xkbcommon evdev/pc105/us keymap.
 - **`h:listen_sock`**: a listening AF_UNIX socket on an autobound
@@ -539,7 +529,6 @@ reasons: `x11_unsupported` (client built with `X11=0`), `x11_no_display`,
 
 - **Exit codes**:
   - 0: ok (protocol errors are normal);
-  - 1: a `pixel` check failed;
   - 2: parse error in some program;
   - 3: connect failed (the program stops and no further programs run);
   - 4: internal error (out of memory, result file);
@@ -555,9 +544,9 @@ reasons: `x11_unsupported` (client built with `X11=0`), `x11_no_display`,
   - limits: `obj_limit`, `too_big`, `too_many_fds`, `shm_limit`;
   - fds: `closed_fd`, `fd_error`, `no_keymap`;
   - roundtrip: `rt_timeout`;
-  - pixel: `pixel_no_output`, `pixel_no_screencopy`, `pixel_capture_failed`,
-    `pixel_format` (not a 24- or 32-bit RGB format), `pixel_connect`,
-    `pixel_timeout`, `pixel_memory`;
+  - shot: `shot_no_output`, `shot_no_screencopy`, `shot_capture_failed`,
+    `shot_format` (not a 24- or 32-bit RGB format), `shot_connect`,
+    `shot_timeout`, `shot_memory`, `shot_file`;
   - ctl: `ctl_denied` (policy), `ctl_timeout`, `ctl_error`, and reasons
     a target adds (`ctl_unsupported` for the none target);
   - x11: `x11_*`, see "X11 ops".

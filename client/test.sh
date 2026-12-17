@@ -84,21 +84,47 @@ if [ -r /dev/udmabuf ] && [ -w /dev/udmabuf ]; then
 	step $([ $rc = 0 ] && grep -q '"skipped": \[\]' $OUT/uok.jsonl && ! grep -q "ERROR: AddressSanitizer\|runtime error:\|LeakSanitizer" $OUT/uok.err && echo 0 || echo 1) "h:udmabuf fd creation (exit $rc)"
 fi
 
-# 3c3. pixel: a mismatch and an output that doesn't exist -> exit 1, bad specs -> exit 2
+# 3c3. shot: a fullscreen buffer comes back pixel for pixel; no such output -> skip
 if [ "$T" = sway ]; then
-	sed 's/^pixel .*/pixel 0 0,0 123456 99999999,0 0/' ../targets/sway/examples/pixel.wlfz > $OUT/pxbad.wlfz
-	$BIN --result $OUT/pxbad.jsonl $OUT/pxbad.wlfz >/dev/null 2>&1; rc=$?
-	step $([ $rc = 2 ] && echo 0 || echo 1) "bad pixel position -> exit 2 (got $rc)"
-	sed 's/^pixel .*/pixel 0 0,0 123456 16000,0 000000/' ../targets/sway/examples/pixel.wlfz > $OUT/pxmis.wlfz
-	$BIN --result $OUT/pxmis.jsonl $OUT/pxmis.wlfz > $OUT/pxmis.out 2>$OUT/pxmis.err; rc=$?
-	step $([ $rc = 1 ] && grep -q '^wlfz-pixel 0,0 ff0000 FAIL, expected 123456$' $OUT/pxmis.out \
-		&& grep -q '^wlfz-pixel 16000,0 outside FAIL' $OUT/pxmis.out \
-		&& grep -q '"want": "123456", "got": "ff0000"' $OUT/pxmis.jsonl \
-		&& ! grep -q "ERROR: AddressSanitizer\|runtime error:\|LeakSanitizer" $OUT/pxmis.err && echo 0 || echo 1) "pixel mismatch -> exit 1 (got $rc)"
-	printf 'connect c0\npixel 63 0,0 000000\n' > $OUT/pxout.wlfz
-	$BIN --result $OUT/pxout.jsonl $OUT/pxout.wlfz >/dev/null 2>$OUT/pxout.err; rc=$?
-	step $([ $rc = 1 ] && grep -q 'skip:pixel_no_output' $OUT/pxout.jsonl \
-		&& ! grep -q "ERROR: AddressSanitizer\|runtime error:\|LeakSanitizer" $OUT/pxout.err && echo 0 || echo 1) "pixel without the output -> exit 1 (got $rc)"
+	cat > $OUT/shot.wlfz <<EOF
+ctl "output HEADLESS-1 mode 640x480"
+ctl "output HEADLESS-1 scale 1"
+connect c0
+bind c0 comp wl_compositor 4
+bind c0 shm wl_shm 1
+bind c0 wm xdg_wm_base 2
+req comp.create_surface new:s
+req wm.get_xdg_surface new:xs o:s
+req xs.get_toplevel new:top
+req top.set_fullscreen o:null
+req s.commit
+roundtrip c0
+req xs.ack_configure u:\$ev:xs.configure.0
+req shm.create_pool new:pool h:shm:quad:640x480 i:1228800
+req pool.create_buffer new:buf i:0 i:640 i:480 i:2560 u:0
+req s.attach o:buf i:0 i:0
+req s.commit
+wait 100
+roundtrip c0
+req xs.ack_configure u:\$ev:xs.configure.0
+req s.commit
+wait 100
+shot 0 $OUT/shot.ppm
+shot 63 $OUT/none.ppm
+EOF
+	$BIN --result $OUT/shot.jsonl $OUT/shot.wlfz 2>$OUT/shot.err; rc=$?
+	python3 - $OUT/shot.ppm <<'PYEOF'
+import sys
+d = open(sys.argv[1], "rb").read()
+top = (b"\xff\0\0" * 320 + b"\0\xff\0" * 320) * 240
+bottom = (b"\0\0\xff" * 320 + b"\xff\xff\0" * 320) * 240
+sys.exit(d != b"P6\n640 480\n255\n" + top + bottom)
+PYEOF
+	img=$?
+	step $([ $rc = 0 ] && [ $img = 0 ] && [ ! -e $OUT/none.ppm ] \
+		&& grep -q '"skipped": \[\[[0-9]*, "skip:shot_no_output"\]\]' $OUT/shot.jsonl \
+		&& ! grep -q "ERROR: AddressSanitizer\|runtime error:\|LeakSanitizer" $OUT/shot.err \
+		&& echo 0 || echo 1) "shot (exit $rc)"
 fi
 
 # 3d. interactive mode (--interactive) and mark op

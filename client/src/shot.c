@@ -1,8 +1,9 @@
-/* `pixel`: read an output back with zwlr_screencopy_v1, on a connection of
+/* `shot`: save what an output shows, with zwlr_screencopy_v1, on a connection of
  * its own, so that the program's clients and their events are not touched. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <poll.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -146,8 +147,8 @@ static int format_layout(uint32_t format, int shift[3])
 	return bpp;
 }
 
-/* Fill got and in_range of each point. NULL, or why the capture failed. */
-const char *pixel_grab(int output, struct pixel_point *pt, int npt, int64_t deadline)
+/* Write the output-th wl_output to path as a PPM. NULL, or why it failed. */
+const char *shot_save(int output, const char *path, int64_t deadline)
 {
 	const char *why = NULL;
 	struct grab g = { .want_output = output };
@@ -161,7 +162,7 @@ const char *pixel_grab(int output, struct pixel_point *pt, int npt, int64_t dead
 
 	struct wl_display *d = wl_display_connect(NULL);
 	if (!d)
-		return "pixel_connect";
+		return "shot_connect";
 	struct wl_registry *reg = wl_display_get_registry(d);
 	wl_registry_add_listener(reg, &reg_listener, &g);
 	struct wl_callback *cb = wl_display_sync(d);
@@ -169,15 +170,15 @@ const char *pixel_grab(int output, struct pixel_point *pt, int npt, int64_t dead
 	bool synced = wait_flag(d, &g.synced, &never, deadline);
 	wl_callback_destroy(cb);
 	if (!synced) {
-		why = "pixel_timeout";
+		why = "shot_timeout";
 		goto out;
 	}
 	if (!g.output) {
-		why = "pixel_no_output";
+		why = "shot_no_output";
 		goto out;
 	}
 	if (!g.shm || !g.manager) {
-		why = "pixel_no_screencopy";
+		why = "shot_no_screencopy";
 		goto out;
 	}
 
@@ -186,19 +187,19 @@ const char *pixel_grab(int output, struct pixel_point *pt, int npt, int64_t dead
 		&wlfz_zwlr_screencopy_frame_v1_interface, 1, 0, NULL, 1, g.output);
 	wl_proxy_add_listener(frame, (void (**)(void))&frame_listener, &g);
 	if (!wait_flag(d, &g.have_buffer, &g.failed, deadline)) {
-		why = g.failed ? "pixel_capture_failed" : "pixel_timeout";
+		why = g.failed ? "shot_capture_failed" : "shot_timeout";
 		goto out;
 	}
 	int shift[3], bpp = format_layout(g.format, shift);
 	if (!bpp) {
-		why = "pixel_format";
+		why = "shot_format";
 		goto out;
 	}
 	size = (size_t)g.stride * g.h;
-	fd = memfd_create("wlfz-pixel", MFD_CLOEXEC);
+	fd = memfd_create("wlfz-shot", MFD_CLOEXEC);
 	if (fd < 0 || ftruncate(fd, (off_t)size) < 0 ||
 	    (map = mmap(NULL, size, PROT_READ, MAP_SHARED, fd, 0)) == MAP_FAILED) {
-		why = "pixel_memory";
+		why = "shot_memory";
 		goto out;
 	}
 	pool = wl_shm_create_pool(g.shm, fd, (int32_t)size);
@@ -206,23 +207,28 @@ const char *pixel_grab(int output, struct pixel_point *pt, int npt, int64_t dead
 					(int32_t)g.stride, g.format);
 	wl_proxy_marshal_flags(frame, FRAME_COPY, NULL, 1, 0, buf);
 	if (!wait_flag(d, &g.ready, &g.failed, deadline)) {
-		why = g.failed ? "pixel_capture_failed" : "pixel_timeout";
+		why = g.failed ? "shot_capture_failed" : "shot_timeout";
 		goto out;
 	}
 
-	for (int i = 0; i < npt; i++) {
-		int64_t px = pt[i].x < 0 ? (int64_t)g.w + pt[i].x : pt[i].x;
-		int64_t py = pt[i].y < 0 ? (int64_t)g.h + pt[i].y : pt[i].y;
-		pt[i].in_range = px >= 0 && px < g.w && py >= 0 && py < g.h;
-		if (!pt[i].in_range)
-			continue;
-		if (g.y_invert)
-			py = g.h - 1 - py;
-		const uint8_t *p = map + (size_t)py * g.stride + (size_t)px * bpp;
-		uint32_t v = p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16;
-		pt[i].got = ((v >> shift[0]) & 0xff) << 16 | ((v >> shift[1]) & 0xff) << 8 |
-			    ((v >> shift[2]) & 0xff);
+	FILE *f = fopen(path, "we");
+	if (!f) {
+		why = "shot_file";
+		goto out;
 	}
+	fprintf(f, "P6\n%u %u\n255\n", g.w, g.h);
+	for (uint32_t y = 0; y < g.h; y++) {
+		const uint8_t *p = map + (size_t)(g.y_invert ? g.h - 1 - y : y) * g.stride;
+		for (uint32_t x = 0; x < g.w; x++, p += bpp) {
+			uint32_t v = p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16;
+			putc((v >> shift[0]) & 0xff, f);
+			putc((v >> shift[1]) & 0xff, f);
+			putc((v >> shift[2]) & 0xff, f);
+		}
+	}
+	bool bad = ferror(f);
+	if (fclose(f) || bad)
+		why = "shot_file";
 out:
 	if (map != MAP_FAILED)
 		munmap(map, size);

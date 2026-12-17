@@ -746,30 +746,13 @@ static int parse_op(struct pstate *ps, struct op *op, char **t, int n)
 			return -1;
 		return 0;
 	}
-	if (!strcmp(k, "pixel")) {
-		op->kind = OP_PIXEL;
+	if (!strcmp(k, "shot")) {
+		op->kind = OP_SHOT;
 		int64_t out;
-		if (n < 4 || n % 2 || (n - 2) / 2 > MAX_PIXELS || !parse_num(t[1], 0, 63, &out))
-			return perr(ps, "pixel OUTPUT X,Y RRGGBB [X,Y RRGGBB]... (up to %d points)",
-				    MAX_PIXELS);
+		if (n != 3 || !parse_num(t[1], 0, 63, &out))
+			return perr(ps, "shot OUTPUT PATH");
 		op->k = (int)out;
-		op->npx = (n - 2) / 2;
-		op->px = xcalloc(op->npx, sizeof *op->px);
-		for (int i = 0; i < op->npx; i++) {
-			char *xy = t[2 + 2 * i], *rgb = t[3 + 2 * i];
-			char *c = strchr(xy, ',');
-			int64_t px, py;
-			if (c)
-				*c = '\0';
-			if (!c || !parse_num(xy, -16384, 16383, &px) ||
-			    !parse_num(c + 1, -16384, 16383, &py))
-				return perr(ps, "bad pixel position '%.32s'", xy);
-			if (strlen(rgb) != 6 || !parse_argb(rgb, &op->px[i].want))
-				return perr(ps, "bad pixel color '%.32s'", rgb);
-			op->px[i].want &= 0xffffffu;
-			op->px[i].x = (int32_t)px;
-			op->px[i].y = (int32_t)py;
-		}
+		op->path = xstrndup(t[2], strlen(t[2]));
 		return 0;
 	}
 	return perr(ps, "unknown op '%.32s'", k);
@@ -792,7 +775,7 @@ void free_op(struct op *op)
 	free(op->iface);
 	free(op->reqname);
 	free(op->bytes);
-	free(op->px);
+	free(op->path);
 	memset(op, 0, sizeof *op);
 }
 
