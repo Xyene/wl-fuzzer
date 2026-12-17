@@ -258,6 +258,28 @@ re-priming (`--reprime` forces priming). Compositor crashes during startup
 (`BootCrash`) are recorded under `crashes/` (`boot_crashes` in
 `stats.json`) and retried with a fresh variant before failing a worker.
 
+Mixed-build campaigns: `--build-mix NAME=PATH[:BUILD][@WEIGHT],...`
+(repeatable, with optional `--build-shares NAME=W,...`) splits workers
+across multiple compositor builds in one campaign (default equal share,
+e.g. 50/50 for two builds). All builds share one corpus and one
+state-feedback bitmap (`states.bin`), while each distinct binary keeps
+its own coverage virgin map (`virgin-<name>.bin` and `virgin-<name>.json`,
+falling back to legacy `virgin.bin` when its fingerprint matches) so edge
+positions are never mixed across binaries. Worker splits (`--x11-workers`,
+`--ndebug-workers`, `--config-variant-workers`, `--nogesture-workers`,
+`--fast-txn-workers`, `--state-feedback-workers`) apportion proportionally
+across builds. Every finding records `build_name`, `build_label`,
+`hits_by_build`, and (for newly confirmed buckets) `cross_build` /
+`cross_build_status` (`both`, `only:<build>`, `partial`) from replaying
+the finding once on each other build in the mix; `stats.json` adds
+`by_build` (per-build throughput, edges, and known-crash reboot overhead).
+`fuzz.py cmin` accepts `--build-mix` and `--write-virgin DIR` to preserve
+coverage across all builds while updating virgin maps. `fuzz.py merge`
+combines multiple campaign directories (corpora, `states.bin`, matching
+virgin maps, findings, hit counters, and `known-extra/`, with optional
+`--replay-edges` / `--cmin` for unmatched builds), and `fuzz.py report`
+renders a build-tagged Markdown summary from an `out/` directory.
+
 Hangs land in `out/run1/hangs/<bucket>/`. When the compositor stops
 answering, the harness samples its stack with gdb before killing it
 ([harness/README.md](harness/README.md#hangs)), and the bucket is the
