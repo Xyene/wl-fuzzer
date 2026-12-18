@@ -1,0 +1,50 @@
+# wlfz v1
+# Runtime bindings through `ctl` (bindsym/unbindsym, bindcode/unbindcode,
+# bindswitch/unbindswitch), fired via synth pointer scroll and keyboard tap,
+# plus policy denials for dangerous bound commands.
+connect c0
+bind c0 comp wl_compositor 6
+bind c0 shm wl_shm 1
+bind c0 wm xdg_wm_base 5
+req comp.create_surface new:surf
+req wm.get_xdg_surface new:xs o:surf
+req xs.get_toplevel new:top
+req top.set_app_id s:"wlfz.bind"
+req surf.commit
+roundtrip c0
+req xs.ack_configure u:$ev:xs.configure.0
+req shm.create_pool new:pool h:shm:16384 i:16384
+req pool.create_buffer new:buf i:0 i:64 i:64 i:256 u:0
+req surf.attach o:buf i:0 i:0
+req surf.commit
+roundtrip c0
+# scroll binding + scroll
+ctl "bindsym --whole-window button4 floating toggle"
+ctl "bindsym --whole-window --release button5 focus next"
+ctl "synth ptr move @focused:content"
+ctl "synth ptr scroll v -1"
+ctl "synth ptr scroll v 1"
+# key binding + key
+ctl "bindsym --to-code Mod4+y layout tabbed"
+ctl "bindcode --release Mod4+29 nop wlfz_code_y"
+ctl "synth kbd tap KEY_LEFTMETA KEY_Y"
+# switch binding + switch
+ctl "bindswitch --locked lid:on nop wlfz_lid"
+ctl "synth lid on"
+ctl "synth lid off"
+# clean up runtime bindings and synth state
+ctl "unbindsym --whole-window button4"
+ctl "unbindsym --whole-window --release button5"
+ctl "unbindsym --to-code Mod4+y"
+ctl "unbindcode --release Mod4+29"
+ctl "unbindswitch --locked lid:on"
+ctl "synth reset"
+roundtrip c0
+# all of these are skip:ctl_denied (hard denies and bound-command denies)
+ctl "bindsym Mod4+a exec foot"
+ctl "bindsym Mod4+a exit"
+ctl "bindsym Mod4+a reload"
+ctl "bindsym --whole-window button4 output HEADLESS-1 power off"
+ctl "bindsym Mod4+a bindsym Mod4+b kill"
+ctl "bindsym Mod4+a synth ptr scroll v -1"
+roundtrip c0

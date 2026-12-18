@@ -90,11 +90,27 @@ swaybg, swaybar, status_command, swaynag, for_window, xkb_file (`bind*`,
 `bar`, `input`, and `output bg` are allowed only in the fixed allowlisted
 forms). A command may be a list of up to 3 commands joined by `,` or `;`
 outside double quotes; each must match one of the regexes in
-`ctl_allowlist.txt` (wrapped as `^(RE)$`) on its own. These cover:
+`ctl_allowlist.txt` (wrapped as `^(RE)$`) on its own. Binding lines
+(`bindsym`, `bindcode`, `bindswitch`, `bindgesture`) end in ` <CMD>`:
+`ctl_policy.c` matches the binding prefix (restricted flags, virtual
+`--input-device=` IDs, small key/button/code/switch/gesture sets) and then
+checks the bound command against the plain allowlist patterns, rejecting
+nested `bind*`/`unbind*`, `reload` (no reload loops), `create_output`,
+`output` power/dpms/disable/enable/toggle/unplug, `synth`, `input` and
+`bar` inside bound commands while keeping every hard deny in
+`ctl_policy.c` active across the full string (so `bindsym ... exec` or
+`exit` is always denied). These cover:
 
 - focus, move, layout, split, fullscreen, floating, sticky, kill,
   scratchpad, workspace, mark/unmark, swap, resize, border, opacity, gaps
   and inhibit_idle;
+- runtime `bindsym`/`unbindsym`, `bindcode`/`unbindcode`,
+  `bindswitch`/`unbindswitch` and `bindgesture`/`unbindgesture` with flags
+  (`--whole-window`, `--border`, `--exclude-titlebar`, `--release`,
+  `--locked`, `--inhibited`, `--no-repeat`, `--to-code`, `--no-warn`,
+  `--reload`, `--exact`, `--input-device=<virtual id>`), keys,
+  `button1`-`button9`, `BTN_*`, switches and gestures, bound to any safe
+  allowlisted command;
 - output enable/disable/dpms/power/transform, scale, position, and
   mode/resolution, limited to real values (see "Realistic hardware values");
 - create_output, output hot-unplug (`output NAME|- unplug`, which destroys
@@ -283,11 +299,20 @@ child, and with fatal UBSan nearly every title drag ends the run
 (`synth_ptr_resize_tiling` and `synth_touch_titlebar_drag` do).
 
 `ctlgen.gen_synth` makes sensible sequences, e.g. drags on title, border and
-corner targets, touch on tabs, tablet tap and drag, and gestures. `ctl_gen`
-draws half of its commands from it, and `ctl_samples` adds 37 synth
-samples. This happens only when the build has the patch: `--build *-input`,
-or a root whose `build.json` says `synth_input`, or `WLFZ_SWAY_SYNTH=1`
-(`=0` turns it off).
+corner targets, touch on tabs, tablet tap and drag, gestures, and paired
+binding setup + triggering synth inputs (scroll bindings + scroll, mouse
+button bindings + click, key/code bindings + tap, switch and gesture bindings,
+weighted toward seat/cursor/focus/tree state changes). `ctl_gen` draws half of
+its commands from it, and `ctl_samples` adds 41 synth samples. This happens
+only when the build has the patch: `--build *-input`, or a root whose
+`build.json` says `synth_input`, or `WLFZ_SWAY_SYNTH=1` (`=0` turns it off).
+
+For `-input` builds, `INPUT_CONFIG` adds a small set of modifier-gated fixed
+bindings (including `Mod1+button4` and `--release Mod1+button5` for baseline
+scroll-binding press/release coverage) while deliberately leaving bare
+unmodified scroll buttons unbound so normal client `wl_pointer.axis` delivery
+and tabbed/stacked titlebar scrolling are not shadowed; unmodified scroll
+bindings are installed at runtime via `ctl` instead.
 
 ## Config variants
 

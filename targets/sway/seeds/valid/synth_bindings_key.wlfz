@@ -1,0 +1,80 @@
+# wlfz v1
+# valid/synth_bindings_key: runtime key, bindcode and bindswitch bindings (--release, --locked, --to-code, --no-repeat, --input-device) fired by synth keyboard and switch, then unbound
+# expect: xdg_toplevel.configure
+# PERSISTENT: synth devices are reset at the end; outputs made with create_output accumulate
+
+connect c0
+ctl "synth add kbd"
+ctl "synth add lid"
+roundtrip c0
+bind c0 c0_seat wl_seat 9
+req c0_seat.get_keyboard new:c0_kbd
+bind c0 c0_wm xdg_wm_base 5
+bind c0 c0_comp wl_compositor 6
+req c0_comp.create_surface new:w0
+req c0_wm.get_xdg_surface new:w0_xs o:w0
+req w0_xs.get_toplevel new:w0_t
+req w0_t.set_title s:"wlfz w0"
+req w0_t.set_app_id s:"wlfz.w0"
+bind c0 c0_deco zxdg_decoration_manager_v1 2
+req c0_deco.get_toplevel_decoration new:w0_deco o:w0_t
+req w0_deco.set_mode u:2
+req w0.commit
+roundtrip c0
+req c0_wm.pong u:$ev:c0_wm.ping.0
+req w0_xs.ack_configure u:$ev:w0_xs.configure.0
+bind c0 c0_shm wl_shm 2
+req c0_shm.create_pool new:w0_buf_pool h:shm:480000:80 i:480000
+req w0_buf_pool.create_buffer new:w0_buf i:0 i:400 i:300 i:1600 u:1
+req w0.attach o:w0_buf i:0 i:0
+req w0.damage_buffer i:0 i:0 i:400 i:300
+req w0.commit
+roundtrip c0
+req w0_xs.ack_configure u:$ev:w0_xs.configure.0
+req w0.commit
+req c0_comp.create_surface new:w1
+req c0_wm.get_xdg_surface new:w1_xs o:w1
+req w1_xs.get_toplevel new:w1_t
+req w1_t.set_title s:"wlfz w1"
+req w1_t.set_app_id s:"wlfz.w1"
+req c0_deco.get_toplevel_decoration new:w1_deco o:w1_t
+req w1_deco.set_mode u:2
+req w1.commit
+roundtrip c0
+req w1_xs.ack_configure u:$ev:w1_xs.configure.0
+req c0_shm.create_pool new:w1_buf_pool h:shm:480000:80 i:480000
+req w1_buf_pool.create_buffer new:w1_buf i:0 i:400 i:300 i:1600 u:1
+req w1.attach o:w1_buf i:0 i:0
+req w1.damage_buffer i:0 i:0 i:400 i:300
+req w1.commit
+roundtrip c0
+req w1_xs.ack_configure u:$ev:w1_xs.configure.0
+req w1.commit
+roundtrip c0
+req w0_xs.ack_configure u:$ev:w0_xs.configure.0
+req w0.commit
+roundtrip c0
+wait 20
+ctl "bindsym Mod4+y floating toggle"
+ctl "bindsym --release Mod4+Control+k layout tabbed"
+ctl "bindsym --locked --to-code --no-repeat Mod1+F3 focus left"
+ctl "bindsym --input-device=0:0:wlfz_synth_kbd_0 Mod4+a focus parent"
+ctl "bindcode --release Mod4+38 workspace 2"
+ctl "bindswitch --locked lid:on workspace 1"
+ctl "synth kbd tap KEY_LEFTMETA KEY_Y"
+roundtrip c0
+wait 20
+ctl "synth kbd tap KEY_LEFTMETA KEY_LEFTCTRL KEY_K"
+ctl "synth kbd tap KEY_LEFTALT KEY_F3"
+ctl "synth kbd tap KEY_LEFTMETA KEY_A"
+ctl "synth lid on"
+ctl "synth lid off"
+roundtrip c0
+ctl "unbindsym Mod4+y"
+ctl "unbindsym --release Mod4+Control+k"
+ctl "unbindsym --locked --to-code --no-repeat Mod1+F3"
+ctl "unbindsym --input-device=0:0:wlfz_synth_kbd_0 Mod4+a"
+ctl "unbindcode --release Mod4+38"
+ctl "unbindswitch --locked lid:on"
+ctl "synth reset"
+roundtrip c0
