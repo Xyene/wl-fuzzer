@@ -84,6 +84,8 @@ bindsym Mod4+Left focus left
 bindsym Mod4+Shift+Right move right
 bindsym --release Mod4+x nop wlfz_release
 bindsym --whole-window Mod4+button2 nop wlfz_whole_window
+bindsym --whole-window Mod1+button4 focus prev
+bindsym --whole-window --release Mod1+button5 focus next
 bindsym --border button3 nop wlfz_border
 bindsym --locked XF86AudioMute nop wlfz_locked
 bindcode 133 nop wlfz_bindcode_super

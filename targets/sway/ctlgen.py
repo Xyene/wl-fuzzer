@@ -342,11 +342,15 @@ SYNTH_IDS = ["0:0:wlfz_synth_%s_%d" % (k, n) for k in ("kbd", "ptr", "touch") fo
 
 
 def gen_synth(r: random.Random) -> str:
-    t = r.randrange(37)
+    t = r.randrange(41)
     touch = "synth " + r.choice(["touch"] * 5 + ["touch2"]) + " "
     ptr = "synth " + r.choice(["ptr"] * 5 + ["ptr2"]) + " "
     kbd = "synth " + r.choice(["kbd"] * 4 + ["kbd2"]) + " "
     tool = "synth tablet %s " % r.choice(TOOLS)
+    if t >= 37:
+        # runtime binding setup paired with the synth input that fires it
+        from targets.sway import ctlgen_cov
+        return ctlgen_cov.gen_bind_trigger(r)
     if t == 35:
         # multi-seat concurrency: drag on seat0 while seat1 holds a button/touch/tool
         return r.choice([
