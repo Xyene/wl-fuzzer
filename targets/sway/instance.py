@@ -43,6 +43,7 @@ XCURSOR_DIR = os.path.join(HERE, "fixtures", "icons")
 # on WLFZ_SWAY_RENDER_DEVICE through the system's Mesa
 RENDERERS = ("pixman", "gles2", "vulkan")
 DEFAULT_RENDER_DEVICE = "/dev/dri/renderD128"
+DEFAULT_VK_DRIVER_FILES = "/usr/share/vulkan/icd.d/lvp_icd.json"
 # Mesa is not built with ASan and keeps allocations at exit
 # (LeakSanitizer, --lsan-worker): suppressed on GPU renderers
 GPU_LSAN_SUPP = os.path.join(HERE, "lsan-gpu.supp")
@@ -434,18 +435,33 @@ class SwayInstance(Instance):
             env["WLFZ_XWL_DIR"] = self.dir
 
     def _setup_gpu(self, env):
-        """The render node and a Mesa shader cache shared by all instances
-        (each instance's HOME is fresh, so Mesa's default cache would be
-        cold on every boot)."""
-        env["WLR_RENDER_DRM_DEVICE"] = (os.environ.get("WLFZ_SWAY_RENDER_DEVICE")
-                                        or DEFAULT_RENDER_DEVICE)
-        cache = os.environ.get("WLFZ_MESA_SHADER_CACHE_DIR") or os.path.join(
+        """Configure the GPU renderer environment and a per-worker Mesa shader
+        cache (each instance's HOME is fresh, so Mesa's default cache would be
+        cold on every boot, and isolating by worker_id keeps concurrent GPU
+        workers from racing on a shared cache).
+
+        Vulkan runs on lavapipe (`WLR_RENDERER_FORCE_SOFTWARE=1` +
+        `VK_DRIVER_FILES`, without `WLR_RENDER_DRM_DEVICE`) because RADV on
+        Polaris lacks VK_EXT_image_drm_format_modifier; GLES2 runs on the DRM
+        render node."""
+        if self.renderer == "vulkan":
+            env.pop("WLR_RENDER_DRM_DEVICE", None)
+            env["WLR_RENDERER_FORCE_SOFTWARE"] = "1"
+            env["VK_DRIVER_FILES"] = (os.environ.get("WLFZ_SWAY_VK_DRIVER_FILES")
+                                      or DEFAULT_VK_DRIVER_FILES)
+        else:
+            env.pop("WLR_RENDERER_FORCE_SOFTWARE", None)
+            env["WLR_RENDER_DRM_DEVICE"] = (os.environ.get("WLFZ_SWAY_RENDER_DEVICE")
+                                            or DEFAULT_RENDER_DEVICE)
+        base = os.environ.get("WLFZ_MESA_SHADER_CACHE_DIR") or os.path.join(
             tempfile.gettempdir(), "wlfz-mesa-shader-cache")
+        cache = os.path.join(base, "w%d" % self.worker_id)
         try:
             os.makedirs(cache, exist_ok=True)
         except OSError:
             pass
         env["MESA_SHADER_CACHE_DIR"] = cache
+        env.setdefault("MESA_SHADER_CACHE_MAX_SIZE", "64M")
         if self.sanitized and os.path.exists(GPU_LSAN_SUPP):
             env["LSAN_OPTIONS"] = "suppressions=" + GPU_LSAN_SUPP
 

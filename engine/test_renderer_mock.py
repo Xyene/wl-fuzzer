@@ -62,14 +62,14 @@ try:
     root = os.path.join(tmp, "root")
     os.makedirs(root)
 
-    def env_for(renderer, **environ):
-        inst = SwayInstance(build="asan-input", root=root, renderer=renderer)
+    def env_for(renderer, worker_id=0, initial_env=None, **environ):
+        inst = SwayInstance(worker_id=worker_id, build="asan-input", root=root, renderer=renderer)
         inst.dir = tempfile.mkdtemp(dir=tmp)
         old = {k: os.environ.get(k) for k in environ}
         os.environ.update(environ)
         try:
             libs = inst.lib_path()
-            env = {}
+            env = dict(initial_env or {})
             inst.setup(env)
         finally:
             for k, v in old.items():
@@ -81,24 +81,49 @@ try:
 
     _, env, libs = env_for(None)
     check("pixman_env", env.get("WLR_RENDERER") == "pixman"
-          and not any(k in env for k in ("WLR_RENDER_DRM_DEVICE", "MESA_SHADER_CACHE_DIR",
-                                         "LSAN_OPTIONS")), env)
+          and not any(k in env for k in ("WLR_RENDER_DRM_DEVICE", "WLR_RENDERER_FORCE_SOFTWARE",
+                                         "VK_DRIVER_FILES", "MESA_SHADER_CACHE_DIR",
+                                         "MESA_SHADER_CACHE_MAX_SIZE", "LSAN_OPTIONS")), env)
     check("pixman_lib_path", not any(p.endswith("drm-system") for p in libs), libs)
 
     cache = os.path.join(tmp, "cache")
-    inst, env, libs = env_for("vulkan", WLFZ_SWAY_RENDER_DEVICE="/dev/dri/renderD129",
+    inst, env, libs = env_for("vulkan", worker_id=0,
+                              initial_env={"WLR_RENDER_DRM_DEVICE": "/dev/dri/renderD128"},
+                              WLFZ_SWAY_RENDER_DEVICE="/dev/dri/renderD129",
+                              WLFZ_SWAY_VK_DRIVER_FILES="",
                               WLFZ_MESA_SHADER_CACHE_DIR=cache)
-    check("gpu_env", env.get("WLR_RENDERER") == "vulkan"
-          and env.get("WLR_RENDER_DRM_DEVICE") == "/dev/dri/renderD129"
-          and env.get("MESA_SHADER_CACHE_DIR") == cache and os.path.isdir(cache), env)
+    w0_cache = os.path.join(cache, "w0")
+    check("vulkan_lavapipe_env", env.get("WLR_RENDERER") == "vulkan"
+          and env.get("WLR_RENDERER_FORCE_SOFTWARE") == "1"
+          and env.get("VK_DRIVER_FILES") == sway_instance.DEFAULT_VK_DRIVER_FILES
+          and "WLR_RENDER_DRM_DEVICE" not in env
+          and env.get("MESA_SHADER_CACHE_DIR") == w0_cache and os.path.isdir(w0_cache)
+          and env.get("MESA_SHADER_CACHE_MAX_SIZE") == "64M", env)
+    _, env2, _ = env_for("vulkan", worker_id=2,
+                         WLFZ_SWAY_VK_DRIVER_FILES="/custom/lvp.json",
+                         WLFZ_MESA_SHADER_CACHE_DIR=cache)
+    check("vulkan_vk_driver_override_and_cache_isolation",
+          env2.get("VK_DRIVER_FILES") == "/custom/lvp.json"
+          and env2.get("MESA_SHADER_CACHE_DIR") == os.path.join(cache, "w2")
+          and env2.get("MESA_SHADER_CACHE_DIR") != env.get("MESA_SHADER_CACHE_DIR"), env2)
     check("gpu_lsan_supp", env.get("LSAN_OPTIONS") == "suppressions=" + sway_instance.GPU_LSAN_SUPP
           and os.path.exists(sway_instance.GPU_LSAN_SUPP), env.get("LSAN_OPTIONS"))
     check("gpu_lib_path_first", libs[0] == os.path.join(inst.dir, "drm-system")
           and os.path.isdir(libs[0]), libs)
-    _, env, _ = env_for("gles2", WLFZ_SWAY_RENDER_DEVICE="", WLFZ_MESA_SHADER_CACHE_DIR="")
+    _, env, _ = env_for("gles2", worker_id=1,
+                        initial_env={"WLR_RENDERER_FORCE_SOFTWARE": "1"},
+                        WLFZ_SWAY_RENDER_DEVICE="/dev/dri/renderD129",
+                        WLFZ_MESA_SHADER_CACHE_DIR=cache)
+    check("gles2_env_override", env.get("WLR_RENDERER") == "gles2"
+          and env.get("WLR_RENDER_DRM_DEVICE") == "/dev/dri/renderD129"
+          and "WLR_RENDERER_FORCE_SOFTWARE" not in env
+          and "VK_DRIVER_FILES" not in env
+          and env.get("MESA_SHADER_CACHE_DIR") == os.path.join(cache, "w1"), env)
+    _, env, _ = env_for("gles2", worker_id=1, WLFZ_SWAY_RENDER_DEVICE="",
+                        WLFZ_MESA_SHADER_CACHE_DIR="")
     check("gpu_env_defaults", env.get("WLR_RENDER_DRM_DEVICE") == sway_instance.DEFAULT_RENDER_DEVICE
-          and env.get("MESA_SHADER_CACHE_DIR") == os.path.join(tempfile.gettempdir(),
-                                                               "wlfz-mesa-shader-cache"), env)
+          and env.get("MESA_SHADER_CACHE_DIR") == os.path.join(
+              tempfile.gettempdir(), "wlfz-mesa-shader-cache", "w1"), env)
     try:
         SwayInstance(build="asan-input", root=root, renderer="softpipe")
         check("instance_rejects_unknown", False)

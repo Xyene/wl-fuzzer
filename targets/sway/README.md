@@ -448,26 +448,31 @@ waits. It isn't used: at a low weight the waits cost little.
 ## GPU renderers
 
 `--renderer gles2` or `--renderer vulkan` (on every tool that takes a
-target spec) runs wlroots' GLES2 or Vulkan renderer instead of pixman, on
-the render node `$WLFZ_SWAY_RENDER_DEVICE` (default `/dev/dri/renderD128`,
-as `WLR_RENDER_DRM_DEVICE`), through the system's Mesa. repro.json and
-run.sh record the renderer, so a finding replays on it. The install is
-the same, so the coverage map is too: a GPU campaign can share a corpus
-with a pixman one. `execs_by_build` (stats.json) and `hits_by_build.json`
-name a GPU worker's build `BUILD+RENDERER`.
+target spec) runs wlroots' GLES2 or Vulkan renderer instead of pixman,
+through the system's Mesa. `gles2` runs on the render node
+`$WLFZ_SWAY_RENDER_DEVICE` (default `/dev/dri/renderD128`, as
+`WLR_RENDER_DRM_DEVICE`). `vulkan` runs on software lavapipe
+(`WLR_RENDERER_FORCE_SOFTWARE=1`, `VK_DRIVER_FILES` set to
+`$WLFZ_SWAY_VK_DRIVER_FILES` or `/usr/share/vulkan/icd.d/lvp_icd.json`,
+without `WLR_RENDER_DRM_DEVICE`) because RADV in Mesa 25.0 on Polaris
+(RX 580) lacks `VK_EXT_image_drm_format_modifier`. repro.json and run.sh
+record the renderer, so a finding replays on it. The install is the same,
+so the coverage map is too: a GPU campaign can share a corpus with a
+pixman one. `execs_by_build` (stats.json) and `hits_by_build.json` name a
+GPU worker's build `BUILD+RENDERER`.
 
-- Mesa's shader cache is shared by all instances (each instance's HOME
-  is fresh): `MESA_SHADER_CACHE_DIR` is `$WLFZ_MESA_SHADER_CACHE_DIR`,
-  default `wlfz-mesa-shader-cache` in the system temp dir.
+- Mesa's shader cache is isolated per worker under
+  `$WLFZ_MESA_SHADER_CACHE_DIR/w<worker_id>` (default
+  `wlfz-mesa-shader-cache` in the system temp dir, capped at 64M via
+  `MESA_SHADER_CACHE_MAX_SIZE`): each worker reuses its warm cache across
+  restarts (each instance's HOME is fresh) without racing on a shared
+  cache directory.
 - libdrm's per-driver libraries (`libdrm_amdgpu`, `_radeon`, `_intel`,
   `_nouveau`) come from the system: sway and wlroots never load them,
   only Mesa does, and the install's instrumented copies trip UBSan inside
   libdrm and add driver edges to the coverage map.
 - Mesa is not built with ASan and keeps allocations at exit:
   `lsan-gpu.supp` (`LSAN_OPTIONS`) suppresses those leaks.
-- wlroots' Vulkan renderer needs `VK_EXT_image_drm_format_modifier`.
-  RADV in Mesa 25.0 does not offer it on a Polaris GPU (RX 580), where
-  sway fails to start with `--renderer vulkan`.
 
 ## Xwayland
 
