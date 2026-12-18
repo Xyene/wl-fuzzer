@@ -86,7 +86,7 @@ struct op {
 	char *iface;            /* bind */
 	int k;                  /* bind @K */
 	uint32_t ver;           /* bind */
-	bool bang;              /* bind! */
+	bool bang;              /* bind!; sendsize hold */
 	bool sec;               /* connect cN sec */
 	char *reqname;          /* req */
 	uint32_t opcode;        /* rawreq */

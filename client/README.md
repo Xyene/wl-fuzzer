@@ -65,8 +65,10 @@
    file arguments, the client reads op lines from stdin one at a time or
    in chunks until EOF, with the per-op watchdog disabled while idle on
    stdin (like `--checkpoint`). While waiting for more input on stdin,
-   it also polls live untainted Wayland connections so asynchronous
-   events arrive immediately; already-buffered lines in a chunk still
+   it also polls live untainted Wayland connections and active transfer
+   pipes so asynchronous events arrive and large `sendsize` writes keep
+   progressing without extra roundtrips; already-buffered lines in a
+   chunk still
    execute back-to-back before polling. Every stdout line is flushed
    immediately with a `wlfz-` tag:
    - `wlfz-mark NAME` — printed by `mark NAME [cN]` after roundtripping
@@ -129,17 +131,19 @@ Additions (all backwards compatible):
   tool of `zwp_tablet_seat_v2.tool_added`), so later ops can use it
   without knowing its server-assigned alias. `skip:unresolved` if the
   event hasn't arrived or its object is gone.
-- **`sendsize cN BYTES`** (0 to 1 MiB): from now on, the `send` events
-  of client N's data sources (`wl_data_source`, primary selection, wlr and
-  ext data control) get BYTES of text written into their fd, without
-  blocking while the client syncs and dispatches, before it is closed (0,
-  the default: closed at once, empty). The read end of every `h:pipe_w`
-  (`receive`) is drained to EOF the same way. The result then has
-  `data`: `{sent, received}` byte counts.
+- **`sendsize cN BYTES [hold]`** (0 to 1 MiB): from now on, the `send`
+  events of client N's data sources (`wl_data_source`, primary selection,
+  wlr and ext data control) get BYTES of text written into their fd,
+  without blocking while the client syncs and dispatches, before it is
+  closed (0, the default: closed at once, empty). With `hold`, the fd
+  stays open after all BYTES are written until a `drain` op closes it.
+  The read end of every `h:pipe_w` (`receive`) is drained to EOF the same
+  way. The result then has `data`: `{sent, received}` byte counts.
 - **`h:pipe_w_slow`**: an `h:pipe_w` whose read end is not read until a
   **`drain`** op (no arguments), as a client that pastes only once it
   has painted: the writer (a source, or Xwayland for an X11 owner) finds
-  the pipe full. `drain` reads every such pipe from then on.
+  the pipe full. `drain` reads every such pipe from then on and closes
+  any held `sendsize ... hold` fds once their bytes are sent.
 - **`xfercheck`** (no arguments, anywhere in the program): check the
   program's data transfers. Each X11 selection owner's text (`x11 selown
   ... data=N`, N of 32 or more) starts with a 32-byte header naming the

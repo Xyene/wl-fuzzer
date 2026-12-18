@@ -147,6 +147,7 @@ struct client {
 	uint32_t sv_id, sv_code;
 	char sv_msg[512];
 	int sendsize;           /* bytes written into each data source send fd */
+	bool send_hold;         /* keep send fd open after writing until `drain` */
 	uint64_t sync_start_ok; /* ctx.tick at the start of the last sync that returned */
 	struct enum_hit enum_pend[MAX_ENUM_PEND];
 	int n_enum_pend;
@@ -158,6 +159,7 @@ struct xfer {
 	int fd;
 	int left, off;
 	bool hold;              /* h:pipe_w_slow: not read until `drain` */
+	bool hold_eof;          /* sendsize ... hold: not closed until `drain` */
 	int rp;                 /* xfercheck: its ctx.rp, or -1 */
 };
 
@@ -834,8 +836,11 @@ static int dispatcher(const void *data, void *target, uint32_t opcode,
 				hi++;
 		if (hi < MAX_ARGS && args[hi].h >= 0) {
 			xfer_note_send(x, args[hi].h);
-			if (c && c->sendsize > 0 && xfer_add(x, args[hi].h, c->sendsize))
+			if (c && (c->sendsize > 0 || c->send_hold) &&
+			    xfer_add(x, args[hi].h, c->sendsize)) {
+				x->xfer[x->nxfer - 1].hold_eof = c->send_hold;
 				keep_h = hi;
+			}
 		}
 	}
 
@@ -1546,10 +1551,15 @@ static void xfer_pump(struct ctx *x)
 					f->off += (int)n;
 					x->data_sent += (uint64_t)n;
 				}
-				done = f->left == 0 || (n < 0 && errno != EINTR && errno != EAGAIN &&
-							errno != EWOULDBLOCK);
-				if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+				done = (f->left == 0 && !f->hold_eof) ||
+					(n < 0 && errno != EINTR && errno != EAGAIN &&
+					 errno != EWOULDBLOCK);
+				if ((f->left == 0 && f->hold_eof) ||
+				    (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)))
 					break;
+			} else if (f->left == 0) {
+				done = !f->hold_eof;
+				break;
 			} else {
 				n = read(f->fd, buf, sizeof buf);
 				if (n > 0) {
@@ -3114,6 +3124,7 @@ static int op_sendsize(struct ctx *x, const struct op *op)
 		return 1;
 	}
 	x->c[op->client].sendsize = op->ms;
+	x->c[op->client].send_hold = op->bang;
 	return 0;
 }
 
@@ -3129,11 +3140,14 @@ static int op_wait(struct ctx *x, const struct op *op)
 	return past_deadline(x) ? 2 : 0;
 }
 
-/* drain: from now on, slow readers (h:pipe_w_slow) read like the others */
+/* drain: from now on, slow readers (h:pipe_w_slow) read like the others,
+ * and held send fds (`sendsize ... hold`) close once their bytes are sent */
 static int op_drain(struct ctx *x)
 {
-	for (int i = 0; i < x->nxfer; i++)
+	for (int i = 0; i < x->nxfer; i++) {
 		x->xfer[i].hold = false;
+		x->xfer[i].hold_eof = false;
+	}
 	xfer_pump(x);
 	return 0;
 }
@@ -4008,7 +4022,7 @@ static int interactive_read_line(struct ctx *x, struct inbuf *ib, char **line_ou
 
 		/* Like checkpoint_wait: disable the per-op watchdog while waiting on stdin. */
 		alarm(0);
-		struct pollfd pfds[1 + MAX_CLIENTS];
+		struct pollfd pfds[1 + MAX_CLIENTS + MAX_XFER_FDS];
 		int slot_ci[1 + MAX_CLIENTS];
 		int npfds = 0;
 		pfds[npfds].fd = STDIN_FILENO;
@@ -4039,13 +4053,23 @@ static int interactive_read_line(struct ctx *x, struct inbuf *ib, char **line_ou
 				slot_ci[npfds++] = ci;
 			}
 		}
+		int nwl = npfds;
+		xfer_pump(x);
+		for (int i = 0; i < x->nxfer; i++) {
+			struct xfer *f = &x->xfer[i];
+			if (f->hold || f->left == 0)
+				continue;
+			pfds[npfds].fd = f->fd;
+			pfds[npfds].events = f->left > 0 ? POLLOUT : POLLIN;
+			npfds++;
+		}
 
 		int pr;
 		do
 			pr = poll(pfds, npfds, -1);
 		while (pr < 0 && errno == EINTR);
 
-		for (int k = 1; k < npfds; k++) {
+		for (int k = 1; k < nwl; k++) {
 			int ci = slot_ci[k];
 			struct client *c = &x->c[ci];
 			log_client = c;
@@ -4059,6 +4083,13 @@ static int interactive_read_line(struct ctx *x, struct inbuf *ib, char **line_ou
 				wl_display_cancel_read(c->d);
 			}
 		}
+		bool xfer_ready = false;
+		for (int k = nwl; k < npfds; k++) {
+			if (pr > 0 && pfds[k].revents)
+				xfer_ready = true;
+		}
+		if (xfer_ready)
+			xfer_pump(x);
 		if (pr < 0) {
 			ib->eof = true;
 			continue;
