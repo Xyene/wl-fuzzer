@@ -162,6 +162,33 @@ try:
           st.get("execs_by_build"))
     hb = json.load(open(os.path.join(out, "hits_by_build.json")))
     check("hits_by_build_renderer", hb and all(set(v) == {"mock+gles2"} for v in hb.values()), hb)
+
+    # 4. GPU model globals: gles2 gets dmabuf+syncobj, vulkan (lavapipe) gets
+    #    color_manager, pixman gets none of them
+    import fuzz
+    from model import Model
+    mini = {
+        "interfaces": {
+            "wl_compositor": {"version": 6, "requests": [], "events": []},
+            "zwp_linux_dmabuf_v1": {"version": 6, "requests": [], "events": []},
+            "wp_linux_drm_syncobj_manager_v1": {"version": 1, "requests": [], "events": []},
+            "wp_color_manager_v1": {"version": 3, "requests": [], "events": []},
+        },
+        "globals": {"wl_compositor": 6},
+    }
+    m_pix, m_gl, m_vk = Model(mini), Model(mini), Model(mini)
+    fuzz.apply_renderer_globals(m_pix, TargetSpec(target="sway", build="asan-input"))
+    fuzz.apply_renderer_globals(m_gl, TargetSpec(target="sway", build="asan-input", renderer="gles2"))
+    fuzz.apply_renderer_globals(m_vk, TargetSpec(target="sway", build="asan-input", renderer="vulkan"))
+    check("renderer_globals_pixman", set(m_pix.globals) == {"wl_compositor"}, m_pix.globals)
+    check("renderer_globals_gles2",
+          m_gl.globals.get("zwp_linux_dmabuf_v1") == 5
+          and m_gl.globals.get("wp_linux_drm_syncobj_manager_v1") == 1
+          and "wp_color_manager_v1" not in m_gl.globals, m_gl.globals)
+    check("renderer_globals_vulkan",
+          "zwp_linux_dmabuf_v1" not in m_vk.globals
+          and "wp_linux_drm_syncobj_manager_v1" not in m_vk.globals
+          and m_vk.globals.get("wp_color_manager_v1") == 2, m_vk.globals)
 finally:
     shutil.rmtree(tmp, ignore_errors=True)
 

@@ -24,6 +24,20 @@ INSTANCE_ARGS = ("build=asan|planted|plain[-input][-ndebug][-xwl] (or root=PREFI
                  "renderer=pixman|gles2|vulkan")
 HAS_LIBINPUT_UINPUT = True
 HAS_TXN_TIMEOUT = True
+# Extra globals sway advertises on GPU renderers (absent from pixman
+# globals.txt); merged into the worker's protocol model on matching renderer
+# runs so pixman runs don't waste ops on skip:no_global.
+# Software vulkan (lavapipe) runs with drm_fd = -1 so only wp_color_manager_v1
+# is advertised; hardware gles2 advertises dmabuf and syncobj.
+RENDERER_GLOBALS = {
+    "gles2": {
+        "zwp_linux_dmabuf_v1": 5,
+        "wp_linux_drm_syncobj_manager_v1": 1,
+    },
+    "vulkan": {
+        "wp_color_manager_v1": 2,
+    },
+}
 # programs with `x11` ops, loaded next to the other seeds when X11 is on
 X11_SEEDS = os.path.join(HERE, "seeds-xwl")
 

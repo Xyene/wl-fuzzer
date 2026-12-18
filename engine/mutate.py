@@ -35,6 +35,38 @@ FD_BY_NAME = {"listen_fd": "h:listen_sock", "close_fd": "h:pipe_r"}
 RAW_GARBAGE = ["00000000", "ffffffff", "deadbeef", "01000000ffffffff",
                "0000000008000000", "41414141", "", "00", "ff" * 16]
 
+# Plausible DRM fourcc formats (drm_fourcc.h), modifiers, and CIE 1931 /
+# luminance values for GPU protocol requests (realistic hardware values only).
+DRM_FORMATS = (
+    0x34325241,  # ARGB8888
+    0x34325258,  # XRGB8888
+    0x34324241,  # ABGR8888
+    0x34324258,  # XBGR8888
+    0x36314752,  # RGB565
+    0x30335241,  # ARGB2101010
+    0x30335258,  # XRGB2101010
+    0x48344241,  # ABGR16161616F
+    0x3231564e,  # NV12
+    0x30313050,  # P010
+    0x32315559,  # YUV420
+)
+# (modifier_hi, modifier_lo): DRM_FORMAT_MOD_LINEAR and DRM_FORMAT_MOD_INVALID
+DRM_MODIFIERS = ((0, 0), (0x00ffffff, 0xffffffff))
+DMABUF_DIMS = (16, 64, 128, 256, 320, 640, 1280, 1920)
+DMABUF_STRIDES = (64, 256, 512, 1024, 1280, 2560, 5120, 7680)
+DMABUF_OFFSETS = (0, 0, 0, 4096, 65536)
+# CIE 1931 xy coords scaled by 1e6 (sRGB/BT.709, Display P3, BT.2020)
+COLOR_CIE_COORDS = {
+    "r_x": (640000, 680000, 708000),
+    "r_y": (330000, 320000, 292000),
+    "g_x": (300000, 265000, 170000),
+    "g_y": (600000, 690000, 797000),
+    "b_x": (150000, 150000, 131000),
+    "b_y": (60000, 60000, 46000),
+    "w_x": (312700,),
+    "w_y": (329000,),
+}
+
 
 def split_commands(cmd):
     """a sway/i3 command list: split at ',' and ';' outside double quotes;
@@ -297,6 +329,9 @@ class Mutator:
                 vals = self.model.enum_values(enum, host_iface, host_ver, hproto)
                 if vals and r < 0.85:
                     return "i:%d" % self.rng.choice(vals)
+            gtok = self._gpu_arg_token(host_iface, arg)
+            if gtok is not None:
+                return gtok
             return "i:%d" % self.rng.choice(BOUNDARY_INTS)
         if t == "uint":
             if enum:
@@ -311,6 +346,9 @@ class Mutator:
                 vals = self.model.enum_values(enum, host_iface, host_ver, hproto)
                 if vals and r < 0.85:
                     return "u:%d" % (self.rng.choice(vals) & 0xffffffff)
+            gtok = self._gpu_arg_token(host_iface, arg)
+            if gtok is not None:
+                return gtok
             return "u:%d" % self.rng.choice(BOUNDARY_UINTS)
         if t == "fixed":
             return "f:%s" % self.rng.choice(["0", "1", "1.25", "-1", "256", "-0.5", "100000"])
@@ -347,6 +385,45 @@ class Mutator:
         if t == "new_id":
             return None  # handled by caller
         return "i:0"
+
+    def _gpu_arg_token(self, host_iface, arg):
+        """Realistic scalar values for dmabuf, syncobj and color-management
+        requests (None for other interfaces)."""
+        nm = arg.get("name") or ""
+        if host_iface == "zwp_linux_buffer_params_v1":
+            if nm == "format":
+                return "u:%d" % self.rng.choice(DRM_FORMATS)
+            if nm == "modifier_hi":
+                return "u:%d" % self.rng.choice((0, 0x00ffffff))
+            if nm == "modifier_lo":
+                return "u:%d" % self.rng.choice((0, 0xffffffff))
+            if nm == "plane_idx":
+                return "u:%d" % self.rng.choice((0, 0, 0, 1, 2))
+            if nm in ("width", "height"):
+                return "i:%d" % self.rng.choice(DMABUF_DIMS)
+            if nm == "stride":
+                return "u:%d" % self.rng.choice(DMABUF_STRIDES)
+            if nm == "offset":
+                return "u:%d" % self.rng.choice(DMABUF_OFFSETS)
+        elif host_iface == "wp_linux_drm_syncobj_surface_v1":
+            if nm == "point_hi":
+                return "u:%d" % (0 if self.rng.random() < 0.95 else 1)
+            if nm == "point_lo":
+                return "u:%d" % self.rng.choice((1, 2, 3, 4, 8, 16, 64))
+        elif host_iface == "wp_image_description_creator_params_v1":
+            if nm in COLOR_CIE_COORDS:
+                return "i:%d" % self.rng.choice(COLOR_CIE_COORDS[nm])
+            if nm == "min_lum":
+                return "u:%d" % self.rng.choice((0, 50, 100, 500, 2000, 5000))
+            if nm == "max_lum":
+                return "u:%d" % self.rng.choice((80, 100, 200, 400, 600, 1000, 4000))
+            if nm == "reference_lum":
+                return "u:%d" % self.rng.choice((80, 100, 203, 250))
+            if nm == "max_cll":
+                return "u:%d" % self.rng.choice((100, 200, 400, 1000, 4000))
+            if nm == "max_fall":
+                return "u:%d" % self.rng.choice((80, 100, 200, 400, 1000))
+        return None
 
     def _int_near(self, cur, boundaries):
         """Half the time a boundary value, half a small +/- delta from current."""

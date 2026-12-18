@@ -143,6 +143,43 @@ XFER_KINDS = [
                                 "xdg_wm_base", "wl_shm"]),
     ("xseat", 2, 1, True, 2, ["wl_seat"]),
 ]
+# GPU-renderer protocol flows, active automatically when their globals are
+# in the worker's protocol model (pixman workers don't advertise them).
+GPU_KINDS = [
+    ("dmabuf", 3, 1, False, False, ["zwp_linux_dmabuf_v1", "wl_compositor",
+                                    "xdg_wm_base", "wl_shm"]),
+    ("syncobj", 3, 1, False, False, ["wp_linux_drm_syncobj_manager_v1", "wl_compositor",
+                                     "xdg_wm_base", "wl_shm"]),
+    ("colorman", 3, 1, False, False, ["wp_color_manager_v1", "wl_output", "wl_compositor",
+                                      "xdg_wm_base", "wl_shm"]),
+]
+# Plausible DRM fourcc formats (fourcc, bytes_per_pixel, planes) and
+# modifiers (modifier_hi, modifier_lo) for dmabuf params.
+DMABUF_FORMATS = [
+    (0x34325241, 4, 1),  # ARGB8888
+    (0x34325258, 4, 1),  # XRGB8888
+    (0x34324241, 4, 1),  # ABGR8888
+    (0x34324258, 4, 1),  # XBGR8888
+    (0x36314752, 2, 1),  # RGB565
+    (0x30335241, 4, 1),  # ARGB2101010
+    (0x30335258, 4, 1),  # XRGB2101010
+    (0x48344241, 8, 1),  # ABGR16161616F
+    (0x3231564e, 1, 2),  # NV12
+    (0x30313050, 2, 2),  # P010
+]
+DMABUF_MODS = [
+    (0, 0),                      # DRM_FORMAT_MOD_LINEAR
+    (0x00ffffff, 0xffffffff),    # DRM_FORMAT_MOD_INVALID
+]
+DMABUF_SIZES = [(64, 64), (128, 128), (256, 256), (320, 240), (640, 480)]
+# CIE 1931 primaries scaled by 1e6 (sRGB/BT.709, Display P3, BT.2020)
+CM_MASTERING_PRIMARIES = [
+    (640000, 330000, 300000, 600000, 150000, 60000, 312700, 329000),
+    (680000, 320000, 265000, 690000, 150000, 60000, 312700, 329000),
+    (708000, 292000, 170000, 797000, 131000, 46000, 312700, 329000),
+]
+# (min_lum in 0.0001 cd/m^2, max_lum in cd/m^2)
+CM_MASTERING_LUMINANCES = [(50, 1000), (100, 400), (500, 1000), (50, 4000)]
 # what an X selection owner holds: a page, INCR (wlroots reads more than
 # 64 KiB in chunks), a document filling a 64 KiB pipe and more
 XFER_SIZES = [4000, 65535, 70000, 150000, 300000]
@@ -244,20 +281,23 @@ class Win:
 
 
 class ProtoGen:
-    def __init__(self, weight=0, globals=None, input=None, x11=False, xfer=False, kill=False):
+    def __init__(self, weight=0, globals=None, input=None, x11=False, xfer=False,
+                 kill=False, dmabuf=False):
         self.weight = weight
         self.gl = dict(globals or {})
         self._inp = input
         self.x11 = x11
         self.xfer = xfer
         self.kill = kill
+        self.dmabuf = bool(dmabuf)
 
     def has_input(self):
         return bool(self._inp and self._inp("touch_up"))
 
     def kinds(self, nfree=4, nxfree=4):
         out = []
-        for name, w, ncl, inp, x, gls in KINDS + (XFER_KINDS if self.xfer else []):
+        pool = KINDS + (XFER_KINDS if self.xfer else []) + GPU_KINDS
+        for name, w, ncl, inp, x, gls in pool:
             if ncl > nfree or (inp and not self.has_input()) or (x and (not self.x11 or nxfree < x)):
                 continue
             if all(g in self.gl for g in gls):
@@ -1789,3 +1829,194 @@ class ProtoGen:
             s.add("name", off, "o:$ev:%s.%s.0" % (dcd, ev))
             s.req("%s.receive" % off, sq(rng.choice(TEXT_MIMES)), "h:pipe_w")
         s.rt(c, 2)
+
+    # -- GPU renderer flows (dmabuf, syncobj, color management) ---------------
+
+    def _dmabuf(self, s, free, xfree):
+        """zwp_linux_dmabuf_v1: default and surface feedback plus buffer
+        params with plausible DRM fourcc formats, strides and modifiers."""
+        rng = s.rng
+        c = free[0]
+        s.add("connect", c)
+        ver = min(5, self.gl.get("zwp_linux_dmabuf_v1", 4))
+        dmabuf = s.bind(c, "dmabuf", "zwp_linux_dmabuf_v1", ver)
+        w = self._window(s, c, "dw", full=False)
+        fbs = []
+        if ver >= 4:
+            dfb = s.n("dfb")
+            s.req("%s.get_default_feedback" % dmabuf, "new:" + dfb)
+            fbs.append(dfb)
+            if rng.random() < 0.8:
+                sfb = s.n("sfb")
+                s.req("%s.get_surface_feedback" % dmabuf, "new:" + sfb, "o:" + w.surf)
+                fbs.append(sfb)
+            s.rt(c)
+        n_params = rng.randint(1, 2)
+        for i in range(n_params):
+            bp = s.n("bp%d" % i)
+            s.req("%s.create_params" % dmabuf, "new:" + bp)
+            fourcc, bpp, planes = rng.choice(DMABUF_FORMATS)
+            bw, bh = rng.choice(DMABUF_SIZES)
+            mhi, mlo = rng.choice(DMABUF_MODS)
+            stride = bw * bpp
+            p0_size = stride * bh
+            fd_size = p0_size * (2 if planes > 1 else 1)
+            fd_kind = "udmabuf" if (self.dmabuf and rng.random() < 0.6) else "shm"
+            s.req("%s.add" % bp, "h:%s:%d" % (fd_kind, fd_size), "u:0", "u:0",
+                  "u:%d" % stride, "u:%d" % mhi, "u:%d" % mlo)
+            if planes > 1:
+                s.req("%s.add" % bp, "h:%s:%d" % (fd_kind, fd_size), "u:1", "u:%d" % p0_size,
+                      "u:%d" % stride, "u:%d" % mhi, "u:%d" % mlo)
+            flags = rng.choice([0, 0, 0, 1])  # 0 or Y_INVERT
+            immed = (i == n_params - 1 and ver >= 2 and rng.random() < 0.25)
+            if immed:
+                dbuf = s.n("dbuf%d" % i)
+                s.req("%s.create_immed" % bp, "new:" + dbuf,
+                      "i:%d" % bw, "i:%d" % bh, "u:%d" % fourcc, "u:%d" % flags)
+                s.req("%s.attach" % w.surf, "o:" + dbuf, "i:0", "i:0")
+                s.req("%s.commit" % w.surf)
+                s.req("%s.destroy" % bp)
+                s.rt(c)
+            else:
+                s.req("%s.create" % bp, "i:%d" % bw, "i:%d" % bh,
+                      "u:%d" % fourcc, "u:%d" % flags)
+                s.rt(c)
+                s.req("%s.destroy" % bp)
+        for fb in fbs:
+            s.req("%s.destroy" % fb)
+        s.req("%s.destroy" % dmabuf)
+        s.rt(c)
+
+    def _syncobj(self, s, free, xfree):
+        """wp_linux_drm_syncobj_manager_v1: per-surface explicit-sync object
+        lifecycle, buffer-less commits, teardown/reattach, and timeline import
+        with acquire/release points."""
+        rng = s.rng
+        c = free[0]
+        s.add("connect", c)
+        mgr = s.bind(c, "syncmgr", "wp_linux_drm_syncobj_manager_v1", 1)
+        w = self._window(s, c, "sw", full=False)
+        so = s.n("so")
+        s.req("%s.get_surface" % mgr, "new:" + so, "o:" + w.surf)
+        # buffer-less commit with a syncobj surface attached is valid
+        s.req("%s.damage_buffer" % w.surf, "i:0", "i:0", "i:64", "i:64")
+        s.req("%s.commit" % w.surf)
+        s.rt(c)
+        if rng.random() < 0.5:
+            # destroy and re-create syncobj surface on the same wl_surface
+            s.req("%s.destroy" % so)
+            s.rt(c)
+            so = s.n("so2")
+            s.req("%s.get_surface" % mgr, "new:" + so, "o:" + w.surf)
+            s.rt(c)
+        if rng.random() < 0.35:
+            # destroy the surface while syncobj surface is attached (inert path)
+            s.req("%s.destroy" % w.tl)
+            s.req("%s.destroy" % w.xs)
+            s.req("%s.destroy" % w.surf)
+            s.rt(c)
+            s.req("%s.destroy" % so)
+            s.req("%s.destroy" % mgr)
+            s.rt(c)
+            return
+        tl = s.n("tl")
+        s.req("%s.import_timeline" % mgr, "new:" + tl, rng.choice(["h:shm:4096", "h:devnull"]))
+        p_acq = rng.choice([1, 2, 4, 8])
+        p_rel = p_acq + rng.choice([1, 2, 4])
+        s.req("%s.set_acquire_point" % so, "o:" + tl, "u:0", "u:%d" % p_acq)
+        s.req("%s.set_release_point" % so, "o:" + tl, "u:0", "u:%d" % p_rel)
+        b = s.n("sb")
+        s.req("%s.create_buffer" % s.pools[c], "new:" + b, "i:0",
+              "i:%d" % FIRST[0], "i:%d" % FIRST[1], "i:%d" % STRIDE, "u:1")
+        s.req("%s.attach" % w.surf, "o:" + b, "i:0", "i:0")
+        s.req("%s.commit" % w.surf)
+        s.rt(c)
+        s.req("%s.destroy" % tl)
+        s.req("%s.destroy" % so)
+        s.req("%s.destroy" % mgr)
+        s.rt(c)
+
+    def _colorman(self, s, free, xfree):
+        """wp_color_manager_v1: output and surface feedback image descriptions,
+        parametric image description creation with realistic primaries,
+        transfer functions and HDR mastering metadata, and surface commit."""
+        rng = s.rng
+        c = free[0]
+        s.add("connect", c)
+        cm_ver = min(2, self.gl.get("wp_color_manager_v1", 2))
+        cm = s.bind(c, "cm", "wp_color_manager_v1", cm_ver)
+        out = s.bind(c, "out", "wl_output", 4)
+        w = self._window(s, c, "cw", full=False)
+        # output image description + info
+        cmo = s.n("cmo")
+        odesc = s.n("odesc")
+        oinfo = s.n("oinfo")
+        s.req("%s.get_output" % cm, "new:" + cmo, "o:" + out)
+        s.req("%s.get_image_description" % cmo, "new:" + odesc)
+        s.rt(c)
+        s.req("%s.get_information" % odesc, "new:" + oinfo)
+        s.rt(c)
+        # surface + surface feedback preferred image description
+        cms = s.n("cms")
+        cmf = s.n("cmf")
+        pref = s.n("pref")
+        pinfo = s.n("pinfo")
+        s.req("%s.get_surface" % cm, "new:" + cms, "o:" + w.surf)
+        s.req("%s.get_surface_feedback" % cm, "new:" + cmf, "o:" + w.surf)
+        s.req("%s.%s" % (cmf, rng.choice(["get_preferred", "get_preferred_parametric"])),
+              "new:" + pref)
+        s.rt(c)
+        s.req("%s.get_information" % pref, "new:" + pinfo)
+        s.rt(c)
+        # parametric image description(s) attached to the surface
+        tfs = [1, 2, 5, 11] + ([14] if cm_ver >= 2 else [])
+        prims = [1, 6]  # srgb, bt2020
+        descs = []
+        for i in range(rng.randint(1, 2)):
+            cp = s.n("cp%d" % i)
+            desc = s.n("desc%d" % i)
+            s.req("%s.create_parametric_creator" % cm, "new:" + cp)
+            s.req("%s.set_primaries_named" % cp, "u:%d" % rng.choice(prims))
+            s.req("%s.set_tf_named" % cp, "u:%d" % rng.choice(tfs))
+            if rng.random() < 0.5:
+                mp = rng.choice(CM_MASTERING_PRIMARIES)
+                s.req("%s.set_mastering_display_primaries" % cp,
+                      *("i:%d" % v for v in mp))
+            mlum = None
+            if rng.random() < 0.5:
+                mlum = rng.choice(CM_MASTERING_LUMINANCES)
+                s.req("%s.set_mastering_luminance" % cp, "u:%d" % mlum[0], "u:%d" % mlum[1])
+            if rng.random() < 0.5:
+                hi = mlum[1] if mlum else 1000
+                cll = rng.choice([v for v in (200, 400, 1000, 4000) if v <= hi] or [hi])
+                fall = rng.choice([v for v in (80, 100, 200, 400) if v <= cll] or [cll])
+                s.req("%s.set_max_cll" % cp, "u:%d" % cll)
+                s.req("%s.set_max_fall" % cp, "u:%d" % fall)
+            s.req("%s.create" % cp, "new:" + desc)
+            descs.append(desc)
+            s.rt(c)
+            s.req("%s.set_image_description" % cms, "o:" + desc, "u:0")  # perceptual
+            if i == 0:
+                b = s.n("cb0")
+                s.req("%s.create_buffer" % s.pools[c], "new:" + b, "i:0",
+                      "i:%d" % FIRST[0], "i:%d" % FIRST[1], "i:%d" % STRIDE, "u:1")
+                s.req("%s.attach" % w.surf, "o:" + b, "i:0", "i:0")
+                s.req("%s.damage_buffer" % w.surf, "i:0", "i:0",
+                      "i:%d" % FIRST[0], "i:%d" % FIRST[1])
+            s.req("%s.commit" % w.surf)
+            s.rt(c)
+        if rng.random() < 0.5:
+            s.req("%s.unset_image_description" % cms)
+            s.req("%s.commit" % w.surf)
+            s.rt(c)
+        if rng.random() < 0.25:
+            # destroy surface before color-management wrappers (inert path)
+            s.req("%s.destroy" % w.tl)
+            s.req("%s.destroy" % w.xs)
+            s.req("%s.destroy" % w.surf)
+            s.rt(c)
+        for d in descs:
+            s.req("%s.destroy" % d)
+        for obj in (pref, odesc, cmf, cms, cmo, cm):
+            s.req("%s.destroy" % obj)
+        s.rt(c)

@@ -58,8 +58,9 @@ GL = sway_globals()
 MODEL = Model.load(os.path.join(HERE, "testdata_protocols.json"))
 
 
-def verify(lines, free, xfree):
+def verify(lines, free, xfree, gl=None):
     """Problems of one snippet."""
+    gl = GL if gl is None else gl
     probs = []
     defined = set()
     text = "\n".join(l.render() for l in lines)
@@ -73,7 +74,7 @@ def verify(lines, free, xfree):
         if ln.kind in ("connect", "disconnect", "roundtrip", "dispatch", "sendsize", "bind"):
             if f[0] not in free:
                 probs.append("client %s not free" % f[0])
-        if ln.kind == "bind" and f[2].split("@")[0] not in GL:
+        if ln.kind == "bind" and f[2].split("@")[0] not in gl:
             probs.append("global %s" % f[2])
         if ln.kind == "x11":
             for t in f[1:3]:
@@ -145,9 +146,96 @@ def main():
         pb = b.mutate(pb)
     check("weight 0 draws what no generator draws", pa.serialize() == pb.serialize())
     xdnd_and_xsel_checks(g, gx)
+    gpu_proto_checks()
     model_name_checks()
     print("%d passed, %d failed" % (PASS, FAIL))
     return 1 if FAIL else 0
+
+
+def gpu_proto_checks():
+    gpu_gl = dict(GL)
+    gpu_gl.update({
+        "zwp_linux_dmabuf_v1": 5,
+        "wp_linux_drm_syncobj_manager_v1": 1,
+        "wp_color_manager_v1": 2,
+    })
+    gg = ProtoGen(weight=2, globals=gpu_gl, input=None, x11=False, dmabuf=True)
+    gkinds = {k for k, _ in gg.kinds()}
+    check("gpu_kinds_enabled_when_globals_present",
+          {"dmabuf", "syncobj", "colorman"} <= gkinds, sorted(gkinds))
+    valid_fourccs = {f for f, _, _ in protogen.DMABUF_FORMATS}
+    valid_mods = set(protogen.DMABUF_MODS)
+    for kind in ("dmabuf", "syncobj", "colorman"):
+        bad = []
+        sizes = []
+        saw_udmabuf = False
+        for seed in range(150):
+            lines = gg.snippet(random.Random(seed), kind, "p0_", ["c1", "c2"], [])
+            sizes.append(len(lines))
+            p = verify(lines, ["c1", "c2"], [], gl=gpu_gl)
+            if p:
+                bad.append((seed, p[:3]))
+            for ln in lines:
+                if ln.kind != "req":
+                    continue
+                if ln.fields[0].endswith(".add") and len(ln.fields) == 7:
+                    if ln.fields[1].startswith("h:udmabuf:"):
+                        saw_udmabuf = True
+                    mod = (int(ln.fields[5][2:]), int(ln.fields[6][2:]))
+                    if mod not in valid_mods:
+                        bad.append((seed, "bad modifier %r" % (mod,)))
+                elif ln.fields[0].endswith((".create", ".create_immed")) and kind == "dmabuf":
+                    fmt = int(ln.fields[-2][2:])
+                    if fmt not in valid_fourccs:
+                        bad.append((seed, "bad fourcc 0x%x" % fmt))
+                elif ln.fields[0].endswith(".set_primaries_named"):
+                    if int(ln.fields[1][2:]) not in (1, 6):
+                        bad.append((seed, "bad primaries %s" % ln.fields[1]))
+                elif ln.fields[0].endswith(".set_tf_named"):
+                    if int(ln.fields[1][2:]) not in (1, 2, 5, 11, 14):
+                        bad.append((seed, "bad tf %s" % ln.fields[1]))
+        check("gpu %s: 150 flows valid (%d-%d ops)" % (kind, min(sizes), max(sizes)),
+              not bad, bad[:2])
+        if kind == "dmabuf":
+            check("gpu dmabuf emits udmabuf when enabled", saw_udmabuf)
+
+    import mutate as mut_mod
+    a = lambda n, t, i=None: {"name": n, "type": t, "interface": i}
+    dm = Model({"interfaces": {
+        "zwp_linux_buffer_params_v1": {"version": 5, "events": [], "requests": [
+            {"name": "add", "since": 1, "args": [
+                a("fd", "fd"), a("plane_idx", "uint"), a("offset", "uint"),
+                a("stride", "uint"), a("modifier_hi", "uint"), a("modifier_lo", "uint")]},
+            {"name": "create", "since": 1, "args": [
+                a("width", "int"), a("height", "int"), a("format", "uint"), a("flags", "uint")]}]},
+        "wp_linux_drm_syncobj_surface_v1": {"version": 1, "events": [], "requests": [
+            {"name": "set_acquire_point", "since": 1, "args": [
+                a("timeline", "object", "wp_linux_drm_syncobj_timeline_v1"),
+                a("point_hi", "uint"), a("point_lo", "uint")]}]},
+        "wp_linux_drm_syncobj_timeline_v1": {"version": 1, "events": [], "requests": []},
+        "wp_image_description_creator_params_v1": {"version": 2, "events": [], "requests": [
+            {"name": "set_mastering_luminance", "since": 1, "args": [
+                a("min_lum", "uint"), a("max_lum", "uint")]}]},
+    }, "globals": {"zwp_linux_dmabuf_v1": 5}})
+    m = Mutator(dm, rng=random.Random(3))
+    prog = Program.parse("# wlfz v1\nconnect c0\n")
+    st = analyze(prog, dm)
+    host_bp = type("O", (), {"name": "bp", "client": "c0", "iface": "zwp_linux_buffer_params_v1",
+                             "version": 5})()
+    add_req = dm.iface("zwp_linux_buffer_params_v1").req_by_name["add"]
+    cr_req = dm.iface("zwp_linux_buffer_params_v1").req_by_name["create"]
+    mods_ok = all(
+        int(l.fields[5][2:]) in (0, 0x00ffffff)
+        and int(l.fields[6][2:]) in (0, 0xffffffff)
+        and int(l.fields[2][2:]) < 4
+        for l in (m._build_request_line(host_bp, add_req, st, prog) for _ in range(30))
+    )
+    fmts_ok = all(
+        int(l.fields[3][2:]) in set(mut_mod.DRM_FORMATS)
+        and int(l.fields[1][2:]) in set(mut_mod.DMABUF_DIMS)
+        for l in (m._build_request_line(host_bp, cr_req, st, prog) for _ in range(30))
+    )
+    check("mutator_dmabuf_realistic_args", mods_ok and fmts_ok, (mods_ok, fmts_ok))
 
 
 def xdnd_and_xsel_checks(g, gx):

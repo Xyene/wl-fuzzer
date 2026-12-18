@@ -197,7 +197,7 @@ def make_txn():
                   timeout_ms=spec.txn_timeout or 200, wait_budget=max_wait_ms())
 
 
-def make_proto(model):
+def make_proto(model, dmabuf=False):
     """Multi-step protocol flow source for the mutator (--proto-weight), or
     None (weight 0)."""
     w = int(os.environ.get("WLFZ_PROTO_WEIGHT", "0"))
@@ -206,7 +206,7 @@ def make_proto(model):
     t = targets.load(current_spec().target)
     return ProtoGen(weight=w, globals=model.globals, input=getattr(t, "proto_input", None),
                     x11=x11_enabled(), xfer=os.environ.get("WLFZ_X11_XFER") == "1",
-                    kill=os.environ.get("WLFZ_X11_KILL") == "1")
+                    kill=os.environ.get("WLFZ_X11_KILL") == "1", dmabuf=dmabuf)
 
 
 def state_hooks(mock, force=False):
@@ -265,17 +265,40 @@ class _Deadline(Exception):
     """Raised to abort minimization when its time budget is exhausted."""
 
 
+def apply_renderer_globals(model, spec):
+    """Merge target RENDERER_GLOBALS for `spec.renderer` (capped to the
+    protocol table) into `model.globals` so GPU runs bind and generate
+    GPU-only protocols without making pixman runs emit skip:no_global."""
+    if not spec or not spec.renderer:
+        return
+    rg = getattr(spec.module(), "RENDERER_GLOBALS", None)
+    if not isinstance(rg, dict):
+        return
+    extra = rg.get(spec.renderer)
+    if not extra:
+        return
+    model.globals = dict(model.globals)
+    for name, ver in extra.items():
+        it = model.iface(name)
+        if it is not None:
+            model.globals[name] = max(model.globals.get(name, 0), min(int(ver), it.version))
+
+
 def load_model(mock=False):
     global MODEL_SOURCE
     if os.path.exists(PROTOCOLS) and not mock:
         MODEL_SOURCE = PROTOCOLS
-        return Model.load(PROTOCOLS)
+        m = Model.load(PROTOCOLS)
+        apply_renderer_globals(m, current_spec())
+        return m
     if not mock and not os.path.exists(PROTOCOLS):
         # real run must not silently use the tiny test fixture
         raise RuntimeError("%s missing (make -C client); pass --mock for self-test"
                            % PROTOCOLS)
     MODEL_SOURCE = os.path.join(HERE, "testdata_protocols.json")
-    return Model.load(MODEL_SOURCE)
+    m = Model.load(MODEL_SOURCE)
+    apply_renderer_globals(m, current_spec())
+    return m
 
 
 def sig_hash_of(stack_sig, summary=None, uaf_key=None):
@@ -1387,7 +1410,7 @@ class Worker:
                   and os.access("/dev/udmabuf", os.R_OK | os.W_OK))
         return Mutator(self.model, make_ctl(), corpus=[], rng=self.rng, x11=make_x11(),
                        upload=make_upload(self.model),
-                       txn=make_txn(), proto=make_proto(self.model),
+                       txn=make_txn(), proto=make_proto(self.model, dmabuf=dmabuf),
                        max_wait_ms=max_wait_ms(), dmabuf=dmabuf)
 
     def _apply_spec(self):
