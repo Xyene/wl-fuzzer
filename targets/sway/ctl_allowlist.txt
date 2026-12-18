@@ -6,9 +6,11 @@
 # bytes or the words exec exit include swaybg swaybar status_command
 # swaynag for_window xkb_file (see ctl_policy.c). Never allowed by policy:
 # exec, exec_always, exit, include, swaybg_command, swaybar_command,
-# swaynag_command, for_window. bind* only bind allowlisted commands to
-# fixed keys. `reload` re-reads the instance's own config file (with its
-# variant), as Mod+Shift+c does.
+# swaynag_command, for_window. bind* lines end with " <CMD>" and compose
+# with any plain allowlisted command (excluding nested bind*/unbind*,
+# reload, output power/dpms/disable/enable/toggle/unplug, create_output,
+# synth, input and bar). `reload` re-reads the instance's own config file
+# (with its variant), as Mod+Shift+c does.
 # Hardware values are limited to what real devices report:
 # output modes and refresh rates from the lists below (up to 7680x4320,
 # 540 Hz), scales 0.5-4 in steps of 0.25, and synth values in the ranges
@@ -137,15 +139,18 @@ input (\*|type:(keyboard|pointer|touchpad|touch|tablet_tool|tablet_pad|switch)) 
 bar (mode (dock|hide|invisible|overlay|toggle)|hidden_state (hide|show|toggle))( (bar-0|wlfz-top))?
 # mode: the modes of the "modes" config profile
 mode (resize|nav|default|"(resize|nav|default)")
-# runtime bindings: fixed keys, only allowlisted commands
-bindsym( --(release|locked|no-repeat|to-code|inhibited|no-warn)){0,2} (Mod4\+Control\+k|Mod4\+Shift\+F2|Mod1\+F3|Mod4\+Mod1\+a|Mod4\+y|Mod4\+Control\+period) (nop wlfz_rt[0-2]|focus (left|parent)|floating toggle|layout (tabbed|toggle split)|kill|workspace back_and_forth|mode default)
-bindcode( --(release|locked|no-repeat|inhibited|no-warn)){0,2} (Mod4\+Control\+45|Mod4\+Shift\+47|Mod1\+69|118|Mod4\+29) (nop wlfz_rt[0-2]|focus (left|parent)|floating toggle|layout (tabbed|toggle split)|kill|workspace back_and_forth|mode default)
-unbindsym( --to-code| --release)? (Mod4\+Control\+k|Mod4\+Shift\+F2|Mod1\+F3|Mod4\+Mod1\+a|Mod4\+y|Mod4\+Control\+period)
-unbindcode (Mod4\+Control\+45|Mod4\+Shift\+47|Mod1\+69|118|Mod4\+29)
-bindswitch( --(locked|reload|no-warn)){0,2} (lid|tablet):(on|off|toggle) nop wlfz_rt[0-2]
-unbindswitch( --(locked|reload))? (lid|tablet):(on|off|toggle)
-bindgesture( --(exact|no-warn)){0,2} (swipe:[3-5]:(up|down|left|right)|pinch:[2-4]:(inward|outward|clockwise|counterclockwise)|hold:[2-4]) (nop wlfz_rt[0-2]|focus (left|parent)|floating toggle|layout (tabbed|toggle split)|workspace back_and_forth)
-unbindgesture( --exact)? (swipe:[3-5]:(up|down|left|right)|pinch:[2-4]:(inward|outward|clockwise|counterclockwise)|hold:[2-4])
+# runtime bindings: narrow flags/keys/buttons/codes/switches/gestures;
+# <CMD> composes with any plain allowlisted command (excluding nested bind*,
+# reload, output power/dpms/disable/enable/toggle/unplug, create_output,
+# synth, input and bar; see ctl_policy.c).
+bindsym( --(whole-window|border|exclude-titlebar|release|locked|inhibited|no-repeat|to-code|no-warn|input-device=(\*|0:0:wlfz_synth_((kbd|ptr|touch)_[01]|(tablet|pad|lid|tabletmode)_0)|[0-9]{1,5}:[0-9]{1,5}:wlfz_uinput_(mouse|touchpad|touch|kbd)_w[0-9]{1,3}))){0,5} ((Mod4|Mod1|Shift|Control|Group[1-4])\+){0,3}(a|f|h|j|k|l|q|r|x|y|0|1|2|3|Return|space|Escape|Tab|Left|Right|Up|Down|F1|F2|F3|F4|period|minus|Print|Caps_Lock|XF86AudioMute|XF86AudioRaiseVolume|XF86AudioLowerVolume|button[1-9]|BTN_(LEFT|RIGHT|MIDDLE|SIDE|EXTRA|FORWARD|BACK|TASK)) <CMD>
+unbindsym( --(whole-window|border|exclude-titlebar|release|locked|inhibited|no-repeat|to-code|no-warn|input-device=(\*|0:0:wlfz_synth_((kbd|ptr|touch)_[01]|(tablet|pad|lid|tabletmode)_0)|[0-9]{1,5}:[0-9]{1,5}:wlfz_uinput_(mouse|touchpad|touch|kbd)_w[0-9]{1,3}))){0,5} ((Mod4|Mod1|Shift|Control|Group[1-4])\+){0,3}(a|f|h|j|k|l|q|r|x|y|0|1|2|3|Return|space|Escape|Tab|Left|Right|Up|Down|F1|F2|F3|F4|period|minus|Print|Caps_Lock|XF86AudioMute|XF86AudioRaiseVolume|XF86AudioLowerVolume|button[1-9]|BTN_(LEFT|RIGHT|MIDDLE|SIDE|EXTRA|FORWARD|BACK|TASK))
+bindcode( --(whole-window|border|exclude-titlebar|release|locked|inhibited|no-repeat|no-warn|input-device=(\*|0:0:wlfz_synth_((kbd|ptr|touch)_[01]|(tablet|pad|lid|tabletmode)_0)|[0-9]{1,5}:[0-9]{1,5}:wlfz_uinput_(mouse|touchpad|touch|kbd)_w[0-9]{1,3}))){0,5} ((Mod4|Mod1|Shift|Control|Group[1-4])\+){0,3}([1-9][0-9]?|1[0-9]{2}|2[0-4][0-9]|25[0-5]|27[2-9]) <CMD>
+unbindcode( --(whole-window|border|exclude-titlebar|release|locked|inhibited|no-repeat|no-warn|input-device=(\*|0:0:wlfz_synth_((kbd|ptr|touch)_[01]|(tablet|pad|lid|tabletmode)_0)|[0-9]{1,5}:[0-9]{1,5}:wlfz_uinput_(mouse|touchpad|touch|kbd)_w[0-9]{1,3}))){0,5} ((Mod4|Mod1|Shift|Control|Group[1-4])\+){0,3}([1-9][0-9]?|1[0-9]{2}|2[0-4][0-9]|25[0-5]|27[2-9])
+bindswitch( --(locked|reload|no-warn)){0,3} (lid|tablet):(on|off|toggle) <CMD>
+unbindswitch( --(locked|reload|no-warn)){0,3} (lid|tablet):(on|off|toggle)
+bindgesture( --(exact|no-warn|input-device=(\*|0:0:wlfz_synth_((kbd|ptr|touch)_[01]|(tablet|pad|lid|tabletmode)_0)|[0-9]{1,5}:[0-9]{1,5}:wlfz_uinput_(mouse|touchpad|touch|kbd)_w[0-9]{1,3}))){0,3} (swipe(:[3-5])?:(up|down|left|right)(\+(up|down|left|right))?|pinch(:[2-5])?:(inward|outward|clockwise|counterclockwise)(\+(up|down|left|right|clockwise|counterclockwise))?|hold(:[1-5])?) <CMD>
+unbindgesture( --(exact|no-warn|input-device=(\*|0:0:wlfz_synth_((kbd|ptr|touch)_[01]|(tablet|pad|lid|tabletmode)_0)|[0-9]{1,5}:[0-9]{1,5}:wlfz_uinput_(mouse|touchpad|touch|kbd)_w[0-9]{1,3}))){0,3} (swipe(:[3-5])?:(up|down|left|right)(\+(up|down|left|right))?|pinch(:[2-5])?:(inward|outward|clockwise|counterclockwise)(\+(up|down|left|right|clockwise|counterclockwise))?|hold(:[1-5])?)
 # output: solid colour backgrounds (swaybg_command is "-": nothing runs),
 # colour profile and HDR settings, the subpixel and position forms
 output (\*|HEADLESS-[0-9]{1,2}) (bg|background) #[0-9a-f]{6} solid_color
