@@ -3518,6 +3518,7 @@ def _write_cmin_virgin(out_dir, map_name, fp, install_fp, new_virgin_bytes):
 
 
 def cmd_cmin(args):
+    import array
     t0 = time.time()
     workers = max(1, min(args.workers, HARD_MAX_WORKERS))
     global BACKEND_KIND
@@ -3544,7 +3545,7 @@ def cmd_cmin(args):
             sys.exit(2)
 
     if mix_slots:
-        feats = {}                  # idx -> list of namespaced feature ints
+        feats = {}                  # idx -> array('I') of namespaced features
         per_build = {}
         skipped = {}
         done = 0
@@ -3557,7 +3558,7 @@ def cmd_cmin(args):
                 skipped["%s:%s" % (slot.name, k)] = v
             shift = si << 26
             for idx, arr in bf.items():
-                feats.setdefault(idx, []).extend(shift | f for f in arr)
+                feats.setdefault(idx, array.array("I")).extend(shift | f for f in arr)
             bedges = MAP_SIZE - vb.count(0xff)
             entry = {"build": slot.build, "usable": len(bf), "edges": bedges, "skipped": bskip}
             if write_virgin_dir:
