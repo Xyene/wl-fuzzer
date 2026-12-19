@@ -240,6 +240,99 @@ try:
     check("report_has_builds_table", "## Builds" in md and "`giga`" in md and "`master`" in md, md[:600])
     check("report_tags_cross_build", "`only:master`" in md and "`both`" in md and "`master:asan-input`" in md, md)
 
+    # 5. Merge + Report with <slot>-ndebug maps (never mix across builds!)
+    fake_builds = os.path.join(tmp, "fake_sway_builds")
+    for bname in ("mock-giga", "mock-giga-ndebug", "mock-master", "mock-master-ndebug"):
+        bdir = os.path.join(fake_builds, "inst-" + bname, "opt", "sway", "bin")
+        os.makedirs(bdir, exist_ok=True)
+        open(os.path.join(bdir, "sway"), "w").close()
+    env_nd = dict(os.environ, WLFZ_SWAY_BUILDS=fake_builds)
+
+    # Give camp_a a giga-ndebug virgin map (distinct fp & edge indices from giga)
+    nd_fp = "mock:mock-giga-ndebug:%d" % MAP_SIZE
+    with open(os.path.join(ca, "out", "virgin-giga-ndebug.bin"), "wb") as f:
+        f.write(make_virgin({300: 0b00000101, 400: 0b00000001}))
+    json.dump({"name": "giga-ndebug", "fingerprint": nd_fp, "map_size": MAP_SIZE,
+               "edges": 2, "ts": 1.0},
+              open(os.path.join(ca, "out", "virgin-giga-ndebug.json"), "w"))
+
+    # Offline merge with --build-mix ports BOTH giga and giga-ndebug cleanly without mixing!
+    dst_nd_off = os.path.join(tmp, "merged_nd_off")
+    r_nd_off = subprocess.run([
+        sys.executable, os.path.join(HERE, "fuzz.py"), "merge",
+        "--mock", "--target", "sway",
+        "--src", ca, "--src", cb,
+        "--build-mix", "giga=mock-giga,master=mock-master",
+        "--out", dst_nd_off,
+    ], capture_output=True, text=True, env=env_nd)
+    check("merge_ndebug_offline_ok", r_nd_off.returncode == 0, r_nd_off.stderr[-500:])
+    rep_nd_off = json.loads(r_nd_off.stdout)
+    check("merge_ndebug_ported_separately",
+          "giga-ndebug" in rep_nd_off["after"]["edges"]
+          and rep_nd_off["after"]["edges"]["giga-ndebug"]["ported_from"] == ["camp_a"]
+          and rep_nd_off["after"]["edges"]["giga-ndebug"]["edges"] == 2
+          and rep_nd_off["after"]["edges"]["giga"]["edges"] == 2,
+          rep_nd_off["after"]["edges"])
+    vg_m = open(os.path.join(dst_nd_off, "out", "virgin-giga.bin"), "rb").read()
+    vgnd_m = open(os.path.join(dst_nd_off, "out", "virgin-giga-ndebug.bin"), "rb").read()
+    check("merge_ndebug_never_mixed_maps",
+          vg_m[10] == (0xff ^ 0b11) and vg_m[300] == 0xff
+          and vgnd_m[300] == (0xff ^ 0b101) and vgnd_m[10] == 0xff)
+
+    # Merge with --replay-edges auto-replays camp_b onto giga-ndebug because camp_a had it
+    dst_nd_rep = os.path.join(tmp, "merged_nd_rep")
+    r_nd_rep = subprocess.run([
+        sys.executable, os.path.join(HERE, "fuzz.py"), "merge",
+        "--mock", "--target", "sway", "--workers", "2",
+        "--src", ca, "--src", cb,
+        "--build-mix", "giga=mock-giga,master=mock-master",
+        "--replay-edges", "--out", dst_nd_rep,
+    ], capture_output=True, text=True, env=env_nd)
+    check("merge_ndebug_replay_ok", r_nd_rep.returncode == 0, r_nd_rep.stderr[-500:])
+    rep_nd_r = json.loads(r_nd_rep.stdout)
+    eg_nd_r = rep_nd_r["after"]["edges"]["giga-ndebug"]
+    check("merge_ndebug_replay_kept_ported_and_added",
+          eg_nd_r["ported_edges"] == 2 and eg_nd_r["edges"] > 2
+          and eg_nd_r["replayed_inputs"] == 1, eg_nd_r)
+
+    # Report renders Coverage maps section + NDEBUG corpus rate row
+    json.dump({
+        "elapsed_s": 900, "execs": 4000, "execs_per_s": 4.44, "execs_per_s_per_worker": 1.11,
+        "workers": 4, "ndebug_workers": 1, "edges": 91000, "corpus": 150,
+        "crashes": 2, "hangs": 1, "state": 1, "ubsan_sites": 2,
+        "ndebug_corpus_kept": 12, "ndebug_corpus_capped": 3,
+        "ndebug_corpus_rate": {
+            "ndebug_per_hr": 48.0, "ndebug_per_worker_hr": 48.0,
+            "normal_per_hr": 120.0, "normal_per_worker_hr": 40.0,
+            "cap_ratio": 1.5,
+        },
+        "edges_by_build": {"giga": 46000, "giga-ndebug": 45000},
+        "map_details": {
+            "giga": {"slot": "giga", "build": "asan-input", "role": "normal",
+                     "workers": 3, "edges": 46000, "virgin_loaded": True, "fingerprint": "aaa111"},
+            "giga-ndebug": {"slot": "giga", "build": "asan-input-ndebug", "role": "ndebug",
+                            "workers": 1, "edges": 45000, "virgin_loaded": False, "fingerprint": "bbb222"},
+        },
+        "by_build": {
+            "giga": {"build": "asan-input", "workers": 4, "execs": 4000, "execs_per_s_per_worker": 1.11,
+                     "edges": 46000, "maps": {"giga": 46000, "giga-ndebug": 45000},
+                     "reboots": 5, "reboot_s": 10.0,
+                     "known_crash_reboots": 0, "known_crash_reboot_s": 0.0, "known_crash_time_pct": 0.0},
+        },
+    }, open(os.path.join(dst_nd_off, "out", "stats.json"), "w"))
+    md_nd_path = os.path.join(tmp, "REPORT_ND.md")
+    r_rep_nd = subprocess.run([
+        sys.executable, os.path.join(HERE, "fuzz.py"), "report",
+        "--out", os.path.join(dst_nd_off, "out"), "--md", md_nd_path, "--title", "ndebug test",
+    ], capture_output=True, text=True)
+    check("report_ndebug_ok", r_rep_nd.returncode == 0, r_rep_nd.stderr)
+    md_nd = open(md_nd_path).read()
+    check("report_has_coverage_maps_section",
+          "## Coverage maps" in md_nd and "`giga-ndebug`" in md_nd
+          and "`asan-input-ndebug`" in md_nd and "| ndebug |" in md_nd, md_nd)
+    check("report_has_ndebug_corpus_rate",
+          "| NDEBUG corpus |" in md_nd and "12 kept, 3 capped" in md_nd, md_nd)
+
 finally:
     shutil.rmtree(tmp, ignore_errors=True)
 

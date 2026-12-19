@@ -55,6 +55,76 @@ def _bucket_rows(out_dir, sub):
     return sorted(rows, reverse=True)
 
 
+def _disk_virgin_maps(out_dir):
+    """Read virgin-*.json / virgin.json metadata present in `out_dir`."""
+    maps = {}
+    if not os.path.isdir(out_dir):
+        return maps
+    for fn in sorted(os.listdir(out_dir)):
+        if fn == "virgin.json" or (fn.startswith("virgin-") and fn.endswith(".json")):
+            meta = _load(os.path.join(out_dir, fn))
+            if isinstance(meta, dict):
+                name = meta.get("name") or ("default" if fn == "virgin.json" else fn[len("virgin-"):-5])
+                maps[name] = meta
+    return maps
+
+
+def _collect_map_rows(out_dir, st):
+    """Combine map_details, edges_by_build, by_build[*].maps, and on-disk
+    virgin*.json into ordered rows for the Coverage maps section."""
+    disk = _disk_virgin_maps(out_dir)
+    details = st.get("map_details") if isinstance(st.get("map_details"), dict) else {}
+    ebb = st.get("edges_by_build") if isinstance(st.get("edges_by_build"), dict) else {}
+    vlb = st.get("virgin_loaded_by_build") if isinstance(st.get("virgin_loaded_by_build"), dict) else {}
+    by_b = st.get("by_build") if isinstance(st.get("by_build"), dict) else {}
+
+    slot_for = {}
+    for sname, info in by_b.items():
+        if isinstance(info, dict) and isinstance(info.get("maps"), dict):
+            for mname in info["maps"]:
+                slot_for[mname] = sname
+
+    names = []
+    for src in (details, ebb, disk):
+        for k in src:
+            if k not in names:
+                names.append(k)
+    if not names:
+        return []
+    # Single default map with no build-mix details adds nothing beyond the header row
+    if names == ["default"] and not details and not ebb:
+        return []
+
+    rows = []
+    for name in names:
+        d = details.get(name) if isinstance(details.get(name), dict) else {}
+        dm = disk.get(name) if isinstance(disk.get(name), dict) else {}
+        role = d.get("role")
+        if not role:
+            if name.endswith("-ndebug"):
+                role = "ndebug"
+            elif name.endswith("-xwl"):
+                role = "x11"
+            else:
+                role = "normal"
+        slot = d.get("slot") or slot_for.get(name) or (
+            name[:-len("-ndebug")] if name.endswith("-ndebug") else
+            name[:-len("-xwl")] if name.endswith("-xwl") else name)
+        build = d.get("build") or ""
+        workers = d.get("workers")
+        edges = d.get("edges")
+        if edges is None:
+            edges = ebb.get(name)
+        if edges is None:
+            edges = dm.get("edges", 0)
+        resumed = d.get("virgin_loaded")
+        if resumed is None and name in vlb:
+            resumed = bool(vlb[name])
+        fp = d.get("fingerprint") or dm.get("fingerprint") or ""
+        rows.append((name, slot, build, role, workers, int(edges or 0), resumed, fp))
+    return rows
+
+
 def render_report(out_dir, title="wl-fuzzer report", limit=200):
     st = _load(os.path.join(out_dir, "stats.json"), {}) or {}
     el = int(st.get("elapsed_s") or 0)
@@ -72,6 +142,17 @@ def render_report(out_dir, title="wl-fuzzer report", limit=200):
         "| Crashes / hangs / state / UBSan | %s / %s / %s / %s |" % (
             st.get("crashes"), st.get("hangs"), st.get("state"), st.get("ubsan_sites")),
     ]
+    nd_rate = st.get("ndebug_corpus_rate")
+    if isinstance(nd_rate, dict):
+        lines.append(
+            "| NDEBUG corpus | %s kept, %s capped (%.1f/hr, %.1f/w/hr vs normal %.1f/hr, %.1f/w/hr; cap %sx) |" % (
+                st.get("ndebug_corpus_kept", 0), st.get("ndebug_corpus_capped", 0),
+                float(nd_rate.get("ndebug_per_hr") or 0),
+                float(nd_rate.get("ndebug_per_worker_hr") or 0),
+                float(nd_rate.get("normal_per_hr") or 0),
+                float(nd_rate.get("normal_per_worker_hr") or 0),
+                nd_rate.get("cap_ratio", 0),
+            ))
     if "cross_replays" in st:
         lines.append("| Cross-build replays | %s (same: %s, diff: %s) |" % (
             st.get("cross_replays", 0), st.get("cross_repro_same", 0), st.get("cross_repro_diff", 0)))
@@ -91,6 +172,22 @@ def render_report(out_dir, title="wl-fuzzer report", limit=200):
                 info.get("edges", 0), info.get("reboots", 0), float(info.get("reboot_s") or 0),
                 info.get("known_crash_reboots", 0), float(info.get("known_crash_reboot_s") or 0),
                 float(info.get("known_crash_time_pct") or 0)))
+        lines.append("")
+
+    map_rows = _collect_map_rows(out_dir, st)
+    if map_rows:
+        lines += [
+            "## Coverage maps", "",
+            "| map | slot | build | role | workers | edges | resumed | fingerprint |",
+            "|---|---|---|---|---:|---:|---|---|",
+        ]
+        for mname, slot, build, role, workers, edges, resumed, fp in map_rows:
+            wcell = str(workers) if workers is not None else "-"
+            rcell = "-" if resumed is None else ("yes" if resumed else "no")
+            bcell = ("`%s`" % build) if build else "-"
+            fcell = ("`%s`" % fp[:16]) if fp else "-"
+            lines.append("| `%s` | `%s` | %s | %s | %s | %d | %s | %s |" % (
+                mname, slot, bcell, role, wcell, edges, rcell, fcell))
         lines.append("")
 
     for sub in ("crashes", "hangs", "state"):

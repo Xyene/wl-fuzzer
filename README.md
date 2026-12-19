@@ -183,10 +183,19 @@ build, compiled with `NDEBUG` as distributions ship it (sway:
 `BUILD-ndebug`, see
 [targets/sway/README.md](targets/sway/README.md#release-builds-ndebug)).
 They are the K workers before the `--config-variant-workers` ones, after
-the X11 ones, and never worker 0. Their binaries differ from the build's,
-so their edges would mean nothing in the shared coverage map: they run
+the X11 ones, and never worker 0. In single-build mode (without
+`--build-mix`), their binaries differ from the main build's, so they run
 without coverage (and without `--state-feedback`), take parents from the
-corpus and never add to it.
+corpus and never add to it. With `--build-mix`, each slot's NDEBUG build
+gets its own `<slot>-ndebug` virgin map (`virgin-<slot>-ndebug.bin` and
+`.json`), runs with coverage, and adds confirmed-novel programs
+(`*_ndcov.wlfz`) back to the shared corpus (state feedback stays off on
+NDEBUG workers). To keep NDEBUG-only novelty from flooding the shared
+corpus, the engine tracks rolling 1-hour corpus additions for NDEBUG vs
+normal workers (`ndebug_corpus_rate` in `stats.json`) and caps NDEBUG
+per-worker additions at `--ndebug-max-rate-ratio` (default `1.5`, with a
+small hourly floor per NDEBUG worker; `0` disables the cap); capped
+cases still update the NDEBUG virgin map so they are not re-confirmed.
 Their findings record that build, `hits_by_build.json` (and
 `hits_by_build` in each `repro.json`) counts every bucket's hits per
 build and kind, and `stats.json` has `execs_by_build`. The kind matters
@@ -278,12 +287,16 @@ across builds. Every finding records `build_name`, `build_label`,
 `cross_build_status` (`both`, `only:<build>`, `partial`) from replaying
 the finding once on each other build in the mix; `stats.json` adds
 `by_build` (per-build throughput, edges, and known-crash reboot overhead).
-`fuzz.py cmin` accepts `--build-mix` and `--write-virgin DIR` to preserve
-coverage across all builds while updating virgin maps. `fuzz.py merge`
-combines multiple campaign directories (corpora, `states.bin`, matching
-virgin maps, findings, hit counters, and `known-extra/`, with optional
-`--replay-edges` / `--cmin` for unmatched builds), and `fuzz.py report`
-renders a build-tagged Markdown summary from an `out/` directory.
+`fuzz.py cmin` accepts `--build-mix`, `--ndebug` (auto-enabled when
+`--write-virgin DIR` already contains `virgin-<slot>-ndebug.json`), and
+`--write-virgin DIR` to preserve coverage across all builds (including
+`<slot>-ndebug`) while updating virgin maps. `fuzz.py merge` combines
+multiple campaign directories (corpora, `states.bin`, matching virgin
+maps including `<slot>-ndebug` and separate `<slot>-xwl`, findings, hit
+counters, and `known-extra/`, with optional `--replay-edges` / `--cmin`
+/ `--ndebug` for unmatched builds), and `fuzz.py report` renders a
+build-tagged Markdown summary with a `Coverage maps` table and NDEBUG
+corpus rate stats from an `out/` directory.
 
 Hangs land in `out/run1/hangs/<bucket>/`. When the compositor stops
 answering, the harness samples its stack with gdb before killing it

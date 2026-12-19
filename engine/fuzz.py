@@ -19,6 +19,7 @@ import ctypes
 import fcntl
 import hashlib
 import json
+import math
 import multiprocessing as mp
 import os
 import random
@@ -77,6 +78,9 @@ CORPUS_SCAN_S = 5.0        # corpus dir rescans (other workers' finds), at most 
 RECENT_SHARE = 0.3         # parents picked from the newest corpus programs ...
 RECENT_MIN = 64            # ... the newest max(RECENT_MIN, 1/RECENT_DIV) of them
 RECENT_DIV = 10
+NDEBUG_CAP_WINDOW_S = 3600       # rolling window for ndebug vs normal corpus rate
+NDEBUG_CAP_DEFAULT_RATIO = 1.5   # max ndebug per-worker corpus rate vs normal (0: off)
+NDEBUG_CAP_FLOOR_PER_WORKER = 4  # hourly floor per ndebug worker so warm runs don't starve
 
 
 # =========================================================================
@@ -527,9 +531,15 @@ def bucket_lock(d):
 class Shared:
     """Objects shared across worker processes."""
 
-    def __init__(self, workers, n_maps=1, map_names=None):
+    def __init__(self, workers, n_maps=1, map_names=None, n_normal_cov=0,
+                 n_ndebug_cov=0, ndebug_max_rate_ratio=NDEBUG_CAP_DEFAULT_RATIO,
+                 ndebug_cap_floor=NDEBUG_CAP_FLOOR_PER_WORKER):
         self.n_maps = max(1, int(n_maps))
         self.map_names = list(map_names) if map_names else [None] * self.n_maps
+        self.n_normal_cov = int(n_normal_cov)
+        self.n_ndebug_cov = int(n_ndebug_cov)
+        self.ndebug_max_rate_ratio = float(ndebug_max_rate_ratio)
+        self.ndebug_cap_floor = int(ndebug_cap_floor)
         self.virgins = [mp.Array("B", b"\xff" * MAP_SIZE, lock=False)
                         for _ in range(self.n_maps)]
         self.vlocks = [mp.Lock() for _ in range(self.n_maps)]
@@ -560,6 +570,89 @@ class Shared:
         self.clock = mp.Lock()
         self.stop = mp.Event()
         self.corpus_lock = mp.Lock()
+        # Rolling 60-minute (1-minute bucket) corpus-addition counters for
+        # normal vs coverage-guided ndebug workers, guarded by corpus_lock.
+        self._norm_min = mp.Array("q", [-1] * 60, lock=False)
+        self._norm_cnt = mp.Array("I", 60, lock=False)
+        self._nd_min = mp.Array("q", [-1] * 60, lock=False)
+        self._nd_cnt = mp.Array("I", 60, lock=False)
+
+    @staticmethod
+    def _window_count(arr_min, arr_cnt, now_min):
+        lo = now_min - 59
+        total = 0
+        for i in range(60):
+            m = arr_min[i]
+            if lo <= m <= now_min:
+                total += arr_cnt[i]
+        return total
+
+    @staticmethod
+    def _window_bump(arr_min, arr_cnt, now_min):
+        s = now_min % 60
+        if arr_min[s] != now_min:
+            arr_min[s] = now_min
+            arr_cnt[s] = 1
+        else:
+            arr_cnt[s] += 1
+
+    def record_corpus_add(self, is_ndebug=False, now=None):
+        """Record one non-seed corpus addition in the rolling 1-hour window."""
+        now_min = int((time.time() if now is None else float(now)) // 60)
+        with self.corpus_lock:
+            if is_ndebug:
+                self._window_bump(self._nd_min, self._nd_cnt, now_min)
+            else:
+                self._window_bump(self._norm_min, self._norm_cnt, now_min)
+
+    def try_claim_ndebug_corpus_slot(self, now=None):
+        """Atomically check whether ndebug workers are within their proportional
+        hourly corpus-addition budget and claim one slot if so. Returns False
+        when ndebug additions are out of proportion to normal workers' rate."""
+        now_min = int((time.time() if now is None else float(now)) // 60)
+        with self.corpus_lock:
+            if self.ndebug_max_rate_ratio <= 0 or self.n_ndebug_cov <= 0:
+                self._window_bump(self._nd_min, self._nd_cnt, now_min)
+                return True
+            nd_cnt = self._window_count(self._nd_min, self._nd_cnt, now_min)
+            norm_cnt = self._window_count(self._norm_min, self._norm_cnt, now_min)
+            floor = max(1, self.ndebug_cap_floor * self.n_ndebug_cov)
+            if self.n_normal_cov > 0:
+                prop_cap = int(math.ceil(
+                    self.ndebug_max_rate_ratio * norm_cnt * (self.n_ndebug_cov / self.n_normal_cov)
+                ))
+            else:
+                prop_cap = floor
+            allowed = max(floor, prop_cap)
+            if nd_cnt >= allowed:
+                return False
+            self._window_bump(self._nd_min, self._nd_cnt, now_min)
+            return True
+
+    def corpus_rate_stats(self, now=None):
+        """Rolling 1-hour corpus-addition counts and per-hour rates for normal
+        vs ndebug coverage workers."""
+        t = time.time() if now is None else float(now)
+        now_min = int(t // 60)
+        with self.corpus_lock:
+            norm_cnt = self._window_count(self._norm_min, self._norm_cnt, now_min)
+            nd_cnt = self._window_count(self._nd_min, self._nd_cnt, now_min)
+        start = self.counters.get("start", t)
+        window_s = min(float(NDEBUG_CAP_WINDOW_S), max(1.0, t - start))
+        scale = 3600.0 / window_s
+        norm_hr = norm_cnt * scale
+        nd_hr = nd_cnt * scale
+        return {
+            "window_s": round(window_s, 1),
+            "normal_added_1h": norm_cnt,
+            "ndebug_added_1h": nd_cnt,
+            "normal_per_hr": round(norm_hr, 2),
+            "ndebug_per_hr": round(nd_hr, 2),
+            "normal_per_worker_hr": round(norm_hr / self.n_normal_cov, 2) if self.n_normal_cov else 0.0,
+            "ndebug_per_worker_hr": round(nd_hr / self.n_ndebug_cov, 2) if self.n_ndebug_cov else 0.0,
+            "cap_ratio": self.ndebug_max_rate_ratio,
+            "cap_floor_1h": max(1, self.ndebug_cap_floor * self.n_ndebug_cov) if self.n_ndebug_cov else 0,
+        }
 
     def virgin_novel(self, bucketed, map_id=0):
         v = self.virgins[map_id]
@@ -622,6 +715,9 @@ def build_fingerprint(spec, mock=False):
     """Content fingerprint for the instrumented compositor build + coverage map
     size, used to key a persisted virgin map across engine restarts."""
     if mock or spec.build == "mock":
+        b = spec.build or "mock"
+        if b.endswith(("-ndebug", "-ndebug-xwl", "-xwl")):
+            return "mock:%s:%d" % (b, MAP_SIZE)
         return "mock:%d" % MAP_SIZE
     h = hashlib.sha256()
     h.update(("map:%d\0" % MAP_SIZE).encode())
@@ -738,7 +834,7 @@ class Worker:
                  x11_spec=None, ndebug_spec=None, primers=None, skip_prime=False,
                  state_feedback=True, lsan=False, txn_timeout=None, max_wait_ms=None,
                  nogesture=False, build_name=None, worker_spec=None, map_id=0,
-                 write_seed_copies=True, cross_builds=None):
+                 write_seed_copies=True, cross_builds=None, ndebug_cov=False):
         self.wid = wid
         self.nogesture = bool(nogesture)   # --nogesture-workers: no gesture bindings
         self.build_name = build_name       # --build-mix slot name (e.g. "giga", "master")
@@ -746,6 +842,7 @@ class Worker:
         self.map_id = 0 if map_id is None else int(map_id)
         self.write_seed_copies = bool(write_seed_copies)
         self.cross_builds = cross_builds   # --build-mix slot dicts for cross-build replay
+        self.ndebug_cov = bool(ndebug_cov) # --build-mix: own virgin map + corpus saving
         # (wid, has X11) of the workers that prime the corpus from the
         # seeds, which they split; None: worker 0 primes them all
         self.primers = primers
@@ -815,6 +912,7 @@ class Worker:
         self.map_id = getattr(self, "map_id", 0)
         self.write_seed_copies = getattr(self, "write_seed_copies", True)
         self.cross_builds = getattr(self, "cross_builds", None)
+        self.ndebug_cov = getattr(self, "ndebug_cov", False)
         self._pending_ubsan_cross = []
         self.rq = ReqStats()
         self._rq_path = os.path.join(self.work, "reqstats.json")
@@ -1122,8 +1220,8 @@ class Worker:
         """Save prog to the corpus; `found`: on this instance, whose
         variant and client-death op indices its headers then name (else,
         a seed: as it is)."""
-        if getattr(self, "ndebug_spec", None) is not None:
-            return None    # an NDEBUG worker only reads the corpus
+        if getattr(self, "ndebug_spec", None) is not None and not getattr(self, "ndebug_cov", False):
+            return None    # single-build NDEBUG worker only reads the corpus
         # monotonic per-worker counter avoids an O(n) listdir on every save
         self._save_seq = getattr(self, "_save_seq", 0) + 1
         os.makedirs(self.corpus_dir, exist_ok=True)
@@ -1441,13 +1539,16 @@ class Worker:
             set_spec(self.x11_spec)
             self.build = self.x11_spec.build
         if self.ndebug_spec is not None:
-            # this process only: the NDEBUG build, a consumer of the corpus.
-            # Its binaries differ from the main build's, so their edges
-            # would be noise in the shared coverage map: no coverage, no
-            # state feedback, nothing saved to the corpus (save_corpus).
+            # this process only: the NDEBUG build. In single-build mode
+            # (ndebug_cov=False) its edges would pollute the shared map, so
+            # coverage is off and save_corpus refuses. Under --build-mix
+            # (ndebug_cov=True) it has its own <slot>-ndebug virgin map and
+            # may add rate-capped programs to the shared corpus; state
+            # feedback stays off so ndebug focuses on edge coverage.
             set_spec(self.ndebug_spec)
             self.build = self.ndebug_spec.build
-            self.coverage = False
+            if not getattr(self, "ndebug_cov", False):
+                self.coverage = False
             self.state_mode = "off"
             self.state_fn = self.state_env = self.replay_env = None
         if self.txn_timeout is not None:
@@ -1704,10 +1805,22 @@ class Worker:
         if st1 or st2:
             self.commit_states(set(st1) | st2)
         if repro_new:
-            self.save_corpus(prog, "cov")
-            self.bump(confirm_kept=1)
+            if getattr(self, "ndebug_spec", None) is not None and getattr(self, "ndebug_cov", False):
+                if (not hasattr(self.sh, "try_claim_ndebug_corpus_slot")
+                        or self.sh.try_claim_ndebug_corpus_slot()):
+                    self.save_corpus(prog, "ndcov")
+                    self.bump(confirm_kept=1, ndebug_corpus_kept=1)
+                else:
+                    self.bump(ndebug_corpus_capped=1)
+            else:
+                self.save_corpus(prog, "cov")
+                if hasattr(self.sh, "record_corpus_add"):
+                    self.sh.record_corpus_add(is_ndebug=False)
+                self.bump(confirm_kept=1, normal_corpus_kept=1)
         elif srepro and self.state_mode == "keep" and self.state_room():
             self.save_corpus(prog, "state")
+            if hasattr(self.sh, "record_corpus_add"):
+                self.sh.record_corpus_add(is_ndebug=False)
             self.bump(state_kept=1)
         elif snew1 and not srepro and self.state_mode == "keep":
             self.bump(state_flaky=1)
@@ -2595,6 +2708,9 @@ def cmd_run(args):
         if args.max_wait_ms is not None and args.max_wait_ms < 0:
             sys.stderr.write("[engine] --max-wait-ms must be >= 0\n")
             sys.exit(2)
+        if args.ndebug_max_rate_ratio < 0:
+            sys.stderr.write("[engine] --ndebug-max-rate-ratio must be >= 0\n")
+            sys.exit(2)
         try:
             mix_plans, map_specs = buildmix.plan_workers(
                 mix_slots, workers,
@@ -2616,8 +2732,13 @@ def cmd_run(args):
         except ValueError as e:
             sys.stderr.write("[engine] --build-mix: %s\n" % e)
             sys.exit(2)
+        n_normal_cov = sum(1 for p in mix_plans if p["coverage"] and not p["is_ndebug"])
+        n_ndebug_cov = sum(1 for p in mix_plans if p["coverage"] and p["is_ndebug"])
         shared = Shared(workers, n_maps=max(1, len(map_specs)),
-                        map_names=[m["name"] for m in map_specs] or [None])
+                        map_names=[m["name"] for m in map_specs] or [None],
+                        n_normal_cov=n_normal_cov,
+                        n_ndebug_cov=n_ndebug_cov,
+                        ndebug_max_rate_ratio=args.ndebug_max_rate_ratio)
         load_states_bin(out, shared)
         for ms in map_specs:
             loaded = (not getattr(args, "reprime", False) and ms["fp"] is not None
@@ -2630,13 +2751,18 @@ def cmd_run(args):
                                  % (ms["name"], shared.edges_seen(ms["id"]), ms["fp"]))
         for slot in mix_slots:
             sw = [p for p in mix_plans if p["build_name"] == slot.name]
+            smaps = [m["name"] for m in map_specs if m.get("slot") == slot.name]
             sys.stderr.write("[engine] build-mix %s (%s): %d workers (x11=%d, ndebug=%d, "
-                             "variants=%d, share=%.2f)\n" % (
+                             "variants=%d, share=%.2f, maps=%s)\n" % (
                                  slot.name, slot.build, len(sw),
                                  sum(1 for p in sw if p["is_x11"]),
                                  sum(1 for p in sw if p["is_ndebug"]),
                                  sum(1 for p in sw if p["is_variant"]),
-                                 slot.weight))
+                                 slot.weight, ",".join(smaps) or "none"))
+        if n_ndebug_cov:
+            sys.stderr.write("[engine] build-mix ndebug coverage enabled (%d worker(s), "
+                             "corpus cap ratio=%.2fx)\n"
+                             % (n_ndebug_cov, args.ndebug_max_rate_ratio))
         args._build_mix_slots = mix_slots
         args._build_mix_plans = mix_plans
         args._map_specs = map_specs
@@ -2751,9 +2877,14 @@ def cmd_run(args):
         seed_writer_mid = None
         if not any_loaded:
             for ms in map_specs:
-                if not ms.get("virgin_loaded"):
+                if not ms.get("virgin_loaded") and not ms.get("is_ndebug"):
                     seed_writer_mid = ms["id"]
                     break
+            if seed_writer_mid is None:
+                for ms in map_specs:
+                    if not ms.get("virgin_loaded"):
+                        seed_writer_mid = ms["id"]
+                        break
         cross_dicts = [s.to_cross_dict() for s in mix_slots] if len(mix_slots) > 1 else None
         for pl in mix_plans:
             wid = pl["wid"]
@@ -2786,7 +2917,8 @@ def cmd_run(args):
                        worker_spec=pl["spec"],
                        map_id=pl["map_id"] or 0,
                        write_seed_copies=w_write_seeds,
-                       cross_builds=cross_dicts)
+                       cross_builds=cross_dicts,
+                       ndebug_cov=bool(pl["is_ndebug"] and pl["coverage"]))
             p = mp.Process(target=w.run, name="w%d-%s" % (wid, pl["build_name"]))
             p.start()
             procs.append(p)
@@ -2998,6 +3130,23 @@ def write_stats(path, shared, workers, args, final=False):
         data["virgin_loaded_by_build"] = {
             m["name"]: bool(m.get("virgin_loaded")) for m in map_specs if m.get("name")
         }
+        data["map_details"] = {
+            m["name"]: {
+                "slot": m.get("slot"),
+                "build": m["spec"].build if m.get("spec") else None,
+                "role": m.get("role", "normal"),
+                "workers": len(m.get("wids") or ()),
+                "edges": shared.edges_seen(m["id"]),
+                "virgin_loaded": bool(m.get("virgin_loaded")),
+                "fingerprint": m.get("fp"),
+            }
+            for m in map_specs if m.get("name")
+        }
+        if getattr(shared, "n_ndebug_cov", 0) > 0:
+            data["normal_corpus_kept"] = c.get("normal_corpus_kept", 0)
+            data["ndebug_corpus_kept"] = c.get("ndebug_corpus_kept", 0)
+            data["ndebug_corpus_capped"] = c.get("ndebug_corpus_capped", 0)
+            data["ndebug_corpus_rate"] = shared.corpus_rate_stats()
         by_b = {}
         for s in mix_slots:
             sw = [p for p in mix_plans if p["build_name"] == s.name]
@@ -3568,6 +3717,9 @@ def cmd_cmin(args):
     write_virgin_dir = getattr(args, "write_virgin", None)
 
     mix_slots = None
+    if getattr(args, "ndebug", False) and not getattr(args, "build_mix", None):
+        sys.stderr.write("[cmin] --ndebug requires --build-mix\n")
+        sys.exit(2)
     if getattr(args, "build_mix", None):
         try:
             mix_slots = buildmix.parse_build_mix(
@@ -3577,28 +3729,52 @@ def cmd_cmin(args):
             sys.exit(2)
 
     if mix_slots:
+        include_nd_slots = set()
+        include_xwl_slots = set()
+        for slot in mix_slots:
+            if getattr(args, "ndebug", False):
+                include_nd_slots.add(slot.name)
+            elif write_virgin_dir:
+                _, mp_nd = buildmix.virgin_paths(write_virgin_dir, slot.name + "-ndebug")
+                if os.path.exists(mp_nd):
+                    include_nd_slots.add(slot.name)
+            if write_virgin_dir and slot.x11_spec is not None and not slot.x11_same_install:
+                _, mp_x = buildmix.virgin_paths(write_virgin_dir, slot.name + "-xwl")
+                if os.path.exists(mp_x):
+                    include_xwl_slots.add(slot.name)
+        all_targets = buildmix.expand_targets(
+            mix_slots, include_ndebug=True, include_x11=True,
+            fingerprint_fn=build_fingerprint, mock=args.mock)
+        eval_targets = [
+            t for t in all_targets
+            if t["role"] == "normal"
+            or (t["role"] == "ndebug" and t["slot"] in include_nd_slots)
+            or (t["role"] == "x11" and t["slot"] in include_xwl_slots)
+        ]
         feats = {}                  # idx -> array('I') of namespaced features
         per_build = {}
         skipped = {}
         done = 0
-        for si, slot in enumerate(mix_slots):
+        for bi, tb in enumerate(eval_targets):
             bf, vb, bskip, bdone = _cmin_eval_build(
-                inputs, slot.build, slot.spec, workers, args.mock,
-                ubsan_halt, args.restart_n, edges_only=args.edges_only, label=slot.name)
+                inputs, tb["build"], tb["spec"], workers, args.mock,
+                ubsan_halt, args.restart_n, edges_only=args.edges_only, label=tb["name"])
             done += bdone
             for k, v in bskip.items():
-                skipped["%s:%s" % (slot.name, k)] = v
-            shift = si << 26
+                skipped["%s:%s" % (tb["name"], k)] = v
+            shift = bi << 24
             for idx, arr in bf.items():
                 feats.setdefault(idx, array.array("I")).extend(shift | f for f in arr)
             bedges = MAP_SIZE - vb.count(0xff)
-            entry = {"build": slot.build, "usable": len(bf), "edges": bedges, "skipped": bskip}
+            entry = {
+                "build": tb["build"], "slot": tb["slot"], "role": tb["role"],
+                "usable": len(bf), "edges": bedges, "skipped": bskip,
+            }
             if write_virgin_dir:
-                fp = build_fingerprint(slot.spec, mock=args.mock)
-                ifp = buildmix.install_fp_for(slot.spec, mock=args.mock)
-                vedges = _write_cmin_virgin(write_virgin_dir, slot.name, fp, ifp, vb)
+                vedges = _write_cmin_virgin(
+                    write_virgin_dir, tb["name"], tb["fp"], tb["install_fp"], vb)
                 entry["virgin_edges"] = vedges
-            per_build[slot.name] = entry
+            per_build[tb["name"]] = entry
     else:
         feats, vb, skipped, done = _cmin_eval_build(
             inputs, args.build, current_spec(), workers, args.mock,
@@ -3664,6 +3840,9 @@ def cmd_cmin(args):
 
 def cmd_merge(args):
     global BACKEND_KIND
+    if getattr(args, "ndebug", False) and not args.build_mix:
+        sys.stderr.write("[merge] --ndebug requires --build-mix\n")
+        sys.exit(2)
     target_builds = []
     if args.build_mix:
         try:
@@ -3673,14 +3852,14 @@ def cmd_merge(args):
         except ValueError as e:
             sys.stderr.write("[merge] --build-mix: %s\n" % e)
             sys.exit(2)
-        for s in slots:
-            target_builds.append({
-                "name": s.name,
-                "build": s.build,
-                "spec": s.spec,
-                "fp": build_fingerprint(s.spec, mock=args.mock),
-                "install_fp": buildmix.install_fp_for(s.spec, mock=args.mock),
-            })
+        target_builds = buildmix.expand_targets(
+            slots, include_ndebug=True, include_x11=True,
+            fingerprint_fn=build_fingerprint, mock=args.mock,
+            optional_companions=True)
+        if getattr(args, "ndebug", False):
+            for tb in target_builds:
+                if tb.get("role") == "ndebug":
+                    tb["optional"] = False
     elif args.build or args.root or args.compositor or args.mock:
         sp = current_spec()
         target_builds.append({
@@ -3792,9 +3971,18 @@ def main():
                    help="N workers fuzz the target's NDEBUG build (sway: BUILD-ndebug, "
                         "built with -Db_ndebug=true as distributions ship it): the N "
                         "before the --config-variant-workers ones, after the "
-                        "--x11-workers ones, never worker 0. They mutate the corpus "
-                        "without coverage and never add to it; findings record that "
-                        "build, hits_by_build.json counts each bucket's hits per build")
+                        "--x11-workers ones, never worker 0. In single-build mode they "
+                        "run without coverage and never add to the corpus; with "
+                        "--build-mix each slot's NDEBUG build gets its own <slot>-ndebug "
+                        "virgin map and may add rate-capped programs to the shared "
+                        "corpus; findings record that build, hits_by_build.json counts "
+                        "each bucket's hits per build")
+    r.add_argument("--ndebug-max-rate-ratio", dest="ndebug_max_rate_ratio", type=float,
+                   default=NDEBUG_CAP_DEFAULT_RATIO, metavar="R",
+                   help="with --build-mix and --ndebug-workers, cap NDEBUG workers' "
+                        "rolling-hour per-worker corpus additions at R times normal "
+                        "workers' per-worker rate (with a small hourly floor per NDEBUG "
+                        "worker; 0: uncapped; default %.1f)" % NDEBUG_CAP_DEFAULT_RATIO)
     r.add_argument("--x11-weight", dest="x11_weight", type=int, default=6,
                    help="mutator weight of x11 ops when the target runs an X server "
                         "(sway: an -xwl build or WLFZ_SWAY_XWAYLAND=1); 0: never")
@@ -3920,6 +4108,10 @@ def main():
                    metavar="NAME=PATH[:BUILD],...",
                    help="evaluate inputs across all builds in the mix and keep a set "
                         "preserving edge coverage on every build")
+    c.add_argument("--ndebug", dest="ndebug", action="store_true",
+                   help="with --build-mix: also evaluate each slot's NDEBUG build "
+                        "(<slot>-ndebug) and write its virgin map (auto-enabled when "
+                        "--write-virgin already contains virgin-<slot>-ndebug.json)")
     c.add_argument("--write-virgin", dest="write_virgin", default=None, metavar="DIR",
                    help="also write/merge observed coverage into virgin*.bin+json under DIR")
     c.add_argument("--json", default=None, help="also write the summary here")
@@ -3936,6 +4128,10 @@ def main():
     mg.add_argument("--build-mix", dest="build_mix", action="append", default=None,
                     metavar="NAME=PATH[:BUILD],...",
                     help="target builds whose per-build virgin maps should be populated")
+    mg.add_argument("--ndebug", dest="ndebug", action="store_true",
+                    help="with --build-mix and --replay-edges/--cmin: also replay/cmin "
+                         "each slot's NDEBUG build (<slot>-ndebug) even when no source "
+                         "already has an NDEBUG virgin map")
     mg.add_argument("--known-dir", dest="known_dir", action="append", default=[], metavar="DIR",
                     help="extra known bucket dir to copy into <out>/known-extra/")
     mg.add_argument("--replay-edges", dest="replay_edges", action="store_true",

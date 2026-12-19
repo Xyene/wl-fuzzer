@@ -512,9 +512,14 @@ def merge_campaigns(src_dirs, dst_dir, target_builds=None, extra_known_dirs=(),
                                           "sources": []})
                 g["vint"] &= int.from_bytes(raw, "little")
                 g["sources"].append(src["name"])
+        used_map_names = set()
         for fp, g in by_fp.items():
             vbytes = g["vint"].to_bytes(MAP_SIZE, "little")
             mname = None if len(by_fp) == 1 else g["name"]
+            if mname is not None:
+                if mname in used_map_names:
+                    mname = "%s_%s" % (mname, buildmix.safe_map_name(fp)[:8])
+                used_map_names.add(mname)
             vp, mp = buildmix.virgin_paths(dst_out, mname)
             with open(vp, "wb") as f:
                 f.write(vbytes)
@@ -535,14 +540,18 @@ def merge_campaigns(src_dirs, dst_dir, target_builds=None, extra_known_dirs=(),
             tspec = tb["spec"]
             tfp = tb.get("fp") or (fingerprint_fn(tspec, mock=mock) if fingerprint_fn else None)
             tifp = tb.get("install_fp") or buildmix.install_fp_for(tspec, mock=mock)
+            is_opt = bool(tb.get("optional"))
             vint = int.from_bytes(b"\xff" * MAP_SIZE, "little")
             ported_from = []
             ported_details = {}
             unmatched_sources = []
+            named_in_sources = False
 
             for src in sources:
                 matched_any = False
                 for bp, mp, meta in src_virgins[src["name"]]:
+                    if tname and meta.get("name") == tname:
+                        named_in_sources = True
                     ok, reason = _virgin_matches_target(meta, src["root"], tfp, tifp)
                     if ok:
                         raw = open(bp, "rb").read()
@@ -553,6 +562,12 @@ def merge_campaigns(src_dirs, dst_dir, target_builds=None, extra_known_dirs=(),
                             ported_details[src["name"]] = reason
                 if not matched_any:
                     unmatched_sources.append(src["name"])
+
+            # Optional companion builds (e.g. <slot>-ndebug, separate <slot>-xwl)
+            # are ported whenever present in sources, and replayed/cmin'd only if
+            # sources already have maps for them (or caller explicitly opted in).
+            if is_opt and not ported_from and not named_in_sources:
+                continue
 
             v_ported = vint.to_bytes(MAP_SIZE, "little")
             ported_edges, ported_bits = _virgin_stats(v_ported)
@@ -585,7 +600,7 @@ def merge_campaigns(src_dirs, dst_dir, target_builds=None, extra_known_dirs=(),
                     replayed_count = len(eval_inputs)
                     replay_skipped = bskip
                     if run_cmin:
-                        shift = ti << 26
+                        shift = ti << 24
                         for local_i, arr in bf.items():
                             orig_i = to_eval_idx[local_i]
                             cmin_feats.setdefault(orig_i, []).extend(shift | f for f in arr)
@@ -607,7 +622,7 @@ def merge_campaigns(src_dirs, dst_dir, target_builds=None, extra_known_dirs=(),
                 if tifp:
                     m["install_fingerprint"] = tifp
                 atomic_json(mp, m, indent=2)
-            edges_after[tname or tb["build"]] = {
+            entry = {
                 "build": tb["build"],
                 "fingerprint": tfp,
                 "ported_from": ported_from,
@@ -623,6 +638,9 @@ def merge_campaigns(src_dirs, dst_dir, target_builds=None, extra_known_dirs=(),
                 "virgin_written": bool(has_any_edges and tfp),
                 "needs_prime": not bool(has_any_edges and tfp),
             }
+            if tb.get("role"):
+                entry["role"] = tb["role"]
+            edges_after[tname or tb["build"]] = entry
 
         # If --cmin was requested, replace seeds-cmin with the minimized set
         if run_cmin and cmin_feats:

@@ -185,8 +185,9 @@ def x11_build(build, builds_dir=None, require_same=True):
 def ndebug_build(build, builds_dir=None):
     """The build compiled with NDEBUG, for the engine's --ndebug-workers:
     BUILD-ndebug (BUILD-ndebug-xwl for an -xwl build), or None unless it
-    is installed. Its coverage map does not match BUILD's, so the engine
-    runs it without coverage."""
+    is installed. Its coverage layout differs from BUILD's, so it runs
+    without coverage in single-build mode and uses its own <slot>-ndebug
+    virgin map under --build-mix."""
     if build.endswith("-ndebug") or build.endswith("-ndebug-xwl"):
         return None
     nd = build[:-4] + "-ndebug-xwl" if build.endswith("-xwl") else build + "-ndebug"

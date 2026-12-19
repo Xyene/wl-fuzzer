@@ -377,7 +377,7 @@ def plan_workers(slots, workers, x11_workers=None, ndebug_workers=None,
     plans = [None] * workers
     map_by_name = {}
     map_specs = []
-    cov_wids_by_slot = [[] for _ in range(n_slots)]
+    sf_wids_by_slot = [[] for _ in range(n_slots)]
 
     for si, slot in enumerate(slots):
         wids = slot_wids[si]
@@ -396,20 +396,23 @@ def plan_workers(slots, workers, x11_workers=None, ndebug_workers=None,
 
             if is_ndebug:
                 w_spec = slot.ndebug_spec
-                w_cov = False
-                map_id = None
-                map_name = None
+                w_cov = not no_cov
+                map_name = slot.name + "-ndebug"
+                role = "ndebug"
             elif is_x11:
                 w_spec = slot.x11_spec
                 w_cov = not no_cov
                 map_name = slot.name if slot.x11_same_install else (slot.name + "-xwl")
+                role = "normal" if slot.x11_same_install else "x11"
             else:
                 w_spec = slot.spec
                 w_cov = not no_cov
                 map_name = slot.name
+                role = "normal"
 
             if w_cov:
-                cov_wids_by_slot[si].append(wid)
+                if not is_ndebug:
+                    sf_wids_by_slot[si].append(wid)
                 if map_name not in map_by_name:
                     fp = fingerprint_fn(w_spec, mock=mock) if fingerprint_fn else None
                     m_id = len(map_specs)
@@ -417,6 +420,8 @@ def plan_workers(slots, workers, x11_workers=None, ndebug_workers=None,
                         "id": m_id,
                         "name": map_name,
                         "slot": slot.name,
+                        "role": role,
+                        "is_ndebug": bool(is_ndebug),
                         "spec": w_spec,
                         "fp": fp,
                         "install_fp": install_fp_for(w_spec, mock=mock),
@@ -430,6 +435,7 @@ def plan_workers(slots, workers, x11_workers=None, ndebug_workers=None,
                 ms["wids"].append(wid)
             else:
                 map_id = None
+                map_name = None
 
             plans[wid] = {
                 "wid": wid,
@@ -449,20 +455,21 @@ def plan_workers(slots, workers, x11_workers=None, ndebug_workers=None,
                 "lsan": False,
             }
 
-    # State-feedback workers: spread proportionally across slots' coverage workers
+    # State-feedback workers: spread proportionally across slots' non-ndebug
+    # coverage workers (ndebug workers focus on edge coverage only)
     if state_feedback != "off":
         if state_feedback_workers is None:
             for p in plans:
                 if not p["is_ndebug"]:
                     p["state_feedback"] = True
         elif state_feedback_workers > 0:
-            sf_caps = [len(cov_wids_by_slot[i]) for i in range(n_slots)]
+            sf_caps = [len(sf_wids_by_slot[i]) for i in range(n_slots)]
             sf_total = min(state_feedback_workers, sum(sf_caps))
             if sf_total > 0:
-                sf_counts = allocate_counts(sf_total, [len(cov_wids_by_slot[i]) for i in range(n_slots)],
+                sf_counts = allocate_counts(sf_total, [len(sf_wids_by_slot[i]) for i in range(n_slots)],
                                             caps=sf_caps)
                 for si, cnt in enumerate(sf_counts):
-                    for wid in cov_wids_by_slot[si][:cnt]:
+                    for wid in sf_wids_by_slot[si][:cnt]:
                         plans[wid]["state_feedback"] = True
 
     # LSan worker: last non-ndebug worker of the primary slot (or any slot with one)
@@ -479,3 +486,37 @@ def plan_workers(slots, workers, x11_workers=None, ndebug_workers=None,
         ms["primers"] = non_var if non_var else [(wid, plans[wid]["is_x11"]) for wid in ms["wids"]]
 
     return plans, map_specs
+
+
+def expand_targets(slots, include_ndebug=False, include_x11=False,
+                   fingerprint_fn=None, mock=False, optional_companions=False):
+    """Expand BuildSlot list into per-binary target map descriptors for cmin
+    and merge. Companion maps (<slot>-xwl when separate install, <slot>-ndebug)
+    are added only when installed and not already named explicitly in slots."""
+    out = []
+    seen = set()
+
+    def _add(name, slot_name, role, spec, optional=False):
+        if name in seen:
+            return
+        seen.add(name)
+        out.append({
+            "name": name,
+            "slot": slot_name,
+            "role": role,
+            "build": spec.build,
+            "spec": spec,
+            "fp": fingerprint_fn(spec, mock=mock) if fingerprint_fn else None,
+            "install_fp": install_fp_for(spec, mock=mock),
+            "optional": bool(optional),
+        })
+
+    for s in slots:
+        _add(s.name, s.name, "normal", s.spec, optional=False)
+        if include_x11 and s.x11_spec is not None and not s.x11_same_install:
+            _add(s.name + "-xwl", s.name, "x11", s.x11_spec,
+                 optional=optional_companions)
+        if include_ndebug and s.ndebug_spec is not None:
+            _add(s.name + "-ndebug", s.name, "ndebug", s.ndebug_spec,
+                 optional=optional_companions)
+    return out

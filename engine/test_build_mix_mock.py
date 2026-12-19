@@ -85,7 +85,10 @@ m_plans = [p for p in plans if p["build_name"] == "master"]
 check("plan_worker_split_2_1", len(g_plans) == 11 and len(m_plans) == 5, (len(g_plans), len(m_plans)))
 check("plan_x11_split", sum(p["is_x11"] for p in g_plans) == 3 and sum(p["is_x11"] for p in m_plans) == 1)
 check("plan_ndebug_split", sum(p["is_ndebug"] for p in plans) == 3
-      and all(not p["coverage"] and p["map_id"] is None for p in plans if p["is_ndebug"]))
+      and all(p["coverage"] and p["map_name"] == p["build_name"] + "-ndebug"
+              and p["map_id"] is not None for p in plans if p["is_ndebug"]),
+      [(p["wid"], p["build_name"], p["coverage"], p["map_name"], p["map_id"])
+       for p in plans if p["is_ndebug"]])
 check("plan_variant_split", sum(p["is_variant"] for p in g_plans) == 3
       and sum(p["is_variant"] for p in m_plans) == 1)
 check("plan_first_worker_never_ndebug", not g_plans[0]["is_ndebug"] and not m_plans[0]["is_ndebug"])
@@ -95,14 +98,57 @@ check("plan_fast_txn_count", sum(p["txn_timeout"] == 40 for p in plans) == 8)
 check("plan_state_fb_count", sum(p["state_feedback"] for p in plans) == 5
       and all(not p["state_feedback"] for p in plans if p["is_ndebug"]))
 check("plan_lsan_one", sum(p["lsan"] for p in plans) == 1)
-# giga + giga-xwl share one map (same install); master + master-xwl get separate maps!
-check("plan_separate_xwl_map", [m["name"] for m in maps] == ["giga", "master-xwl", "master"],
+# giga + giga-xwl share one map (same install); master-xwl, giga-ndebug, and
+# master-ndebug each get their own map!
+check("plan_separate_xwl_and_ndebug_maps",
+      [m["name"] for m in maps] == ["giga", "giga-ndebug", "master-xwl", "master", "master-ndebug"],
       [m["name"] for m in maps])
+check("plan_map_roles",
+      {m["name"]: m["role"] for m in maps} == {
+          "giga": "normal", "giga-ndebug": "ndebug",
+          "master-xwl": "x11", "master": "normal", "master-ndebug": "ndebug",
+      }, maps)
+check("plan_ndebug_primers_own_map",
+      all(m["primers"] == [(w, False) for w in m["wids"]] for m in maps if m["is_ndebug"]), maps)
 check("plan_giga_xwl_shares_giga_map",
       all(p["map_name"] == "giga" for p in g_plans if not p["is_ndebug"]))
 check("plan_master_xwl_has_own_map",
       all(p["map_name"] == "master-xwl" for p in m_plans if p["is_x11"])
       and all(p["map_name"] == "master" for p in m_plans if not p["is_x11"] and not p["is_ndebug"]))
+check("plan_no_cov_disables_ndebug_cov",
+      all(not p["coverage"] and p["map_id"] is None and p["map_name"] is None
+          for p in buildmix.plan_workers(
+              [s_giga, s_master], workers=8, ndebug_workers=2, no_cov=True, mock=True)[0]))
+
+# expand_targets helper
+exp_all = buildmix.expand_targets([s_giga, s_master], include_ndebug=True, include_x11=True,
+                                  fingerprint_fn=lambda sp, mock=False: "fp:" + str(sp.build))
+check("expand_targets_names",
+      [t["name"] for t in exp_all] == ["giga", "giga-ndebug", "master", "master-xwl", "master-ndebug"],
+      [t["name"] for t in exp_all])
+
+# Rolling-hour corpus-addition rate cap unit tests
+sh_cap = fuzz.Shared(3, n_maps=2, map_names=["giga", "giga-ndebug"],
+                     n_normal_cov=2, n_ndebug_cov=1,
+                     ndebug_max_rate_ratio=1.5, ndebug_cap_floor=4)
+t0 = 1_700_000_000.0
+# With 0 normal additions, ndebug gets its floor (4) then caps
+floor_ok = [sh_cap.try_claim_ndebug_corpus_slot(now=t0) for _ in range(6)]
+check("ndebug_cap_floor", floor_ok == [True, True, True, True, False, False], floor_ok)
+# Adding 10 normal programs raises ndebug budget to ceil(1.5 * 10 * 1/2) = 8 -> 4 more slots
+for _ in range(10):
+    sh_cap.record_corpus_add(is_ndebug=False, now=t0)
+more_ok = [sh_cap.try_claim_ndebug_corpus_slot(now=t0) for _ in range(6)]
+check("ndebug_cap_scales_proportionally", more_ok == [True, True, True, True, False, False], more_ok)
+# 61 minutes later the rolling window expires and floor resets
+after_hr = [sh_cap.try_claim_ndebug_corpus_slot(now=t0 + 3660.0) for _ in range(5)]
+check("ndebug_cap_window_expires", after_hr == [True, True, True, True, False], after_hr)
+# ratio=0 disables the cap
+sh_uncap = fuzz.Shared(3, n_maps=2, map_names=["giga", "giga-ndebug"],
+                       n_normal_cov=2, n_ndebug_cov=1,
+                       ndebug_max_rate_ratio=0.0, ndebug_cap_floor=4)
+check("ndebug_cap_disabled_at_zero",
+      all(sh_uncap.try_claim_ndebug_corpus_slot(now=t0) for _ in range(20)))
 
 # Invalid CLI specs rejected
 for bad in ("noequals", "=foo", "bad/name=mock", "a=mock,a=mock"):
@@ -331,6 +377,161 @@ try:
     check("cmin_virgins_distinct", vg_bytes != vm_bytes
           and (fuzz.MAP_SIZE - vg_bytes.count(0xff)) > 0
           and (fuzz.MAP_SIZE - vm_bytes.count(0xff)) > 0)
+
+    # -----------------------------------------------------------------------
+    # 5. Coverage-guided --ndebug-workers under --build-mix:
+    #    own <slot>-ndebug virgin map, corpus additions + rate cap, cross-build
+    #    replay, resume, and cmin --ndebug + auto-detect
+    # -----------------------------------------------------------------------
+    fake_builds = os.path.join(tmp, "fake_sway_builds")
+    for bname in ("mock-giga", "mock-giga-ndebug", "mock-master", "mock-master-ndebug"):
+        bdir = os.path.join(fake_builds, "inst-" + bname, "opt", "sway", "bin")
+        os.makedirs(bdir, exist_ok=True)
+        open(os.path.join(bdir, "sway"), "w").close()
+    env_nd = dict(os.environ, WLFZ_SWAY_BUILDS=fake_builds)
+
+    # Direct Worker test: ndebug worker grows map 1 without touching map 0,
+    # saves _ndcov.wlfz until capped, and still updates virgin map when capped!
+    out_ndw = os.path.join(tmp, "ndebug_worker_unit")
+    os.makedirs(out_ndw, exist_ok=True)
+    sh_nd = fuzz.Shared(2, n_maps=2, map_names=["giga", "giga-ndebug"],
+                        n_normal_cov=1, n_ndebug_cov=1,
+                        ndebug_max_rate_ratio=1.5, ndebug_cap_floor=2)
+    nd_spec = TargetSpec(target="none", build="mock-giga-ndebug")
+    slot_g_nd = buildmix.BuildSlot("giga", "mock-giga", TargetSpec(target="none", build="mock-giga"),
+                                   ndebug_spec=nd_spec)
+    slot_m_nd = buildmix.BuildSlot("master", "mock-master", TargetSpec(target="none", build="mock-master"),
+                                   ndebug_spec=TargetSpec(target="none", build="mock-master-ndebug"))
+    cross_nd = [slot_g_nd.to_cross_dict(), slot_m_nd.to_cross_dict()]
+    fuzz.set_spec(slot_g_nd.spec)
+    wnd = fuzz.Worker(1, "mock-giga-ndebug", out_ndw, sh_nd, [], True, 200, 12, True, 1e18,
+                      ubsan_nonfatal=True, state_checks="default",
+                      ndebug_spec=nd_spec, build_name="giga", worker_spec=nd_spec,
+                      map_id=1, cross_builds=cross_nd, ndebug_cov=True)
+    wnd._apply_spec()
+    wnd.boot()
+    check("ndebug_worker_cov_enabled", wnd.coverage is True and wnd.build == "mock-giga-ndebug")
+    for k in range(5):
+        wnd.one_case(Program.parse("# wlfz v1\nconnect c0\nreq s.nd_only_%d\nroundtrip c0\n" % k))
+    wnd.flush_counters(force_periodic=True)
+    cfiles = sorted(os.listdir(os.path.join(out_ndw, "corpus")))
+    check("ndebug_worker_map_grew_only_own",
+          sh_nd.edges_seen(0) == 0 and sh_nd.edges_seen(1) > 0,
+          (sh_nd.edges_seen(0), sh_nd.edges_seen(1)))
+    check("ndebug_worker_kept_up_to_cap_and_capped_rest",
+          len(cfiles) == 2 and all(f.endswith("_ndcov.wlfz") for f in cfiles)
+          and sh_nd.counters.get("ndebug_corpus_kept") == 2
+          and sh_nd.counters.get("ndebug_corpus_capped") == 3,
+          (cfiles, dict(sh_nd.counters)))
+    # Re-running a capped program should NOT be novel anymore (edges were committed!)
+    e_before = sh_nd.edges_seen(1)
+    cap_before = sh_nd.counters.get("ndebug_corpus_capped", 0)
+    wnd.one_case(Program.parse("# wlfz v1\nconnect c0\nreq s.nd_only_4\nroundtrip c0\n"))
+    wnd.flush_counters(force_periodic=True)
+    check("ndebug_capped_edges_committed",
+          sh_nd.edges_seen(1) == e_before
+          and sh_nd.counters.get("ndebug_corpus_capped", 0) == cap_before)
+    # Crash on giga-ndebug cross-replays on master-ndebug!
+    p_nd_crash = Program.parse(
+        "# wlfz v1\nconnect c0\n"
+        "req t.set_title s:WLFZ_PLANTED_P1_WLFZ_MOCK_BUILD_mock-giga-ndebug\nroundtrip c0\n")
+    wnd.one_case(p_nd_crash)
+    nd_cdirs = sorted(os.listdir(os.path.join(out_ndw, "crashes")))
+    check("ndebug_cross_crash_recorded", len(nd_cdirs) == 1, nd_cdirs)
+    rj_nd = json.load(open(os.path.join(out_ndw, "crashes", nd_cdirs[0], "repro.json")))
+    check("ndebug_cross_replayed_on_master_ndebug",
+          rj_nd.get("build_label") == "giga:mock-giga-ndebug"
+          and rj_nd.get("cross_build_status") == "only:giga"
+          and rj_nd["cross_build"]["master"]["build"] == "mock-master-ndebug"
+          and rj_nd["cross_build"]["master"]["reproduced"] is False, rj_nd)
+    wnd.bk and wnd.bk.stop()
+
+    # E2E CLI run + resume with --build-mix and --ndebug-workers
+    out_nd = os.path.join(tmp, "e2e_ndebug_out")
+    rn1 = subprocess.run([
+        sys.executable, os.path.join(HERE, "fuzz.py"), "run",
+        "--mock", "--target", "sway", "--workers", "3", "--duration", "5",
+        "--build-mix", "giga=mock-giga@2,master=mock-master@1",
+        "--ndebug-workers", "1",
+        "--seeds", seeds_dir, "--ubsan-nonfatal", "--rng-seed", "51",
+        "--out", out_nd,
+    ], capture_output=True, text=True, env=env_nd)
+    check("e2e_ndebug_run1_ok", rn1.returncode == 0, rn1.stderr[-600:])
+    stn1 = json.load(open(os.path.join(out_nd, "stats.json")))
+    check("e2e_ndebug_three_virgin_files",
+          os.path.exists(os.path.join(out_nd, "virgin-giga.bin"))
+          and os.path.exists(os.path.join(out_nd, "virgin-giga-ndebug.bin"))
+          and os.path.exists(os.path.join(out_nd, "virgin-master.bin")))
+    v_g = open(os.path.join(out_nd, "virgin-giga.bin"), "rb").read()
+    v_gnd = open(os.path.join(out_nd, "virgin-giga-ndebug.bin"), "rb").read()
+    m_g = json.load(open(os.path.join(out_nd, "virgin-giga.json")))
+    m_gnd = json.load(open(os.path.join(out_nd, "virgin-giga-ndebug.json")))
+    check("e2e_ndebug_distinct_maps_and_fps",
+          v_g != v_gnd and m_g["fingerprint"] != m_gnd["fingerprint"]
+          and stn1["edges_by_build"].get("giga-ndebug", 0) > 0,
+          (m_g, m_gnd, stn1.get("edges_by_build")))
+    check("e2e_ndebug_stats_and_map_details",
+          "giga-ndebug" in stn1.get("map_details", {})
+          and stn1["map_details"]["giga-ndebug"]["role"] == "ndebug"
+          and "ndebug_corpus_rate" in stn1
+          and stn1.get("ndebug_corpus_kept", 0) > 0,
+          (stn1.get("map_details"), stn1.get("ndebug_corpus_rate"),
+           stn1.get("ndebug_corpus_kept"), stn1.get("ndebug_corpus_capped")))
+    nd_corpus_files = [f for f in os.listdir(os.path.join(out_nd, "corpus")) if f.endswith("_ndcov.wlfz")]
+    check("e2e_ndebug_saved_corpus_programs", len(nd_corpus_files) > 0, nd_corpus_files[:5])
+
+    # Resume run 2: all 3 virgin maps (including giga-ndebug) load automatically!
+    rn2 = subprocess.run([
+        sys.executable, os.path.join(HERE, "fuzz.py"), "run",
+        "--mock", "--target", "sway", "--workers", "3", "--duration", "3",
+        "--build-mix", "giga=mock-giga@2,master=mock-master@1",
+        "--ndebug-workers", "1",
+        "--seeds", seeds_dir, "--ubsan-nonfatal", "--rng-seed", "52",
+        "--out", out_nd,
+    ], capture_output=True, text=True, env=env_nd)
+    check("e2e_ndebug_run2_ok", rn2.returncode == 0, rn2.stderr[-600:])
+    stn2 = json.load(open(os.path.join(out_nd, "stats.json")))
+    check("e2e_ndebug_resume_loads_all_maps",
+          stn2.get("virgin_loaded") is True
+          and stn2.get("virgin_loaded_by_build") == {
+              "giga": True, "giga-ndebug": True, "master": True
+          }
+          and stn2["edges_by_build"]["giga-ndebug"] >= stn1["edges_by_build"]["giga-ndebug"],
+          (stn2.get("virgin_loaded_by_build"), stn1.get("edges_by_build"), stn2.get("edges_by_build")))
+
+    # cmin with --build-mix --ndebug writes virgin-*-ndebug.bin + by_build entries
+    cmin_nd_out = os.path.join(tmp, "cmin_nd_out")
+    cmin_nd_vdir = os.path.join(tmp, "cmin_nd_vdir")
+    rc_nd = subprocess.run([
+        sys.executable, os.path.join(HERE, "fuzz.py"), "cmin",
+        "--mock", "--target", "sway", "--workers", "2",
+        "--build-mix", "giga=mock-giga,master=mock-master", "--ndebug",
+        "--in", cmin_in, "--out", cmin_nd_out, "--write-virgin", cmin_nd_vdir,
+    ], capture_output=True, text=True, env=env_nd)
+    check("cmin_ndebug_ok", rc_nd.returncode == 0, rc_nd.stderr[-500:])
+    csum_nd = json.loads(rc_nd.stdout.strip().splitlines()[-1])
+    check("cmin_ndebug_by_build",
+          set(csum_nd.get("by_build", {})) == {"giga", "giga-ndebug", "master", "master-ndebug"},
+          csum_nd.get("by_build"))
+    check("cmin_ndebug_writes_distinct_virgins",
+          os.path.exists(os.path.join(cmin_nd_vdir, "virgin-giga-ndebug.bin"))
+          and os.path.exists(os.path.join(cmin_nd_vdir, "virgin-master-ndebug.bin"))
+          and open(os.path.join(cmin_nd_vdir, "virgin-giga.bin"), "rb").read()
+          != open(os.path.join(cmin_nd_vdir, "virgin-giga-ndebug.bin"), "rb").read())
+
+    # cmin without --ndebug auto-detects existing virgin-*-ndebug.json in --write-virgin
+    cmin_auto_out = os.path.join(tmp, "cmin_auto_out")
+    rc_auto = subprocess.run([
+        sys.executable, os.path.join(HERE, "fuzz.py"), "cmin",
+        "--mock", "--target", "sway", "--workers", "2",
+        "--build-mix", "giga=mock-giga,master=mock-master",
+        "--in", cmin_in, "--out", cmin_auto_out, "--write-virgin", cmin_nd_vdir,
+    ], capture_output=True, text=True, env=env_nd)
+    check("cmin_ndebug_autodetect_ok", rc_auto.returncode == 0, rc_auto.stderr[-500:])
+    csum_auto = json.loads(rc_auto.stdout.strip().splitlines()[-1])
+    check("cmin_ndebug_autodetect_includes_ndebug",
+          "giga-ndebug" in csum_auto.get("by_build", {})
+          and "master-ndebug" in csum_auto.get("by_build", {}), csum_auto.get("by_build"))
 
 finally:
     shutil.rmtree(tmp, ignore_errors=True)

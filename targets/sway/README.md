@@ -683,7 +683,11 @@ So an asserting build stops at the first broken invariant, and a crash
 that users of a release build hit past it never shows up.
 `fuzz.py run --ndebug-workers K` runs K workers on `BUILD-ndebug`
 (`ndebug_build`), e.g. `asan-input-ndebug` next to `asan-input`, built
-from the same source.
+from the same source. When combined with `--build-mix`, each slot's
+`BUILD-ndebug` gets its own `<slot>-ndebug` coverage virgin map and adds
+rate-capped programs to the shared corpus (`--ndebug-max-rate-ratio`);
+without `--build-mix`, it runs without coverage and reads the corpus
+only.
 
 Triage: a bucket found on an `-ndebug` build (`repro.json` `build`,
 `hits_by_build.json`) is release-only when it does not reproduce with
