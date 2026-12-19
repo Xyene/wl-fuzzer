@@ -1,5 +1,6 @@
 /* Program executor: connections, generic marshal/dispatch, raw wire, fds. */
 #define _GNU_SOURCE
+#include <drm/drm.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/udmabuf.h>
@@ -27,6 +28,7 @@ extern const struct wl_interface wlfz_wl_callback_interface;
 extern const struct wl_interface wlfz_wl_registry_interface;
 
 #define MAX_KEEP_FDS 256
+#define MAX_SYNCOBJS 128
 /* data transfers: source send fds being written (sendsize), receive pipe
  * read ends being drained */
 #define MAX_XFER_FDS 64
@@ -194,6 +196,11 @@ struct rpipe {
 
 struct htent { char *key; struct obj *o; };
 
+struct syncobj_ent {
+	uint32_t handle;
+	char *name;
+};
+
 struct ctx {
 	const struct program *p;
 	const struct run_opts *o;
@@ -211,6 +218,10 @@ struct ctx {
 	uint64_t shm_total;
 	int keep[MAX_KEEP_FDS];
 	int nkeep;
+	int drm_fd;
+	bool drm_failed;
+	struct syncobj_ent syncobjs[MAX_SYNCOBJS];
+	int nsyncobjs;
 	struct xfer xfer[MAX_XFER_FDS];
 	int nxfer;
 	uint64_t data_sent, data_received;
@@ -1626,8 +1637,11 @@ static void fill_shm_pattern(uint32_t *px, const struct arg *t)
 	}
 }
 
-/* receive: the fd goes to a receive request (xfercheck follows its pipe) */
-static int make_fd(struct ctx *x, const struct arg *t, bool receive, const char **why)
+/* receive: the fd goes to a receive request (xfercheck follows its pipe).
+ * sync_name: optional name (from the op's new_id arg) for FD_SYNCOBJ so
+ * `syncobj_signal` can signal it later. */
+static int make_fd(struct ctx *x, const struct arg *t, bool receive,
+		   const char *sync_name, const char **why)
 {
 	int fd = -1, p[2];
 	*why = "fd_error";
@@ -1712,6 +1726,60 @@ static int make_fd(struct ctx *x, const struct arg *t, bool receive, const char 
 			return -1;
 		x->shm_total += alloc_sz;
 		return fd;
+	}
+	case FD_SYNCOBJ: {
+		if (x->nsyncobjs >= MAX_SYNCOBJS) {
+			*why = "syncobj_limit";
+			return -1;
+		}
+		if (x->drm_fd < 0) {
+			if (!x->drm_failed) {
+				x->drm_fd = open(drm_render_dev_path(), O_RDWR | O_CLOEXEC);
+				if (x->drm_fd < 0)
+					x->drm_failed = true;
+			}
+			if (x->drm_fd < 0) {
+				*why = "no_drm";
+				return -1;
+			}
+		}
+		struct drm_syncobj_create cr = { .flags = 0 };
+		if (ioctl(x->drm_fd, DRM_IOCTL_SYNCOBJ_CREATE, &cr) < 0) {
+			*why = "no_syncobj";
+			return -1;
+		}
+		if (t->fd_has_point) {
+			uint32_t h = cr.handle;
+			uint64_t pt = t->fd_point;
+			struct drm_syncobj_timeline_array ta = {
+				.handles = (uint64_t)(uintptr_t)&h,
+				.points = (uint64_t)(uintptr_t)&pt,
+				.count_handles = 1,
+				.flags = 0,
+			};
+			if (ioctl(x->drm_fd, DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL, &ta) < 0) {
+				struct drm_syncobj_destroy des = { .handle = cr.handle };
+				ioctl(x->drm_fd, DRM_IOCTL_SYNCOBJ_DESTROY, &des);
+				*why = "no_syncobj";
+				return -1;
+			}
+		}
+		struct drm_syncobj_handle exp = {
+			.handle = cr.handle,
+			.flags = 0,
+			.fd = -1,
+		};
+		if (ioctl(x->drm_fd, DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, &exp) < 0 || exp.fd < 0) {
+			struct drm_syncobj_destroy des = { .handle = cr.handle };
+			ioctl(x->drm_fd, DRM_IOCTL_SYNCOBJ_DESTROY, &des);
+			*why = "no_syncobj";
+			return -1;
+		}
+		fcntl(exp.fd, F_SETFD, FD_CLOEXEC);
+		x->syncobjs[x->nsyncobjs].handle = cr.handle;
+		x->syncobjs[x->nsyncobjs].name = sync_name ? xstrdup(sync_name) : NULL;
+		x->nsyncobjs++;
+		return exp.fd;
 	}
 	case FD_KEYMAP:
 		keymap_init();
@@ -2378,7 +2446,7 @@ static int op_req(struct ctx *x, const struct op *op)
 		if (mm->args[j].type != 'h')
 			continue;
 		const char *why;
-		int fd = make_fd(x, &op->args[j], receive, &why);
+		int fd = make_fd(x, &op->args[j], receive, newname, &why);
 		if (fd < 0) {
 			for (int k = 0; k < i; k++)
 				close(wa[fdarg[k]].h);
@@ -2840,8 +2908,15 @@ static int op_rawreq(struct ctx *x, const struct op *op)
 		case A_FD: {
 			if (t->fdk == FD_CLOSED)
 				break;
+			const char *raw_newname = NULL;
+			for (int k = 0; k < op->nargs; k++) {
+				if (op->args[k].kind == A_NEWID && op->args[k].str) {
+					raw_newname = op->args[k].str;
+					break;
+				}
+			}
 			const char *why;
-			int fd = make_fd(x, t, mm && !strcmp(mm->name, "receive"), &why);
+			int fd = make_fd(x, t, mm && !strcmp(mm->name, "receive"), raw_newname, &why);
 			if (fd < 0)
 				fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
 			if (fd >= 0)
@@ -3188,6 +3263,46 @@ static int op_mark(struct ctx *x, const struct op *op)
 	return rc;
 }
 
+/* syncobj_signal TARGET POINT: signal a timeline point on an earlier h:syncobj */
+static int op_syncobj_signal(struct ctx *x, const struct op *op)
+{
+	if (x->drm_fd < 0) {
+		if (x->drm_failed || access(drm_render_dev_path(), R_OK | W_OK) != 0)
+			add_skip(x, "no_drm");
+		else
+			add_skip(x, "unknown_syncobj");
+		return 1;
+	}
+	int idx = -1;
+	if (op->name) {
+		for (int i = x->nsyncobjs - 1; i >= 0; i--) {
+			if (x->syncobjs[i].name && !strcmp(x->syncobjs[i].name, op->name)) {
+				idx = i;
+				break;
+			}
+		}
+	} else if (op->k >= 0 && op->k < x->nsyncobjs) {
+		idx = op->k;
+	}
+	if (idx < 0) {
+		add_skip(x, "unknown_syncobj");
+		return 1;
+	}
+	uint32_t h = x->syncobjs[idx].handle;
+	uint64_t pt = op->u64;
+	struct drm_syncobj_timeline_array ta = {
+		.handles = (uint64_t)(uintptr_t)&h,
+		.points = (uint64_t)(uintptr_t)&pt,
+		.count_handles = 1,
+		.flags = 0,
+	};
+	if (ioctl(x->drm_fd, DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL, &ta) < 0) {
+		add_skip(x, "syncobj_error");
+		return 1;
+	}
+	return 0;
+}
+
 /* shot: sync every client, then save what the output shows */
 static int op_shot(struct ctx *x, const struct op *op)
 {
@@ -3373,7 +3488,7 @@ static void xfer_json(struct ctx *x, struct jbuf *b)
 
 static const char *op_names[] = {
 	"connect", "disconnect", "bind", "req", "rawreq", "raw", "roundtrip", "dispatch", "ctl", "wait",
-	"x11", "name", "sendsize", "drain", "xfercheck", "mark", "shot",
+	"x11", "name", "sendsize", "drain", "xfercheck", "mark", "shot", "syncobj_signal",
 };
 
 /* ---- program driver ---- */
@@ -3727,6 +3842,7 @@ static struct ctx *ctx_create(const struct program *p, const struct run_opts *ro
 	struct ctx *x = xcalloc(1, sizeof *x);
 	x->p = p;
 	x->o = ro;
+	x->drm_fd = -1;
 	x->start = now_ms();
 	x->deadline = x->start + PROGRAM_TIMEOUT_MS;
 	x->enum_no_allowlist = getenv("WLFZ_ENUM_NO_ALLOWLIST") != NULL;
@@ -3809,6 +3925,7 @@ static bool exec_op(struct ctx *x, const struct op *op, int idx)
 		break;
 	case OP_MARK: r = op_mark(x, op); break;
 	case OP_SHOT: r = op_shot(x, op); break;
+	case OP_SYNCOBJ_SIGNAL: r = op_syncobj_signal(x, op); break;
 	}
 	if (r != 1 && !x->connect_failed)
 		x->ops_executed++;
@@ -3977,6 +4094,15 @@ static int ctx_finish(struct ctx *x, const struct program *p, const struct run_o
 	free(x->ht);
 	for (int i = 0; i < x->nkeep; i++)
 		close(x->keep[i]);
+	for (int i = 0; i < x->nsyncobjs; i++) {
+		if (x->drm_fd >= 0) {
+			struct drm_syncobj_destroy des = { .handle = x->syncobjs[i].handle };
+			ioctl(x->drm_fd, DRM_IOCTL_SYNCOBJ_DESTROY, &des);
+		}
+		free(x->syncobjs[i].name);
+	}
+	if (x->drm_fd >= 0)
+		close(x->drm_fd);
 	target_program_end();
 	jb_free(&x->skipped);
 	jb_free(&x->degraded);

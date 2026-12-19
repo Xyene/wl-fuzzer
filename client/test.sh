@@ -84,6 +84,30 @@ if [ -r /dev/udmabuf ] && [ -w /dev/udmabuf ]; then
 	step $([ $rc = 0 ] && grep -q '"skipped": \[\]' $OUT/uok.jsonl && ! grep -q "ERROR: AddressSanitizer\|runtime error:\|LeakSanitizer" $OUT/uok.err && echo 0 || echo 1) "h:udmabuf fd creation (exit $rc)"
 fi
 
+# 3c2b. h:syncobj[:SIGNAL_POINT] and syncobj_signal parsing, missing-device skip, and creation
+printf 'connect c0\nreq syncmgr.import_timeline new:tl h:syncobj:nope\n' > $OUT/sbad1.wlfz
+$BIN --result $OUT/sbad1.jsonl $OUT/sbad1.wlfz 2>/dev/null; rc=$?
+step $([ $rc = 2 ] && grep -q '"parse_error": "line 2: bad syncobj point' $OUT/sbad1.jsonl && echo 0 || echo 1) "h:syncobj bad point -> exit 2 (got $rc)"
+printf 'connect c0\nsyncobj_signal tl -1\n' > $OUT/sbad2.wlfz
+$BIN --result $OUT/sbad2.jsonl $OUT/sbad2.wlfz 2>/dev/null; rc=$?
+step $([ $rc = 2 ] && grep -q '"parse_error": "line 2: bad syncobj point' $OUT/sbad2.jsonl && echo 0 || echo 1) "syncobj_signal bad point -> exit 2 (got $rc)"
+cat > $OUT/sync.wlfz <<'EOF'
+connect c0
+bind c0 shm wl_shm 1
+req shm.create_pool new:p1 h:syncobj i:4096
+req shm.create_pool new:p2 h:syncobj:5 i:4096
+syncobj_signal p1 1
+syncobj_signal 0 0x100000001
+syncobj_signal missing_tl 1
+roundtrip c0
+EOF
+WLFZ_DRM_RENDER_DEV=/nonexistent/renderD128 $BIN --result $OUT/smiss.jsonl $OUT/sync.wlfz 2>$OUT/smiss.err; rc=$?
+step $([ $rc = 0 ] && grep -q 'skip:no_drm' $OUT/smiss.jsonl && ! grep -q '"parse_error": "' $OUT/smiss.jsonl && ! grep -q "ERROR: AddressSanitizer\|runtime error:\|LeakSanitizer" $OUT/smiss.err && echo 0 || echo 1) "h:syncobj + syncobj_signal missing device -> skip:no_drm (exit $rc)"
+if [ -r /dev/dri/renderD128 ] && [ -w /dev/dri/renderD128 ]; then
+	$BIN --result $OUT/sok.jsonl $OUT/sync.wlfz 2>$OUT/sok.err; rc=$?
+	step $([ $rc = 0 ] && grep -q '"skipped": \[\[6, "skip:unknown_syncobj"\]\]' $OUT/sok.jsonl && ! grep -q "ERROR: AddressSanitizer\|runtime error:\|LeakSanitizer" $OUT/sok.err && echo 0 || echo 1) "h:syncobj creation + syncobj_signal (exit $rc)"
+fi
+
 # 3c3. shot: a fullscreen buffer comes back pixel for pixel; no such output -> skip
 if [ "$T" = sway ]; then
 	cat > $OUT/shot.wlfz <<EOF

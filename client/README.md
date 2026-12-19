@@ -117,6 +117,22 @@ Additions (all backwards compatible):
   counted against the per-program 64 MiB shm budget; optional `BYTE` is
   1-2 hex digits used to fill the first `SIZE` bytes. Program load fails
   with a parse error (exit 2) if `/dev/udmabuf` cannot be opened read-write.
+- **`h:syncobj[:SIGNAL_POINT]`**: a real DRM sync object fd created on
+  `/dev/dri/renderD128` (or `$WLFZ_DRM_RENDER_DEV`) via
+  `DRM_IOCTL_SYNCOBJ_CREATE` and exported with
+  `DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD`. When `SIGNAL_POINT` (`uint64`, decimal
+  or `0x` hex) is given, the syncobj is signalled at that timeline point
+  before export (`DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL`). The client keeps the
+  syncobj handle until program end (associated with the request's `new:NAME`
+  when present) so later `syncobj_signal` ops can signal it. Skips cleanly
+  with `skip:no_drm`, `skip:no_syncobj`, or `skip:syncobj_limit` when the
+  render node is unavailable, does not support syncobjs, or exceeds 128
+  syncobjs per program.
+- **`syncobj_signal TARGET POINT`**: signal timeline point `POINT`
+  (`uint64`, decimal or `0x` hex) on an earlier `h:syncobj` handle, where
+  `TARGET` is either the `new:NAME` of the request that created it or a
+  0-based index into the program's created syncobjs. Skips cleanly with
+  `skip:no_drm`, `skip:unknown_syncobj`, or `skip:syncobj_error`.
 - **`shot OUTPUT PATH`**: save what an output shows as a PPM. Syncs every
   client, then captures the OUTPUT-th `wl_output` global (from 0) with
   `zwlr_screencopy_v1`, cursor included, on a connection of its own. The
@@ -541,8 +557,10 @@ reasons: `x11_unsupported` (client built with `X11=0`), `x11_no_display`,
   - interfaces and globals: `unknown_iface`, `no_global`;
   - request validation: `no_request`, `since`, `argc`, `argtype`, `null`,
     `iface`, `raw_id`, `unresolved`, `stale`;
-  - limits: `obj_limit`, `too_big`, `too_many_fds`, `shm_limit`;
-  - fds: `closed_fd`, `fd_error`, `no_keymap`;
+  - limits: `obj_limit`, `too_big`, `too_many_fds`, `shm_limit`, `syncobj_limit`;
+  - fds: `closed_fd`, `fd_error`, `no_keymap`, `no_udmabuf`, `no_drm`,
+    `no_syncobj`;
+  - syncobj: `unknown_syncobj`, `syncobj_error`;
   - roundtrip: `rt_timeout`;
   - shot: `shot_no_output`, `shot_no_screencopy`, `shot_capture_failed`,
     `shot_format` (not a 24- or 32-bit RGB format), `shot_connect`,
@@ -571,7 +589,9 @@ run too.
 
 - No GPU-native GEM/GBM fds. `h:` gives memfd, sealed memfd, Linux
   `udmabuf` DMA-BUF (`h:udmabuf:SIZE[:BYTE]`, requiring `/dev/udmabuf`),
-  keymap, /dev/null, pipe ends, listening socket, or a missing fd.
+  DRM sync objects (`h:syncobj[:SIGNAL_POINT]`, using `/dev/dri/renderD128`
+  or `$WLFZ_DRM_RENDER_DEV`), keymap, /dev/null, pipe ends, listening
+  socket, or a missing fd.
 - `$ev` is not supported for array args. As a number, it yields the array
   length.
 - Error attribution: `op_index` is the op during which the error was

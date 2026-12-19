@@ -27,7 +27,7 @@ enum exit_code {
 enum op_kind {
 	OP_CONNECT, OP_DISCONNECT, OP_BIND, OP_REQ, OP_RAWREQ, OP_RAW,
 	OP_ROUNDTRIP, OP_DISPATCH, OP_CTL, OP_WAIT, OP_X11, OP_NAME, OP_SENDSIZE,
-	OP_DRAIN, OP_XFERCHECK, OP_MARK, OP_SHOT,
+	OP_DRAIN, OP_XFERCHECK, OP_MARK, OP_SHOT, OP_SYNCOBJ_SIGNAL,
 };
 
 /* token prefix */
@@ -45,8 +45,8 @@ enum val_src {
 };
 
 enum fd_kind {
-	FD_SHM, FD_SHM_RO, FD_UDMABUF, FD_KEYMAP, FD_DEVNULL, FD_PIPE_R, FD_PIPE_W, FD_CLOSED,
-	FD_LISTEN_SOCK, FD_PIPE_W_SLOW,
+	FD_SHM, FD_SHM_RO, FD_UDMABUF, FD_SYNCOBJ, FD_KEYMAP, FD_DEVNULL, FD_PIPE_R, FD_PIPE_W,
+	FD_CLOSED, FD_LISTEN_SOCK, FD_PIPE_W_SLOW,
 };
 
 enum shm_pat {
@@ -71,6 +71,8 @@ struct arg {
 	enum fd_kind fdk;
 	uint32_t fd_size;
 	uint8_t fd_byte;
+	bool fd_has_point;      /* FD_SYNCOBJ: signal fd_point before export */
+	uint64_t fd_point;      /* FD_SYNCOBJ: initial timeline point */
 	enum shm_pat fd_pat;
 	uint32_t fd_w, fd_h;
 	uint32_t fd_cell;
@@ -95,6 +97,7 @@ struct op {
 	uint8_t *bytes;         /* raw hex / ctl command / x11 sub-command */
 	size_t nbytes;
 	int ms;                 /* wait; sendsize BYTES */
+	uint64_t u64;           /* syncobj_signal point */
 	char *path;             /* shot; k: the output */
 };
 
@@ -107,6 +110,7 @@ struct program {
 
 /* parse.c */
 const char *udmabuf_dev_path(void);
+const char *drm_render_dev_path(void);
 int parse_program(const char *path, struct program *p);
 int parse_op_line(const char *line, int lineno, struct op *out, bool *empty,
 		  char *err, size_t errcap);

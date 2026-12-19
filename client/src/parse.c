@@ -17,6 +17,12 @@ const char *udmabuf_dev_path(void)
 	return (p && *p) ? p : "/dev/udmabuf";
 }
 
+const char *drm_render_dev_path(void)
+{
+	const char *p = getenv("WLFZ_DRM_RENDER_DEV");
+	return (p && *p) ? p : "/dev/dri/renderD128";
+}
+
 #define MAX_FILE_BYTES (16u << 20)
 
 struct pstate {
@@ -96,6 +102,29 @@ static bool parse_num(const char *s, int64_t lo, int64_t hi, int64_t *out)
 	if (r < lo || r > hi)
 		return false;
 	*out = r;
+	return true;
+}
+
+static bool parse_u64(const char *s, uint64_t *out)
+{
+	if (!*s)
+		return false;
+	const char *q = s;
+	int base = 10;
+	if (q[0] == '0' && (q[1] == 'x' || q[1] == 'X')) {
+		base = 16;
+		q += 2;
+	}
+	if (!*q)
+		return false;
+	for (const char *c = q; *c; c++)
+		if (!(base == 16 ? isxdigit((unsigned char)*c) : isdigit((unsigned char)*c)))
+			return false;
+	errno = 0;
+	unsigned long long v = strtoull(q, NULL, base);
+	if (errno == ERANGE)
+		return false;
+	*out = (uint64_t)v;
 	return true;
 }
 
@@ -553,6 +582,17 @@ static int parse_arg(struct pstate *ps, const char *t, struct arg *a)
 			a->fd_size = (uint32_t)sz;
 			return 0;
 		}
+		if (!strcmp(v, "syncobj") || !strncmp(v, "syncobj:", 8)) {
+			a->fdk = FD_SYNCOBJ;
+			if (v[7] == ':') {
+				uint64_t pt;
+				if (!parse_u64(v + 8, &pt))
+					return perr(ps, "bad syncobj point '%.32s'", v + 8);
+				a->fd_has_point = true;
+				a->fd_point = pt;
+			}
+			return 0;
+		}
 		return perr(ps, "bad fd kind '%.32s'", v);
 	}
 #undef PFX
@@ -753,6 +793,23 @@ static int parse_op(struct pstate *ps, struct op *op, char **t, int n)
 			return perr(ps, "shot OUTPUT PATH");
 		op->k = (int)out;
 		op->path = xstrndup(t[2], strlen(t[2]));
+		return 0;
+	}
+	if (!strcmp(k, "syncobj_signal")) {
+		op->kind = OP_SYNCOBJ_SIGNAL;
+		if (n != 3)
+			return perr(ps, "syncobj_signal TARGET POINT");
+		if (is_namez(t[1])) {
+			op->name = xstrndup(t[1], strlen(t[1]));
+			op->k = -1;
+		} else {
+			int64_t idx;
+			if (!parse_num(t[1], 0, 1 << 16, &idx))
+				return perr(ps, "bad syncobj target '%.32s'", t[1]);
+			op->k = (int)idx;
+		}
+		if (!parse_u64(t[2], &op->u64))
+			return perr(ps, "bad syncobj point '%.32s'", t[2]);
 		return 0;
 	}
 	return perr(ps, "unknown op '%.32s'", k);
