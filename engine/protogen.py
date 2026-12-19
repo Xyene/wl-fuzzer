@@ -54,6 +54,18 @@ xnodrag checks its data transfers (`xfercheck`):
            then a data-control client reading the selection of each seat
            (`wl_seat@1`)
 
+On GPU renderer runs whose globals advertise them, these flows also run:
+
+  dmabuf   zwp_linux_dmabuf_v1 feedback and buffer params with realistic
+           fourccs, modifiers, strides and `h:udmabuf` (when accessible)
+  syncobj  wp_linux_drm_syncobj_manager_v1 explicit sync with real DRM
+           sync objects (`h:syncobj[:PT]` + `syncobj_signal`, plus a small
+           share of invalid fds): already signalled, signalled after commit,
+           queued commits, shared acquire/release timeline, teardown while
+           waiting (surface, timeline, syncobj surface, client), cursor
+           surfaces, and udmabuf-backed buffers
+  colorman wp_color_manager_v1 image descriptions and HDR metadata
+
 Input comes from the target (`proto_input(action, *args)` -> a ctl command,
 or None when the build can't synthesize input; see targets/sway/protocmds.py);
 flows that need input are only generated when it can. Windows that get input
@@ -282,7 +294,7 @@ class Win:
 
 class ProtoGen:
     def __init__(self, weight=0, globals=None, input=None, x11=False, xfer=False,
-                 kill=False, dmabuf=False):
+                 kill=False, dmabuf=False, syncobj=False):
         self.weight = weight
         self.gl = dict(globals or {})
         self._inp = input
@@ -290,6 +302,8 @@ class ProtoGen:
         self.xfer = xfer
         self.kill = kill
         self.dmabuf = bool(dmabuf)
+        self.syncobj = (bool(syncobj)
+                        and "wp_linux_drm_syncobj_manager_v1" in self.gl)
 
     def has_input(self):
         return bool(self._inp and self._inp("touch_up"))
@@ -1887,53 +1901,351 @@ class ProtoGen:
         s.req("%s.destroy" % dmabuf)
         s.rt(c)
 
+    def _syncobj_buf(self, s, c, base, use_dmabuf):
+        """Allocate a buffer for an explicit-sync commit: udmabuf-backed
+        dmabuf (when enabled) or a shm buffer from the client's pool."""
+        rng = s.rng
+        if use_dmabuf:
+            dmabuf = s.glob(c, "dmabuf", "zwp_linux_dmabuf_v1", 4)
+            bp = s.n(base + "_bp")
+            db = s.n(base)
+            bw, bh = rng.choice([(64, 64), (128, 128)])
+            fourcc = rng.choice([0x34325241, 0x34325258])  # ARGB8888, XRGB8888
+            stride = bw * 4
+            sz = stride * bh
+            s.req("%s.create_params" % dmabuf, "new:" + bp)
+            s.req("%s.add" % bp, "h:udmabuf:%d:80" % sz, "u:0", "u:0",
+                  "u:%d" % stride, "u:0", "u:0")
+            s.req("%s.create_immed" % bp, "new:" + db,
+                  "i:%d" % bw, "i:%d" % bh, "u:%d" % fourcc, "u:0")
+            s.req("%s.destroy" % bp)
+            return db, bw, bh
+        b = s.n(base)
+        s.req("%s.create_buffer" % s.pools[c], "new:" + b, "i:0",
+              "i:%d" % FIRST[0], "i:%d" % FIRST[1], "i:%d" % STRIDE, "u:1")
+        return b, FIRST[0], FIRST[1]
+
+    def _syncobj_commit(self, s, surf, so, tl_acq, p_acq, tl_rel, p_rel, buf, bw, bh):
+        """Set acquire/release points, attach buffer, damage and commit."""
+        s.req("%s.set_acquire_point" % so, "o:" + tl_acq,
+              "u:%d" % ((p_acq >> 32) & 0xffffffff), "u:%d" % (p_acq & 0xffffffff))
+        s.req("%s.set_release_point" % so, "o:" + tl_rel,
+              "u:%d" % ((p_rel >> 32) & 0xffffffff), "u:%d" % (p_rel & 0xffffffff))
+        s.req("%s.attach" % surf, "o:" + buf, "i:0", "i:0")
+        s.req("%s.damage_buffer" % surf, "i:0", "i:0", "i:%d" % bw, "i:%d" % bh)
+        s.req("%s.commit" % surf)
+
     def _syncobj(self, s, free, xfree):
-        """wp_linux_drm_syncobj_manager_v1: per-surface explicit-sync object
-        lifecycle, buffer-less commits, teardown/reattach, and timeline import
-        with acquire/release points."""
+        """wp_linux_drm_syncobj_manager_v1: per-surface explicit-sync flows
+        using real DRM syncobj timelines (when enabled) plus a small share
+        of invalid timeline imports. Covers already-signalled acquire,
+        unsignalled acquire later signalled via `syncobj_signal`, teardown
+        of surface/timeline/syncobj-surface/client while the compositor
+        waits, shared acquire/release timeline, multiple queued commits,
+        cursor-surface syncobj release, and udmabuf-backed buffers."""
         rng = s.rng
         c = free[0]
         s.add("connect", c)
         mgr = s.bind(c, "syncmgr", "wp_linux_drm_syncobj_manager_v1", 1)
-        w = self._window(s, c, "sw", full=False)
-        so = s.n("so")
-        s.req("%s.get_surface" % mgr, "new:" + so, "o:" + w.surf)
-        # buffer-less commit with a syncobj surface attached is valid
-        s.req("%s.damage_buffer" % w.surf, "i:0", "i:0", "i:64", "i:64")
-        s.req("%s.commit" % w.surf)
-        s.rt(c)
-        if rng.random() < 0.5:
-            # destroy and re-create syncobj surface on the same wl_surface
-            s.req("%s.destroy" % so)
-            s.rt(c)
-            so = s.n("so2")
+        can_dma = self.dmabuf and ("zwp_linux_dmabuf_v1" in self.gl)
+        # Small share of invalid timeline imports (or fallback when no render node)
+        if not self.syncobj or rng.random() < 0.12:
+            w = self._window(s, c, "sw", full=False)
+            so = s.n("so")
             s.req("%s.get_surface" % mgr, "new:" + so, "o:" + w.surf)
+            s.req("%s.damage_buffer" % w.surf, "i:0", "i:0", "i:64", "i:64")
+            s.req("%s.commit" % w.surf)
             s.rt(c)
-        if rng.random() < 0.35:
-            # destroy the surface while syncobj surface is attached (inert path)
-            s.req("%s.destroy" % w.tl)
-            s.req("%s.destroy" % w.xs)
-            s.req("%s.destroy" % w.surf)
+            if rng.random() < 0.35:
+                s.req("%s.destroy" % w.tl)
+                s.req("%s.destroy" % w.xs)
+                s.req("%s.destroy" % w.surf)
+                s.rt(c)
+                s.req("%s.destroy" % so)
+                s.req("%s.destroy" % mgr)
+                s.rt(c)
+                return
+            tl = s.n("tl")
+            s.req("%s.import_timeline" % mgr, "new:" + tl, rng.choice(["h:shm:4096", "h:devnull"]))
+            p_acq = rng.choice([1, 2, 4, 8])
+            p_rel = p_acq + rng.choice([1, 2, 4])
+            b, bw, bh = self._syncobj_buf(s, c, "sb", False)
+            self._syncobj_commit(s, w.surf, so, tl, p_acq, tl, p_rel, b, bw, bh)
             s.rt(c)
+            s.req("%s.destroy" % tl)
             s.req("%s.destroy" % so)
             s.req("%s.destroy" % mgr)
             s.rt(c)
             return
+
+        use_dma = can_dma and rng.random() < 0.65
+        scenario = rng.choices(
+            ["signalled", "signal_later", "queued", "wait_destroy", "edge"],
+            weights=[3, 3, 3, 4, 2], k=1)[0]
+
+        if scenario == "edge" and self.has_input() and "wl_seat" in self.gl and rng.random() < 0.55:
+            # Cursor surface with explicit sync: exercises
+            # wlr_linux_drm_syncobj_v1_state_signal_release_with_buffer
+            s.ctl("add", "ptr")
+            seat = s.bind(c, "seat", "wl_seat", min(9, self.gl["wl_seat"]))
+            s.rt(c)
+            ptr = s.n("ptr")
+            s.req("%s.get_pointer" % seat, "new:" + ptr)
+            w = self._window(s, c, "sw", full=True)
+            s.ctl("ptr_move", ("focused", "center"))
+            s.rt(c, 2)
+            cs = s.n("csurf")
+            cso = s.n("cso")
+            s.req("%s.create_surface" % w.comp, "new:" + cs)
+            s.req("%s.get_surface" % mgr, "new:" + cso, "o:" + cs)
+            tl_a = s.n("ctl_a")
+            tl_r = s.n("ctl_r")
+            s.req("%s.import_timeline" % mgr, "new:" + tl_a, "h:syncobj:1")
+            s.req("%s.import_timeline" % mgr, "new:" + tl_r, "h:syncobj")
+            cb1, bw1, bh1 = self._syncobj_buf(s, c, "cb1", use_dma)
+            self._syncobj_commit(s, cs, cso, tl_a, 1, tl_r, 1, cb1, bw1, bh1)
+            s.req("%s.set_cursor" % ptr, "u:$ev:%s.enter.0" % ptr, "o:" + cs, "i:0", "i:0")
+            s.rt(c)
+            s.wait(20)
+            cb2, bw2, bh2 = self._syncobj_buf(s, c, "cb2", False)
+            self._syncobj_commit(s, cs, cso, tl_a, 1, tl_r, 2, cb2, bw2, bh2)
+            s.rt(c)
+            s.wait(20)
+            s.req("%s.set_cursor" % ptr, "u:$ev:%s.enter.0" % ptr, "o:null", "i:0", "i:0")
+            s.req("%s.destroy" % cb1)
+            s.req("%s.destroy" % cb2)
+            s.req("%s.destroy" % tl_a)
+            s.req("%s.destroy" % tl_r)
+            s.req("%s.destroy" % cso)
+            s.req("%s.destroy" % cs)
+            s.req("%s.destroy" % ptr)
+            s.req("%s.destroy" % mgr)
+            s.rt(c)
+            return
+
+        w = self._window(s, c, "sw", full=False)
+        so = s.n("so")
+        s.req("%s.get_surface" % mgr, "new:" + so, "o:" + w.surf)
+        if rng.random() < 0.25:
+            # buffer-less commit with a syncobj surface attached is valid
+            s.req("%s.damage_buffer" % w.surf, "i:0", "i:0", "i:64", "i:64")
+            s.req("%s.commit" % w.surf)
+            s.rt(c)
+            if rng.random() < 0.5:
+                s.req("%s.destroy" % so)
+                s.rt(c)
+                so = s.n("so2")
+                s.req("%s.get_surface" % mgr, "new:" + so, "o:" + w.surf)
+                s.rt(c)
+
+        if scenario == "signalled":
+            same = rng.random() < 0.5
+            hi = (1 << 32) if rng.random() < 0.15 else 0
+            p1 = hi + rng.choice([1, 2, 4])
+            p2 = p1 + rng.choice([2, 4])
+            tl_a = s.n("tl_a")
+            s.req("%s.import_timeline" % mgr, "new:" + tl_a, "h:syncobj:%d" % p2)
+            if same:
+                tl_r = tl_a
+                r1, r2 = p1 + 1, p2 + 1
+            else:
+                tl_r = s.n("tl_r")
+                s.req("%s.import_timeline" % mgr, "new:" + tl_r, "h:syncobj")
+                r1, r2 = 1, 2
+            b1, bw1, bh1 = self._syncobj_buf(s, c, "sb1", use_dma)
+            self._syncobj_commit(s, w.surf, so, tl_a, p1, tl_r, r1, b1, bw1, bh1)
+            s.rt(c)
+            s.wait(25)
+            # Second commit replaces the first buffer so release_merger signals
+            b2, bw2, bh2 = self._syncobj_buf(s, c, "sb2", can_dma and not use_dma)
+            self._syncobj_commit(s, w.surf, so, tl_a, p2, tl_r, r2, b2, bw2, bh2)
+            s.rt(c)
+            s.wait(25)
+            s.req("%s.destroy" % b1)
+            s.req("%s.destroy" % b2)
+            s.req("%s.destroy" % tl_a)
+            if not same:
+                s.req("%s.destroy" % tl_r)
+            s.req("%s.destroy" % so)
+            s.req("%s.destroy" % mgr)
+            s.rt(c)
+            return
+
+        if scenario == "signal_later":
+            same = rng.random() < 0.5
+            tl_a = s.n("tl_a")
+            s.req("%s.import_timeline" % mgr, "new:" + tl_a, "h:syncobj")
+            if same:
+                tl_r = tl_a
+                p_acq, p_rel = 2, 3
+            else:
+                tl_r = s.n("tl_r")
+                s.req("%s.import_timeline" % mgr, "new:" + tl_r, "h:syncobj")
+                p_acq, p_rel = 1, 1
+            b1, bw1, bh1 = self._syncobj_buf(s, c, "sb1", use_dma)
+            self._syncobj_commit(s, w.surf, so, tl_a, p_acq, tl_r, p_rel, b1, bw1, bh1)
+            s.rt(c)
+            # Optionally destroy timeline object before signalling kernel syncobj
+            tl_destroyed = rng.random() < 0.25
+            if tl_destroyed:
+                s.req("%s.destroy" % tl_a)
+                s.rt(c)
+            s.add("syncobj_signal", tl_a, p_acq)
+            s.rt(c)
+            s.wait(25)
+            if not tl_destroyed:
+                # Follow up with a second buffer so first release_merger unrefs
+                p_acq2 = p_rel + 1 if same else p_acq + 1
+                p_rel2 = p_acq2 + 1
+                b2, bw2, bh2 = self._syncobj_buf(s, c, "sb2", use_dma)
+                self._syncobj_commit(s, w.surf, so, tl_a, p_acq2, tl_r, p_rel2, b2, bw2, bh2)
+                s.rt(c)
+                s.add("syncobj_signal", tl_a, p_acq2)
+                s.rt(c)
+                s.wait(25)
+                s.req("%s.destroy" % b2)
+                s.req("%s.destroy" % tl_a)
+            if not same:
+                s.req("%s.destroy" % tl_r)
+            s.req("%s.destroy" % b1)
+            s.req("%s.destroy" % so)
+            s.req("%s.destroy" % mgr)
+            s.rt(c)
+            return
+
+        if scenario == "queued":
+            same = rng.random() < 0.6
+            tl_a = s.n("tl_a")
+            s.req("%s.import_timeline" % mgr, "new:" + tl_a, "h:syncobj")
+            if same:
+                tl_r = tl_a
+            else:
+                tl_r = s.n("tl_r")
+                s.req("%s.import_timeline" % mgr, "new:" + tl_r, "h:syncobj")
+            n_commits = rng.randint(2, 4)
+            acq_pts = []
+            bufs = []
+            for i in range(n_commits):
+                pa = (2 * i + 1) if same else (i + 1)
+                pr = (2 * i + 2) if same else (i + 1)
+                acq_pts.append(pa)
+                bi, bwi, bhi = self._syncobj_buf(s, c, "qb%d" % i,
+                                                 can_dma and (use_dma if i % 2 == 0 else rng.random() < 0.5))
+                bufs.append(bi)
+                self._syncobj_commit(s, w.surf, so, tl_a, pa, tl_r, pr, bi, bwi, bhi)
+            s.rt(c)
+            mode = rng.choice(["step", "jump", "partial"])
+            if mode == "step":
+                for pa in acq_pts:
+                    s.add("syncobj_signal", tl_a, pa)
+                    s.rt(c)
+            elif mode == "jump":
+                # Signalling the highest point releases all queued waiters at once
+                s.add("syncobj_signal", tl_a, acq_pts[-1])
+                s.rt(c)
+            else:
+                # Signal only the first commit, leaving the rest queued at teardown
+                s.add("syncobj_signal", tl_a, acq_pts[0])
+                s.rt(c)
+            s.wait(25)
+            for bi in bufs:
+                s.req("%s.destroy" % bi)
+            s.req("%s.destroy" % tl_a)
+            if not same:
+                s.req("%s.destroy" % tl_r)
+            s.req("%s.destroy" % so)
+            s.req("%s.destroy" % mgr)
+            s.rt(c)
+            return
+
+        if scenario == "wait_destroy":
+            same = rng.random() < 0.5
+            tl_a = s.n("tl_a")
+            s.req("%s.import_timeline" % mgr, "new:" + tl_a, "h:syncobj")
+            if same:
+                tl_r = tl_a
+                pa1, pr1, pa2, pr2 = 1, 2, 3, 4
+            else:
+                tl_r = s.n("tl_r")
+                s.req("%s.import_timeline" % mgr, "new:" + tl_r, "h:syncobj")
+                pa1, pr1, pa2, pr2 = 1, 1, 2, 2
+            b1, bw1, bh1 = self._syncobj_buf(s, c, "wb1", use_dma)
+            self._syncobj_commit(s, w.surf, so, tl_a, pa1, tl_r, pr1, b1, bw1, bh1)
+            if rng.random() < 0.5:
+                b2, bw2, bh2 = self._syncobj_buf(s, c, "wb2", False)
+                self._syncobj_commit(s, w.surf, so, tl_a, pa2, tl_r, pr2, b2, bw2, bh2)
+            s.rt(c)
+            victim = rng.choice(["surface", "timeline", "syncobj_surface", "client"])
+            if victim == "surface":
+                s.req("%s.destroy" % w.tl)
+                s.req("%s.destroy" % w.xs)
+                s.req("%s.destroy" % w.surf)
+                s.rt(c)
+                if rng.random() < 0.35:
+                    # Inert syncobj surface error (NO_SURFACE)
+                    s.req("%s.set_acquire_point" % so, "o:" + tl_a, "u:0", "u:10")
+                    s.rt(c)
+                else:
+                    s.req("%s.destroy" % so)
+                    s.req("%s.destroy" % tl_a)
+                    if not same:
+                        s.req("%s.destroy" % tl_r)
+                    s.req("%s.destroy" % mgr)
+                    s.rt(c)
+            elif victim == "timeline":
+                s.req("%s.destroy" % tl_a)
+                if not same:
+                    s.req("%s.destroy" % tl_r)
+                s.rt(c)
+                s.req("%s.destroy" % w.tl)
+                s.req("%s.destroy" % w.xs)
+                s.req("%s.destroy" % w.surf)
+                s.req("%s.destroy" % so)
+                s.req("%s.destroy" % mgr)
+                s.rt(c)
+            elif victim == "syncobj_surface":
+                s.req("%s.destroy" % so)
+                s.rt(c)
+                if rng.random() < 0.5:
+                    s.add("syncobj_signal", tl_a, pa2)
+                    s.rt(c)
+                s.req("%s.destroy" % tl_a)
+                if not same:
+                    s.req("%s.destroy" % tl_r)
+                s.req("%s.destroy" % mgr)
+                s.rt(c)
+            else:  # client
+                s.add("disconnect", c)
+            return
+
+        # scenario == "edge" (protocol validation paths with real timelines)
         tl = s.n("tl")
-        s.req("%s.import_timeline" % mgr, "new:" + tl, rng.choice(["h:shm:4096", "h:devnull"]))
-        p_acq = rng.choice([1, 2, 4, 8])
-        p_rel = p_acq + rng.choice([1, 2, 4])
-        s.req("%s.set_acquire_point" % so, "o:" + tl, "u:0", "u:%d" % p_acq)
-        s.req("%s.set_release_point" % so, "o:" + tl, "u:0", "u:%d" % p_rel)
-        b = s.n("sb")
-        s.req("%s.create_buffer" % s.pools[c], "new:" + b, "i:0",
-              "i:%d" % FIRST[0], "i:%d" % FIRST[1], "i:%d" % STRIDE, "u:1")
-        s.req("%s.attach" % w.surf, "o:" + b, "i:0", "i:0")
-        s.req("%s.commit" % w.surf)
-        s.rt(c)
-        s.req("%s.destroy" % tl)
-        s.req("%s.destroy" % so)
-        s.req("%s.destroy" % mgr)
+        s.req("%s.import_timeline" % mgr, "new:" + tl, "h:syncobj:5")
+        edge = rng.choice(["conflict", "no_buffer_acq", "no_buffer_rel",
+                           "no_acq", "no_rel", "dup_surface"])
+        if edge == "conflict":
+            # Same timeline with acquire >= release -> CONFLICTING_POINTS
+            b, bw, bh = self._syncobj_buf(s, c, "eb", use_dma)
+            self._syncobj_commit(s, w.surf, so, tl, 5, tl, rng.choice([5, 3]), b, bw, bh)
+        elif edge == "no_buffer_acq":
+            s.req("%s.set_acquire_point" % so, "o:" + tl, "u:0", "u:1")
+            s.req("%s.commit" % w.surf)
+        elif edge == "no_buffer_rel":
+            s.req("%s.set_release_point" % so, "o:" + tl, "u:0", "u:2")
+            s.req("%s.commit" % w.surf)
+        elif edge == "no_acq":
+            b, bw, bh = self._syncobj_buf(s, c, "eb", False)
+            s.req("%s.set_release_point" % so, "o:" + tl, "u:0", "u:2")
+            s.req("%s.attach" % w.surf, "o:" + b, "i:0", "i:0")
+            s.req("%s.commit" % w.surf)
+        elif edge == "no_rel":
+            b, bw, bh = self._syncobj_buf(s, c, "eb", False)
+            s.req("%s.set_acquire_point" % so, "o:" + tl, "u:0", "u:1")
+            s.req("%s.attach" % w.surf, "o:" + b, "i:0", "i:0")
+            s.req("%s.commit" % w.surf)
+        else:  # dup_surface -> SURFACE_EXISTS
+            so_dup = s.n("so_dup")
+            s.req("%s.get_surface" % mgr, "new:" + so_dup, "o:" + w.surf)
         s.rt(c)
 
     def _colorman(self, s, free, xfree):

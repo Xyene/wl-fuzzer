@@ -401,10 +401,12 @@ for _ in range(300):
 check("server_objs_requests_generated", {"c0_tool_0.destroy", "c0_ring_0.set_feedback"} <= _srv_reqs)
 
 # fd args named for a listening socket / hangup pipe get one
-from mutate import FD_TOKENS, UDMABUF_FD_TOKENS
+from mutate import FD_TOKENS, UDMABUF_FD_TOKENS, SYNCOBJ_FD_TOKENS
 check("fd_tokens_listen_sock", "h:listen_sock" in FD_TOKENS)
 check("fd_tokens_no_udmabuf_by_default",
       not any(t.startswith("h:udmabuf:") for t in FD_TOKENS))
+check("fd_tokens_no_syncobj_by_default",
+      not any(t.startswith("h:syncobj") for t in FD_TOKENS))
 _fr = Mutator(MODEL, None, rng=random.Random(9))
 _toks = [_fr._arg_token({"type": "fd", "name": "listen_fd"}, analyze(base, MODEL), "c0")
          for _ in range(200)]
@@ -413,11 +415,49 @@ _gen_fds = [_fr._arg_token({"type": "fd", "name": "fd"}, analyze(base, MODEL), "
             for _ in range(200)]
 check("fd_default_mutator_no_udmabuf",
       not any(t.startswith("h:udmabuf:") for t in _gen_fds))
+check("fd_default_mutator_no_syncobj",
+      not any(t.startswith("h:syncobj") for t in _gen_fds))
 _fr_dma = Mutator(MODEL, None, rng=random.Random(9), dmabuf=True)
 _dma_fds = [_fr_dma._arg_token({"type": "fd", "name": "fd"}, analyze(base, MODEL), "c0")
             for _ in range(200)]
 check("fd_dmabuf_mutator_emits_udmabuf",
       any(t in UDMABUF_FD_TOKENS for t in _dma_fds))
+# syncobj=True without wp_linux_drm_syncobj_manager_v1 advertised must NOT emit h:syncobj
+_fr_no_gl = Mutator(MODEL, None, rng=random.Random(9), syncobj=True)
+_no_gl_fds = [_fr_no_gl._arg_token({"type": "fd", "name": "fd"}, analyze(base, MODEL), "c0",
+                                   host_iface="wp_linux_drm_syncobj_manager_v1")
+              for _ in range(200)]
+check("fd_syncobj_gated_on_global",
+      not any(t.startswith("h:syncobj") for t in _no_gl_fds))
+# syncobj=True WITH wp_linux_drm_syncobj_manager_v1 advertised emits h:syncobj mostly
+_sync_m = Model({"interfaces": {
+    "wp_linux_drm_syncobj_manager_v1": {"version": 1, "events": [], "requests": [
+        {"name": "import_timeline", "since": 1, "args": [
+            {"name": "id", "type": "new_id", "interface": "wp_linux_drm_syncobj_timeline_v1"},
+            {"name": "fd", "type": "fd"}]}]},
+    "wp_linux_drm_syncobj_timeline_v1": {"version": 1, "events": [], "requests": []},
+}, "globals": {"wp_linux_drm_syncobj_manager_v1": 1}})
+_fr_so = Mutator(_sync_m, None, rng=random.Random(9), syncobj=True)
+_so_fds = [_fr_so._arg_token({"type": "fd", "name": "fd"}, analyze(base, _sync_m), "c0",
+                             host_iface="wp_linux_drm_syncobj_manager_v1",
+                             req_name="import_timeline")
+           for _ in range(200)]
+_n_so = sum(1 for t in _so_fds if t in SYNCOBJ_FD_TOKENS)
+check("fd_syncobj_mutator_mostly_syncobj_with_invalid_share", 140 < _n_so < 200)
+# syncobj_signal AST roundtrip, names_used, rename_line, and prune_dangling
+_sp_so = Program.parse(
+    "# wlfz v1\nconnect c0\nbind c0 m wp_linux_drm_syncobj_manager_v1 1\n"
+    "req m.import_timeline new:tl0 h:syncobj\nsyncobj_signal tl0 2\n")
+from wlfz import names_used as _names_used
+check("syncobj_signal_roundtrip", _sp_so.serialize() == Program.parse(_sp_so.serialize(), strict=True).serialize())
+check("syncobj_signal_names_used", _names_used(_sp_so.lines[4]) == ["tl0"])
+check("syncobj_signal_rename",
+      rename_line(_sp_so.lines[4], {"tl0": "p1_tl"}).render() == "syncobj_signal p1_tl 2")
+_sp_so_dangling = Program.parse("# wlfz v1\nconnect c0\nsyncobj_signal tl0 2\n")
+from mutate import prune_dangling as _prune_d
+_prune_d(_sp_so_dangling, _sync_m)
+check("syncobj_signal_prune_dangling",
+      not any(l.kind == "syncobj_signal" for l in _sp_so_dangling.lines))
 
 # generator
 for _ in range(200):

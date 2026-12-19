@@ -12,7 +12,7 @@ import re
 NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
 OP_KINDS = ("connect", "disconnect", "bind", "bind!", "req", "rawreq", "raw",
             "roundtrip", "dispatch", "ctl", "wait", "x11", "name", "sendsize",
-            "drain", "xfercheck")
+            "drain", "xfercheck", "syncobj_signal")
 # old op names still accepted: "ipc" was "ctl" in programs from earlier
 # campaigns. Parsed as the new kind; the line's text is kept as written.
 OP_ALIASES = {"ipc": "ctl"}
@@ -276,6 +276,8 @@ def names_used(line: Line) -> list[str]:
                 out.append(ref.split(".", 1)[0])
     elif line.kind == "name" and len(line.fields) >= 2 and line.fields[1].startswith("o:$ev:"):
         out.append(line.fields[1][6:].split(".", 1)[0])
+    elif line.kind == "syncobj_signal" and line.fields and NAME_RE.match(line.fields[0]):
+        out.append(line.fields[0])
     return out
 
 
@@ -305,6 +307,8 @@ def rename_line(line: Line, mapping: dict[str, str]) -> Line:
         obj, _, rest = f[1][6:].partition(".")
         f[0] = rn(f[0])
         f[1] = "o:$ev:" + rn(obj) + "." + rest
+    elif nl.kind == "syncobj_signal" and f and NAME_RE.match(f[0]):
+        f[0] = rn(f[0])
     if nl.kind in ("req", "rawreq"):
         for i in range(1, len(f)):
             t = f[i]

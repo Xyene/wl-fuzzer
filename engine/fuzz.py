@@ -197,7 +197,7 @@ def make_txn():
                   timeout_ms=spec.txn_timeout or 200, wait_budget=max_wait_ms())
 
 
-def make_proto(model, dmabuf=False):
+def make_proto(model, dmabuf=False, syncobj=False):
     """Multi-step protocol flow source for the mutator (--proto-weight), or
     None (weight 0)."""
     w = int(os.environ.get("WLFZ_PROTO_WEIGHT", "0"))
@@ -206,7 +206,8 @@ def make_proto(model, dmabuf=False):
     t = targets.load(current_spec().target)
     return ProtoGen(weight=w, globals=model.globals, input=getattr(t, "proto_input", None),
                     x11=x11_enabled(), xfer=os.environ.get("WLFZ_X11_XFER") == "1",
-                    kill=os.environ.get("WLFZ_X11_KILL") == "1", dmabuf=dmabuf)
+                    kill=os.environ.get("WLFZ_X11_KILL") == "1",
+                    dmabuf=dmabuf, syncobj=syncobj)
 
 
 def state_hooks(mock, force=False):
@@ -1408,10 +1409,17 @@ class Worker:
         and so its method weights, depend on the target and build."""
         dmabuf = (current_spec().renderer_name() != "pixman"
                   and os.access("/dev/udmabuf", os.R_OK | os.W_OK))
+        drm_dev = (os.environ.get("WLFZ_DRM_RENDER_DEV")
+                   or os.environ.get("WLFZ_SWAY_RENDER_DEVICE")
+                   or "/dev/dri/renderD128")
+        syncobj = (current_spec().renderer_name() != "pixman"
+                   and "wp_linux_drm_syncobj_manager_v1" in self.model.globals
+                   and os.access(drm_dev, os.R_OK | os.W_OK))
         return Mutator(self.model, make_ctl(), corpus=[], rng=self.rng, x11=make_x11(),
                        upload=make_upload(self.model),
-                       txn=make_txn(), proto=make_proto(self.model, dmabuf=dmabuf),
-                       max_wait_ms=max_wait_ms(), dmabuf=dmabuf)
+                       txn=make_txn(),
+                       proto=make_proto(self.model, dmabuf=dmabuf, syncobj=syncobj),
+                       max_wait_ms=max_wait_ms(), dmabuf=dmabuf, syncobj=syncobj)
 
     def _apply_spec(self):
         """Switch this process to its --build-mix, --x11-workers,

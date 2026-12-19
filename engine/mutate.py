@@ -27,6 +27,9 @@ FD_TOKENS = ["h:shm:4096", "h:shm:0", "h:shm:65536", "h:shm_ro:4096",
 # Linux udmabuf DMA-BUF fd tokens: only enabled when dmabuf=True so pixman
 # campaigns and environments without /dev/udmabuf never emit them.
 UDMABUF_FD_TOKENS = ["h:udmabuf:4096", "h:udmabuf:65536"]
+# DRM syncobj fd tokens: only enabled when syncobj=True and
+# wp_linux_drm_syncobj_manager_v1 is advertised.
+SYNCOBJ_FD_TOKENS = ["h:syncobj", "h:syncobj:1", "h:syncobj:2", "h:syncobj:4"]
 # fd args whose name says what the compositor accepts: a listening socket
 # (wp_security_context_manager_v1.create_listener) and a pipe read end it
 # polls for hangup
@@ -119,7 +122,7 @@ class Mutator:
     def __init__(self, model: Model, ctl: Ctl | None = None,
                  corpus: list[Program] | None = None, rng: random.Random | None = None,
                  x11=None, upload=None, txn=None, proto=None, max_wait_ms: int | None = None,
-                 dmabuf: bool = False):
+                 dmabuf: bool = False, syncobj: bool = False):
         self.model = model
         self.rng = rng or random.Random()
         self.corpus = corpus or []
@@ -129,7 +132,11 @@ class Mutator:
         self.txn = txn              # txngen.TxnGen with --txn-weight
         self.proto = proto          # protogen.ProtoGen with --proto-weight
         self.dmabuf = bool(dmabuf)
-        self.fd_tokens = list(FD_TOKENS) + (list(UDMABUF_FD_TOKENS) if self.dmabuf else [])
+        self.syncobj = (bool(syncobj)
+                        and "wp_linux_drm_syncobj_manager_v1" in self.model.globals)
+        self.fd_tokens = (list(FD_TOKENS)
+                          + (list(UDMABUF_FD_TOKENS) if self.dmabuf else [])
+                          + (list(SYNCOBJ_FD_TOKENS) if self.syncobj else []))
         self.max_wait_ms = self.MAX_WAIT_MS if max_wait_ms is None else max(0, int(max_wait_ms))
         # (weight, method)
         self._weighted = [
@@ -362,6 +369,9 @@ class Mutator:
             return "a:" + "".join(self.rng.choice("0123456789abcdef")
                                   for _ in range(self.rng.choice([2, 8, 16, 64])))
         if t == "fd":
+            if (self.syncobj and host_iface == "wp_linux_drm_syncobj_manager_v1"
+                    and self.rng.random() < 0.85):
+                return self.rng.choice(SYNCOBJ_FD_TOKENS)
             tok = FD_BY_NAME.get(arg.get("name"))
             if tok and self.rng.random() < 0.8:
                 return tok
@@ -614,10 +624,15 @@ class Mutator:
 
     def m_mutate_arg(self, prog):
         reqs = [(i, l) for i, l in enumerate(prog.lines)
-                if l.kind in ("req", "rawreq") and len(l.fields) > 1]
+                if (l.kind in ("req", "rawreq") and len(l.fields) > 1)
+                or (l.kind == "syncobj_signal" and len(l.fields) == 2)]
         if not reqs:
             return
         i, line = self.rng.choice(reqs)
+        if line.kind == "syncobj_signal":
+            pt = self.rng.choice([0, 1, 2, 3, 4, 8, 16, (1 << 32) + 1])
+            line.set_field(1, str(pt))
+            return
         # field 0 is NAME.request / NAME; for rawreq field 1 is the bare opcode.
         start = 2 if line.kind == "rawreq" else 1
         # only mutate plain scalar args, never new_id / fd placeholders
@@ -1378,6 +1393,8 @@ def names_used_strict(line):
     elif line.kind == "name" and len(line.fields) >= 2 and line.fields[1].startswith("o:$ev:"):
         # its host unknown, `name` is skip:unresolved and names nothing
         out.append(line.fields[1][6:].split(".", 1)[0])
+    elif line.kind == "syncobj_signal" and line.fields and NAME_RE.match(line.fields[0]):
+        out.append(line.fields[0])
     return out
 
 
@@ -1416,6 +1433,8 @@ def op_clients(prog):
             c = h.split("#", 1)[0] if "#" in h else _name_client(h, owner)
         elif l.kind == "name" and len(f) >= 2 and f[1].startswith("o:$ev:"):
             c = _name_client(f[1][6:].split(".", 1)[0], owner)
+        elif l.kind == "syncobj_signal" and NAME_RE.match(f[0]):
+            c = _name_client(f[0], owner)
         if c is None:
             continue
         out[i] = c
@@ -1448,7 +1467,7 @@ def prune_dangling(prog, model):
                 conn[c] = None if l.fields[1:2] == ["sec"] else True
             elif l.kind == "disconnect":
                 conn.pop(c, None)
-        if l.is_op and l.kind in ("req", "rawreq", "name"):
+        if l.is_op and l.kind in ("req", "rawreq", "name", "syncobj_signal"):
             bad = False
             for nm in names_used_strict(l):
                 if nm in defined:

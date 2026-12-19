@@ -198,6 +198,71 @@ def gpu_proto_checks():
               not bad, bad[:2])
         if kind == "dmabuf":
             check("gpu dmabuf emits udmabuf when enabled", saw_udmabuf)
+        if kind == "syncobj":
+            # syncobj=False: never emits h:syncobj or syncobj_signal
+            no_so = all(
+                not any("h:syncobj" in ln.render() or ln.kind == "syncobj_signal"
+                        for ln in gg.snippet(random.Random(seed), "syncobj", "p0_", ["c1"], []))
+                for seed in range(60))
+            check("gpu syncobj disabled without syncobj=True", no_so)
+
+    # Without explicit sync advertised, syncobj kind is never available
+    no_es_gl = dict(gpu_gl)
+    no_es_gl.pop("wp_linux_drm_syncobj_manager_v1")
+    gg_no_es = ProtoGen(weight=2, globals=no_es_gl, input=INPUT, x11=False,
+                        dmabuf=True, syncobj=True)
+    check("syncobj_absent_without_global",
+          "syncobj" not in {k for k, _ in gg_no_es.kinds()} and not gg_no_es.syncobj)
+
+    # With explicit sync advertised and syncobj=True: verify all flows
+    gg_so = ProtoGen(weight=2, globals=gpu_gl, input=INPUT, x11=False,
+                     dmabuf=True, syncobj=True)
+    so_bad = []
+    cov_flags = {
+        "signalled": False, "signal_later": False, "invalid_fd": False,
+        "same_tl": False, "queued": False, "udmabuf": False, "cursor": False,
+        "destroy_surf": False, "destroy_tl": False, "destroy_so": False,
+        "destroy_client": False,
+    }
+    n_invalid = 0
+    for seed in range(200):
+        lines = gg_so.snippet(random.Random(seed), "syncobj", "p0_", ["c1", "c2"], [])
+        p = verify(lines, ["c1", "c2"], [], gl=gpu_gl)
+        if p:
+            so_bad.append((seed, p[:3]))
+        txt = "\n".join(l.render() for l in lines)
+        if re.search(r"h:syncobj:\d+", txt):
+            cov_flags["signalled"] = True
+        if "syncobj_signal " in txt:
+            cov_flags["signal_later"] = True
+        if re.search(r"import_timeline \S+ h:(?:shm:|devnull)", txt):
+            cov_flags["invalid_fd"] = True
+            n_invalid += 1
+        if "h:udmabuf:" in txt:
+            cov_flags["udmabuf"] = True
+        if ".set_cursor " in txt:
+            cov_flags["cursor"] = True
+        if "\ndisconnect c1" in txt:
+            cov_flags["destroy_client"] = True
+        if "p0_qb1" in txt:
+            cov_flags["queued"] = True
+        # Same timeline for acquire and release: set_acquire_point & set_release_point share tl
+        acq_tls = set(re.findall(r"\.set_acquire_point o:(\S+)", txt))
+        rel_tls = set(re.findall(r"\.set_release_point o:(\S+)", txt))
+        if acq_tls & rel_tls:
+            cov_flags["same_tl"] = True
+        if "p0_wb1" in txt and "syncobj_signal" not in txt:
+            if "p0_sw.destroy" in txt and "p0_tl_a.destroy" not in txt.split("p0_sw.destroy")[0]:
+                cov_flags["destroy_surf"] = True
+            if "p0_tl_a.destroy" in txt and "p0_sw.destroy" in txt.split("p0_tl_a.destroy", 1)[1]:
+                cov_flags["destroy_tl"] = True
+            if "p0_so.destroy" in txt and "p0_sw.destroy" not in txt:
+                cov_flags["destroy_so"] = True
+    check("gpu syncobj (real): 200 flows valid", not so_bad, so_bad[:2])
+    check("gpu syncobj (real): all required flows covered",
+          all(cov_flags.values()), cov_flags)
+    check("gpu syncobj (real): invalid fds kept as small share",
+          5 <= n_invalid <= 55, n_invalid)
 
     import mutate as mut_mod
     a = lambda n, t, i=None: {"name": n, "type": t, "interface": i}
