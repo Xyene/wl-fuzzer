@@ -164,7 +164,7 @@ def gpu_proto_checks():
     check("gpu_kinds_enabled_when_globals_present",
           {"dmabuf", "syncobj", "colorman"} <= gkinds, sorted(gkinds))
     valid_fourccs = {f for f, _, _ in protogen.DMABUF_FORMATS}
-    valid_mods = set(protogen.DMABUF_MODS)
+    valid_mods = set(protogen.DMABUF_MODS) | set(protogen.DMABUF_BAD_MODS)
     for kind in ("dmabuf", "syncobj", "colorman"):
         bad = []
         sizes = []
@@ -205,6 +205,62 @@ def gpu_proto_checks():
                         for ln in gg.snippet(random.Random(seed), "syncobj", "p0_", ["c1"], []))
                 for seed in range(60))
             check("gpu syncobj disabled without syncobj=True", no_so)
+
+    # Detailed dmabuf two-stage checks: ~90% udmabuf, async create attaches
+    # created buffer, 3-plane YU12, and all 7 Stage 2 mutations covered.
+    dm_udma = 0
+    dm_async_attached = 0
+    dm_async_total = 0
+    dm_3plane = 0
+    dm_stage2 = {
+        "plane_gap": False, "offset_stride_limit": False, "modifier": False,
+        "size_mismatch": False, "destroy_committed": False, "swap_shm": False,
+        "viewport_transform": False, "clean": False,
+    }
+    for seed in range(300):
+        lines = gg.snippet(random.Random(seed), "dmabuf", "p0_", ["c1", "c2"], [])
+        txt = "\n".join(l.render() for l in lines)
+        if "p0_bp0.add h:udmabuf:" in txt:
+            dm_udma += 1
+        if "p0_bp0.create " in txt:
+            dm_async_total += 1
+            if ("name p0_dbuf0 o:$ev:p0_bp0.created.0" in txt
+                    and "p0_dw.attach o:p0_dbuf0" in txt
+                    and "p0_dw.damage_buffer " in txt):
+                dm_async_attached += 1
+        if "u:842093913 " in txt and "p0_bp0.add " in txt and " u:2 u:0 " in txt:
+            dm_3plane += 1
+        if "p0_bp1.add " in txt and any(
+                re.search(r"p0_bp1\.add \S+ u:[234] ", txt)
+                or txt.count("p0_bp1.add ") == 1 and "p0_bp1.add " in txt and " u:1 " in txt
+                for _ in (0,)):
+            dm_stage2["plane_gap"] = True
+        if "p0_bp1.add " in txt and ("u:4294963200" in txt or " u:0 u:0 u:0 " in txt
+                                     or re.search(r"p0_bp1\.add \S+ u:0 u:4096 ", txt)):
+            dm_stage2["offset_stride_limit"] = True
+        if any("u:%d u:%d" % m in txt for m in protogen.DMABUF_BAD_MODS):
+            dm_stage2["modifier"] = True
+        if "p0_bp1.create " in txt and ("i:0 " in txt or "i:-1 " in txt):
+            dm_stage2["size_mismatch"] = True
+        if ("p0_dbuf0.destroy\nroundtrip c1\nreq p0_dw.damage_buffer" in txt):
+            dm_stage2["destroy_committed"] = True
+        if "new:p0_sbuf " in txt:
+            dm_stage2["swap_shm"] = True
+        if "p0_dw.set_buffer_transform " in txt and "p0_vp.set_destination " in txt:
+            dm_stage2["viewport_transform"] = True
+        if ("p0_bp0.add h:udmabuf:" in txt and "p0_bp1" not in txt
+                and "p0_sbuf" not in txt and "p0_dw.set_buffer_transform" not in txt
+                and "p0_dbuf0.destroy\nroundtrip c1\nreq p0_dw.damage_buffer" not in txt):
+            dm_stage2["clean"] = True
+    check("gpu dmabuf: ~90%% uses h:udmabuf (%d/300)" % dm_udma,
+          245 <= dm_udma <= 290, dm_udma)
+    check("gpu dmabuf: every async create names & attaches created buffer (%d/%d)"
+          % (dm_async_attached, dm_async_total),
+          dm_async_total > 100 and dm_async_attached == dm_async_total,
+          (dm_async_attached, dm_async_total))
+    check("gpu dmabuf: 3-plane YU12 emitted (%d/300)" % dm_3plane, dm_3plane >= 10, dm_3plane)
+    check("gpu dmabuf: all 7 Stage 2 mutations + clean covered",
+          all(dm_stage2.values()), dm_stage2)
 
     # Without explicit sync advertised, syncobj kind is never available
     no_es_gl = dict(gpu_gl)
@@ -301,6 +357,46 @@ def gpu_proto_checks():
         for l in (m._build_request_line(host_bp, cr_req, st, prog) for _ in range(30))
     )
     check("mutator_dmabuf_realistic_args", mods_ok and fmts_ok, (mods_ok, fmts_ok))
+
+    # Mutator.m_dmabuf_mutate: each of the 7 single-change mutations works on a
+    # valid dmabuf program and parses cleanly without dangling references.
+    full_dm = Model.load(os.path.join(REPO, "client", "build", "protocols.json"))
+    full_dm.globals = dict(gpu_gl)
+    m_dma = Mutator(full_dm, rng=random.Random(11), dmabuf=True)
+    seed_prog = Program.parse(
+        "# wlfz v1\nconnect c0\n"
+        "bind c0 comp wl_compositor 6\n"
+        "bind c0 shm wl_shm 1\n"
+        "bind c0 dma zwp_linux_dmabuf_v1 5\n"
+        "req comp.create_surface new:s0\n"
+        "req shm.create_pool new:pool0 h:shm:262144:80 i:262144\n"
+        "req dma.create_params new:bp0\n"
+        "req bp0.add h:udmabuf:16384:55 u:0 u:0 u:256 u:0 u:0\n"
+        "req bp0.create i:64 i:64 u:875713089 u:0\n"
+        "roundtrip c0\n"
+        "name dbuf0 o:$ev:bp0.created.0\n"
+        "req bp0.destroy\n"
+        "req s0.attach o:dbuf0 i:0 i:0\n"
+        "req s0.damage_buffer i:0 i:0 i:64 i:64\n"
+        "req s0.commit\n"
+        "roundtrip c0\n"
+        "req dbuf0.destroy\n"
+    )
+    mut_ok = []
+    for mk in mut_mod.DMABUF_MUTATIONS:
+        cp = seed_prog.copy()
+        m_dma.m_dmabuf_mutate(cp, kind=mk)
+        changed = cp.serialize() != seed_prog.serialize()
+        dangling = prune_dangling(cp, full_dm)
+        reparsed = Program.parse(cp.serialize())
+        mut_ok.append((mk, changed and dangling == 0 and len(reparsed.lines) == len(cp.lines)))
+    check("mutator_m_dmabuf_mutate_all_7", all(ok for _, ok in mut_ok), mut_ok)
+    # Disabled when dmabuf=False
+    m_off = Mutator(full_dm, rng=random.Random(11), dmabuf=False)
+    cp_off = seed_prog.copy()
+    m_off.m_dmabuf_mutate(cp_off, kind="modifier")
+    check("mutator_m_dmabuf_mutate_disabled_without_dmabuf",
+          cp_off.serialize() == seed_prog.serialize())
 
 
 def xdnd_and_xsel_checks(g, gx):

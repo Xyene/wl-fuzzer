@@ -236,9 +236,13 @@ object-lifetime sequences (transient seat destruction during active
 drag/grab/constraint/inhibitor/tablet use, output unplug/reconfigure
 during drag/popup/layer-surface use, input hotplug mid-gesture/drag,
 and manager-before-child teardown orderings), GPU-renderer flows
-(`zwp_linux_dmabuf_v1` with `h:udmabuf`, `wp_linux_drm_syncobj_manager_v1`
-explicit sync with `h:syncobj[:PT]` and `syncobj_signal` when advertised
-with an accessible render node, and `wp_color_manager_v1`), and on
+(`zwp_linux_dmabuf_v1` two-stage flows that first render a valid 1-, 2-,
+or 3-plane `h:udmabuf` buffer via async `create`/`created` or
+`create_immed` and then apply one targeted parameter or lifecycle
+mutation, paired with single-mutation DMA-BUF mutations in `mutate.py`;
+`wp_linux_drm_syncobj_manager_v1` explicit sync with `h:syncobj[:PT]`
+and `syncobj_signal` when advertised with an accessible render node;
+and `wp_color_manager_v1`), and on
 X11 workers the clipboard and primary selection both ways across
 Xwayland (with INCR) and a Wayland drag over an X window. The input comes
 from the target (sway: `synth`, so `-input` builds); flows that need it

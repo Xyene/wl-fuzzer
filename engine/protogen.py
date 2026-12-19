@@ -56,8 +56,13 @@ xnodrag checks its data transfers (`xfercheck`):
 
 On GPU renderer runs whose globals advertise them, these flows also run:
 
-  dmabuf   zwp_linux_dmabuf_v1 feedback and buffer params with realistic
-           fourccs, modifiers, strides and `h:udmabuf` (when accessible)
+  dmabuf   zwp_linux_dmabuf_v1 two-stage flow: first creates a valid
+           `h:udmabuf` buffer (~90% udmabuf, 1-, 2-, and 3-plane formats,
+           async `create` via `created` event and `create_immed`), attaches,
+           damages and commits it on a mapped surface to reach rendering;
+           then applies a single targeted mutation (plane index gaps,
+           offset/stride limits, modifier, size mismatch, destroy buffer or
+           params while committed, dmabuf<->shm swap, or viewport/transform)
   syncobj  wp_linux_drm_syncobj_manager_v1 explicit sync with real DRM
            sync objects (`h:syncobj[:PT]` + `syncobj_signal`, plus a small
            share of invalid fds): already signalled, signalled after commit,
@@ -178,12 +183,63 @@ DMABUF_FORMATS = [
     (0x48344241, 8, 1),  # ABGR16161616F
     (0x3231564e, 1, 2),  # NV12
     (0x30313050, 2, 2),  # P010
+    (0x32315559, 1, 3),  # YUV420 (YU12, 3-plane)
 ]
 DMABUF_MODS = [
     (0, 0),                      # DRM_FORMAT_MOD_LINEAR
     (0x00ffffff, 0xffffffff),    # DRM_FORMAT_MOD_INVALID
 ]
+# Unsupported/vendor modifiers for Stage 2 modifier mutations (pass protocol
+# checks, exercise EGL import failure paths).
+DMABUF_BAD_MODS = [
+    (0x02000000, 1),             # AMD vendor modifier
+    (0x01000000, 1),             # Intel X-tiled
+    (0, 1),                      # unknown non-linear modifier
+]
 DMABUF_SIZES = [(64, 64), (128, 128), (256, 256), (320, 240), (640, 480)]
+DMABUF_MUTATIONS = (
+    "plane_gap",
+    "offset_stride_limit",
+    "modifier",
+    "size_mismatch",
+    "destroy_committed",
+    "swap_shm",
+    "viewport_transform",
+)
+
+
+def _align256(n):
+    return (n + 255) & ~255
+
+
+def _page_align(n):
+    return max(4096, (n + 4095) & ~4095)
+
+
+def _dmabuf_planes(bpp, planes, bw, bh):
+    """Per-plane (plane_idx, stride, size) with 256-byte aligned strides
+    that GPU drivers accept for linear/implicit DMA-BUF import."""
+    s0 = _align256(bw * bpp)
+    out = [(0, s0, max(4096, s0 * bh))]
+    if planes == 2:
+        # NV12 / P010: interleaved chroma plane at half height
+        s1 = _align256(bw * bpp)
+        out.append((1, s1, max(4096, s1 * max(1, bh // 2))))
+    elif planes == 3:
+        # YU12 (YUV420): separate U and V planes at half width and height
+        s1 = _align256(max(1, bw // 2) * bpp)
+        sz1 = max(4096, s1 * max(1, bh // 2))
+        out.append((1, s1, sz1))
+        out.append((2, s1, sz1))
+    return out
+
+
+def _dmabuf_fd(fd_kind, size, fill):
+    if fd_kind == "udmabuf":
+        return "h:udmabuf:%d:%s" % (size, fill)
+    if fd_kind == "pipe_r":
+        return "h:pipe_r"
+    return "h:shm:%d" % size
 # CIE 1931 primaries scaled by 1e6 (sRGB/BT.709, Display P3, BT.2020)
 CM_MASTERING_PRIMARIES = [
     (640000, 330000, 300000, 600000, 150000, 60000, 312700, 329000),
@@ -1846,13 +1902,50 @@ class ProtoGen:
 
     # -- GPU renderer flows (dmabuf, syncobj, color management) ---------------
 
+    def _dmabuf_add_planes(self, s, bp, plane_specs, fd_kind, fill, mhi, mlo, offset0=0):
+        for pidx, stride, sz in plane_specs:
+            off = offset0 if pidx == 0 else 0
+            s.req("%s.add" % bp, _dmabuf_fd(fd_kind, sz + off, fill),
+                  "u:%d" % pidx, "u:%d" % off, "u:%d" % stride,
+                  "u:%d" % mhi, "u:%d" % mlo)
+
+    def _dmabuf_create_and_commit(self, s, c, surf, bp, dbuf_base, bw, bh, fourcc,
+                                  flags, immed, keep_bp=False, cb_base=None, wait_ms=25):
+        """Create a wl_buffer from `bp` (via `create_immed` or async `create` +
+        `created` event), attach, damage and commit it on `surf`."""
+        dbuf = s.n(dbuf_base)
+        if immed:
+            s.req("%s.create_immed" % bp, "new:" + dbuf,
+                  "i:%d" % bw, "i:%d" % bh, "u:%d" % fourcc, "u:%d" % flags)
+        else:
+            s.req("%s.create" % bp, "i:%d" % bw, "i:%d" % bh,
+                  "u:%d" % fourcc, "u:%d" % flags)
+            s.rt(c)
+            s.add("name", dbuf, "o:$ev:%s.created.0" % bp)
+        if not keep_bp:
+            s.req("%s.destroy" % bp)
+        s.req("%s.attach" % surf, "o:" + dbuf, "i:0", "i:0")
+        s.req("%s.damage_buffer" % surf, "i:0", "i:0", "i:%d" % bw, "i:%d" % bh)
+        if cb_base:
+            s.req("%s.frame" % surf, "new:" + s.n(cb_base))
+        s.req("%s.commit" % surf)
+        s.rt(c)
+        if wait_ms > 0:
+            s.wait(wait_ms)
+            s.rt(c)
+        return dbuf
+
     def _dmabuf(self, s, free, xfree):
-        """zwp_linux_dmabuf_v1: default and surface feedback plus buffer
-        params with plausible DRM fourcc formats, strides and modifiers."""
+        """zwp_linux_dmabuf_v1: Stage 1 builds a valid DMA-BUF (~90%
+        `h:udmabuf`, 1/2/3 planes, async `create` via `created` event or
+        `create_immed`) and attaches, damages and commits it on a mapped
+        surface so it reaches rendering. Stage 2 then mutates one field or
+        lifecycle aspect on top of that rendering program."""
         rng = s.rng
         c = free[0]
         s.add("connect", c)
-        ver = min(5, self.gl.get("zwp_linux_dmabuf_v1", 4))
+        max_ver = min(5, self.gl.get("zwp_linux_dmabuf_v1", 4))
+        ver = min(rng.choice([2, 3]), max_ver) if (max_ver >= 4 and rng.random() < 0.1) else max_ver
         dmabuf = s.bind(c, "dmabuf", "zwp_linux_dmabuf_v1", ver)
         w = self._window(s, c, "dw", full=False)
         fbs = []
@@ -1865,37 +1958,250 @@ class ProtoGen:
                 s.req("%s.get_surface_feedback" % dmabuf, "new:" + sfb, "o:" + w.surf)
                 fbs.append(sfb)
             s.rt(c)
-        n_params = rng.randint(1, 2)
-        for i in range(n_params):
-            bp = s.n("bp%d" % i)
-            s.req("%s.create_params" % dmabuf, "new:" + bp)
-            fourcc, bpp, planes = rng.choice(DMABUF_FORMATS)
-            bw, bh = rng.choice(DMABUF_SIZES)
-            mhi, mlo = rng.choice(DMABUF_MODS)
-            stride = bw * bpp
-            p0_size = stride * bh
-            fd_size = p0_size * (2 if planes > 1 else 1)
-            fd_kind = "udmabuf" if (self.dmabuf and rng.random() < 0.6) else "shm"
-            s.req("%s.add" % bp, "h:%s:%d" % (fd_kind, fd_size), "u:0", "u:0",
-                  "u:%d" % stride, "u:%d" % mhi, "u:%d" % mlo)
-            if planes > 1:
-                s.req("%s.add" % bp, "h:%s:%d" % (fd_kind, fd_size), "u:1", "u:%d" % p0_size,
-                      "u:%d" % stride, "u:%d" % mhi, "u:%d" % mlo)
-            flags = rng.choice([0, 0, 0, 1])  # 0 or Y_INVERT
-            immed = (i == n_params - 1 and ver >= 2 and rng.random() < 0.25)
-            if immed:
-                dbuf = s.n("dbuf%d" % i)
-                s.req("%s.create_immed" % bp, "new:" + dbuf,
-                      "i:%d" % bw, "i:%d" % bh, "u:%d" % fourcc, "u:%d" % flags)
-                s.req("%s.attach" % w.surf, "o:" + dbuf, "i:0", "i:0")
-                s.req("%s.commit" % w.surf)
-                s.req("%s.destroy" % bp)
+
+        # -- Stage 1: valid GPU buffer that reaches rendering --
+        fourcc, bpp, planes = rng.choice(DMABUF_FORMATS)
+        bw, bh = rng.choice(DMABUF_SIZES)
+        mhi, mlo = rng.choice(DMABUF_MODS)
+        fill = "3c" if fourcc == 0x48344241 else rng.choice(["44", "55", "66", "aa", "cc"])
+        plane_specs = _dmabuf_planes(bpp, planes, bw, bh)
+        use_udma = self.dmabuf and rng.random() < 0.9
+        fd_kind = "udmabuf" if use_udma else rng.choice(["shm", "shm", "pipe_r"])
+        mut = rng.choice(DMABUF_MUTATIONS) if (use_udma and rng.random() < 0.85) else None
+        immed = ver >= 2 and rng.random() < 0.4
+        keep_bp0 = (mut == "destroy_committed") and rng.random() < 0.45
+
+        bp0 = s.n("bp0")
+        s.req("%s.create_params" % dmabuf, "new:" + bp0)
+        self._dmabuf_add_planes(s, bp0, plane_specs, fd_kind, fill, mhi, mlo)
+        flags0 = rng.choice([0, 0, 1, 16]) if not use_udma else 0
+        dbuf0 = self._dmabuf_create_and_commit(
+            s, c, w.surf, bp0, "dbuf0", bw, bh, fourcc, flags0,
+            immed=immed, keep_bp=keep_bp0, cb_base="cb0", wait_ms=25 if use_udma else 0)
+        dbuf0_alive = True
+        bp0_alive = keep_bp0
+
+        # -- Stage 2: change exactly one thing on the rendering program --
+        if mut == "plane_gap":
+            bp1 = s.n("bp1")
+            s.req("%s.create_params" % dmabuf, "new:" + bp1)
+            s0, sz0 = plane_specs[0][1], plane_specs[0][2]
+            sub = rng.choice(["gap_0_2", "no_plane0", "gap_0_1_3",
+                              "idx_oob", "dup_plane", "zero_planes"])
+            if sub == "gap_0_2":
+                s.req("%s.add" % bp1, _dmabuf_fd("udmabuf", sz0, fill),
+                      "u:0", "u:0", "u:%d" % s0, "u:%d" % mhi, "u:%d" % mlo)
+                s.req("%s.add" % bp1, _dmabuf_fd("udmabuf", sz0, fill),
+                      "u:2", "u:0", "u:%d" % s0, "u:%d" % mhi, "u:%d" % mlo)
+                if rng.random() < 0.5:
+                    s.req("%s.create" % bp1, "i:%d" % bw, "i:%d" % bh, "u:%d" % fourcc, "u:0")
+            elif sub == "no_plane0":
+                s.req("%s.add" % bp1, _dmabuf_fd("udmabuf", sz0, fill),
+                      "u:1", "u:0", "u:%d" % s0, "u:%d" % mhi, "u:%d" % mlo)
+                if rng.random() < 0.5:
+                    s.req("%s.create" % bp1, "i:%d" % bw, "i:%d" % bh, "u:%d" % fourcc, "u:0")
+            elif sub == "gap_0_1_3":
+                for pidx in (0, 1, 3):
+                    s.req("%s.add" % bp1, _dmabuf_fd("udmabuf", sz0, fill),
+                          "u:%d" % pidx, "u:0", "u:%d" % s0, "u:%d" % mhi, "u:%d" % mlo)
+                s.req("%s.create" % bp1, "i:%d" % bw, "i:%d" % bh, "u:%d" % fourcc, "u:0")
+            elif sub == "idx_oob":
+                s.req("%s.add" % bp1, _dmabuf_fd("udmabuf", sz0, fill),
+                      "u:4", "u:0", "u:%d" % s0, "u:%d" % mhi, "u:%d" % mlo)
+            elif sub == "dup_plane":
+                for _ in range(2):
+                    s.req("%s.add" % bp1, _dmabuf_fd("udmabuf", sz0, fill),
+                          "u:0", "u:0", "u:%d" % s0, "u:%d" % mhi, "u:%d" % mlo)
+            else:  # zero_planes
+                s.req("%s.create" % bp1, "i:%d" % bw, "i:%d" % bh, "u:%d" % fourcc, "u:0")
+            s.req("%s.destroy" % bp1)
+            s.rt(c)
+
+        elif mut == "offset_stride_limit":
+            bp1 = s.n("bp1")
+            s.req("%s.create_params" % dmabuf, "new:" + bp1)
+            s0, sz0 = plane_specs[0][1], plane_specs[0][2]
+            alloc0 = _page_align(sz0)
+            sub = rng.choice([
+                "off_stride_ovf", "off_height_ovf", "stride_zero",
+                "off_gt_size", "off_stride_gt_size", "off_height_gt_size",
+                "unaligned_stride", "nonzero_offset",
+            ])
+            if sub == "off_stride_ovf":
+                p0_fd, p0_off, p0_st = sz0, 0xfffff000, 0x2000
+            elif sub == "off_height_ovf":
+                p0_fd, p0_off, p0_st = sz0, 0, (0xffffffff // bh) + 256
+            elif sub == "stride_zero":
+                p0_fd, p0_off, p0_st = sz0, 0, 0
+            elif sub == "off_gt_size":
+                p0_fd, p0_off, p0_st = sz0, alloc0 + 4096, s0
+            elif sub == "off_stride_gt_size":
+                p0_fd, p0_off, p0_st = sz0, alloc0 - 64, s0
+            elif sub == "off_height_gt_size":
+                p0_fd, p0_off, p0_st = sz0, 4096, s0
+            elif sub == "unaligned_stride":
+                p0_st = bw * bpp + 4
+                p0_fd, p0_off = max(4096, p0_st * bh), 0
+            else:  # nonzero_offset
+                p0_off, p0_st, p0_fd = 4096, s0, sz0 + 4096
+            s.req("%s.add" % bp1, _dmabuf_fd("udmabuf", p0_fd, fill),
+                  "u:0", "u:%d" % p0_off, "u:%d" % p0_st, "u:%d" % mhi, "u:%d" % mlo)
+            for pidx, stride, sz in plane_specs[1:]:
+                s.req("%s.add" % bp1, _dmabuf_fd("udmabuf", sz, fill),
+                      "u:%d" % pidx, "u:0", "u:%d" % stride, "u:%d" % mhi, "u:%d" % mlo)
+            if sub in ("unaligned_stride", "nonzero_offset"):
+                dbuf1 = self._dmabuf_create_and_commit(
+                    s, c, w.surf, bp1, "dbuf1", bw, bh, fourcc, 0,
+                    immed=(ver >= 2 and rng.random() < 0.5), cb_base="cb1", wait_ms=20)
+                s.req("%s.destroy" % dbuf1)
+            else:
+                s.req("%s.create" % bp1, "i:%d" % bw, "i:%d" % bh, "u:%d" % fourcc, "u:0")
+                s.req("%s.destroy" % bp1)
+                s.rt(c)
+
+        elif mut == "modifier":
+            bp1 = s.n("bp1")
+            s.req("%s.create_params" % dmabuf, "new:" + bp1)
+            choices = ["flip_valid", "unsupported"] + (["mismatch_planes"] if planes > 1 else [])
+            sub = rng.choice(choices)
+            if sub == "mismatch_planes":
+                alt_hi, alt_lo = DMABUF_MODS[1] if (mhi, mlo) == DMABUF_MODS[0] else DMABUF_MODS[0]
+                pidx0, st0, sz0 = plane_specs[0]
+                pidx1, st1, sz1 = plane_specs[1]
+                s.req("%s.add" % bp1, _dmabuf_fd("udmabuf", sz0, fill),
+                      "u:%d" % pidx0, "u:0", "u:%d" % st0, "u:%d" % mhi, "u:%d" % mlo)
+                s.req("%s.add" % bp1, _dmabuf_fd("udmabuf", sz1, fill),
+                      "u:%d" % pidx1, "u:0", "u:%d" % st1, "u:%d" % alt_hi, "u:%d" % alt_lo)
+                s.req("%s.destroy" % bp1)
                 s.rt(c)
             else:
-                s.req("%s.create" % bp, "i:%d" % bw, "i:%d" % bh,
-                      "u:%d" % fourcc, "u:%d" % flags)
+                if sub == "flip_valid":
+                    nhi, nlo = DMABUF_MODS[1] if (mhi, mlo) == DMABUF_MODS[0] else DMABUF_MODS[0]
+                else:
+                    nhi, nlo = rng.choice(DMABUF_BAD_MODS)
+                self._dmabuf_add_planes(s, bp1, plane_specs, "udmabuf", fill, nhi, nlo)
+                dbuf1 = self._dmabuf_create_and_commit(
+                    s, c, w.surf, bp1, "dbuf1", bw, bh, fourcc, 0,
+                    immed=(ver >= 2 and rng.random() < 0.5), cb_base="cb1", wait_ms=20)
+                s.req("%s.destroy" % dbuf1)
+
+        elif mut == "size_mismatch":
+            bp1 = s.n("bp1")
+            s.req("%s.create_params" % dmabuf, "new:" + bp1)
+            self._dmabuf_add_planes(s, bp1, plane_specs, "udmabuf", fill, mhi, mlo)
+            s0, sz0 = plane_specs[0][1], plane_specs[0][2]
+            alloc0 = _page_align(sz0)
+            sub = rng.choice(["tall", "wide", "zero_neg", "crop"])
+            if sub == "tall":
+                mw, mh = bw, (alloc0 // s0) + 2
+                s.req("%s.create" % bp1, "i:%d" % mw, "i:%d" % mh, "u:%d" % fourcc, "u:0")
+                s.req("%s.destroy" % bp1)
                 s.rt(c)
-                s.req("%s.destroy" % bp)
+            elif sub == "zero_neg":
+                mw, mh = rng.choice([(0, bh), (bw, 0), (-1, bh), (bw, -1)])
+                s.req("%s.create" % bp1, "i:%d" % mw, "i:%d" % mh, "u:%d" % fourcc, "u:0")
+                s.req("%s.destroy" % bp1)
+                s.rt(c)
+            else:
+                mw, mh = (bw * 2, bh) if sub == "wide" else (max(32, bw // 2), max(32, bh // 2))
+                dbuf1 = self._dmabuf_create_and_commit(
+                    s, c, w.surf, bp1, "dbuf1", mw, mh, fourcc, 0,
+                    immed=(ver >= 2 and rng.random() < 0.5), cb_base="cb1", wait_ms=20)
+                s.req("%s.destroy" % dbuf1)
+
+        elif mut == "destroy_committed":
+            if bp0_alive:
+                if rng.random() < 0.35:
+                    # reuse already-used params (ALREADY_USED in add or create)
+                    if rng.random() < 0.5:
+                        s0, sz0 = plane_specs[0][1], plane_specs[0][2]
+                        s.req("%s.add" % bp0, _dmabuf_fd("udmabuf", sz0, fill),
+                              "u:0", "u:0", "u:%d" % s0, "u:%d" % mhi, "u:%d" % mlo)
+                    else:
+                        s.req("%s.create" % bp0, "i:%d" % bw, "i:%d" % bh,
+                              "u:%d" % fourcc, "u:0")
+                s.req("%s.destroy" % bp0)
+                bp0_alive = False
+                s.rt(c)
+            elif rng.random() < 0.35:
+                # destroy unused params with planes added while dbuf0 stays committed
+                bp1 = s.n("bp1")
+                s.req("%s.create_params" % dmabuf, "new:" + bp1)
+                self._dmabuf_add_planes(s, bp1, plane_specs, "udmabuf", fill, mhi, mlo)
+                s.req("%s.destroy" % bp1)
+                s.rt(c)
+            # destroy wl_buffer while still committed on w.surf, then re-commit damage
+            s.req("%s.destroy" % dbuf0)
+            dbuf0_alive = False
+            s.rt(c)
+            s.req("%s.damage_buffer" % w.surf, "i:0", "i:0", "i:%d" % bw, "i:%d" % bh)
+            s.req("%s.commit" % w.surf)
+            s.rt(c)
+            s.wait(20)
+            s.rt(c)
+
+        elif mut == "swap_shm":
+            sbuf = s.n("sbuf")
+            s.req("%s.create_buffer" % s.pools[c], "new:" + sbuf, "i:0",
+                  "i:%d" % bw, "i:%d" % bh, "i:%d" % STRIDE, "u:1")
+            s.req("%s.attach" % w.surf, "o:" + sbuf, "i:0", "i:0")
+            s.req("%s.damage_buffer" % w.surf, "i:0", "i:0", "i:%d" % bw, "i:%d" % bh)
+            s.req("%s.commit" % w.surf)
+            s.rt(c)
+            s.wait(20)
+            s.rt(c)
+            if rng.random() < 0.5:
+                # swap back to the existing dmabuf (exercises buffer/texture reuse)
+                s.req("%s.attach" % w.surf, "o:" + dbuf0, "i:0", "i:0")
+                s.req("%s.damage_buffer" % w.surf, "i:0", "i:0", "i:%d" % bw, "i:%d" % bh)
+                s.req("%s.commit" % w.surf)
+                s.rt(c)
+                s.wait(20)
+                s.rt(c)
+            else:
+                # swap to a second dmabuf of a different format
+                alt_fmts = [f for f in DMABUF_FORMATS if f[0] != fourcc]
+                f2, bpp2, pl2 = rng.choice(alt_fmts)
+                fill2 = "3c" if f2 == 0x48344241 else "99"
+                bp1 = s.n("bp1")
+                s.req("%s.create_params" % dmabuf, "new:" + bp1)
+                self._dmabuf_add_planes(s, bp1, _dmabuf_planes(bpp2, pl2, bw, bh),
+                                        "udmabuf", fill2, mhi, mlo)
+                dbuf1 = self._dmabuf_create_and_commit(
+                    s, c, w.surf, bp1, "dbuf1", bw, bh, f2, 0,
+                    immed=(ver >= 2 and rng.random() < 0.5), cb_base="cb1", wait_ms=20)
+                s.req("%s.destroy" % dbuf1)
+            s.req("%s.destroy" % sbuf)
+
+        elif mut == "viewport_transform":
+            tr = rng.choice([1, 2, 3, 4, 5, 6, 7])
+            sc = rng.choice([1, 1, 2])
+            s.req("%s.set_buffer_transform" % w.surf, "i:%d" % tr)
+            if sc > 1:
+                s.req("%s.set_buffer_scale" % w.surf, "i:%d" % sc)
+            vp = None
+            if "wp_viewporter" in self.gl:
+                vpm = s.glob(c, "vpm", "wp_viewporter", 1)
+                vp = s.n("vp")
+                s.req("%s.get_viewport" % vpm, "new:" + vp, "o:" + w.surf)
+                side = min(bw, bh) // sc
+                s.req("%s.set_source" % vp, "f:4", "f:4",
+                      "f:%d" % (side - 8), "f:%d" % (side - 8))
+                dw, dh = rng.choice([(64, 64), (160, 120), (256, 192), (320, 200)])
+                s.req("%s.set_destination" % vp, "i:%d" % dw, "i:%d" % dh)
+            s.req("%s.damage_buffer" % w.surf, "i:0", "i:0", "i:%d" % bw, "i:%d" % bh)
+            s.req("%s.frame" % w.surf, "new:" + s.n("cb1"))
+            s.req("%s.commit" % w.surf)
+            s.rt(c)
+            s.wait(25)
+            s.rt(c)
+            if vp:
+                s.req("%s.destroy" % vp)
+
+        if bp0_alive:
+            s.req("%s.destroy" % bp0)
+        if dbuf0_alive:
+            s.req("%s.destroy" % dbuf0)
         for fb in fbs:
             s.req("%s.destroy" % fb)
         s.req("%s.destroy" % dmabuf)

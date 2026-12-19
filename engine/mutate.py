@@ -55,9 +55,19 @@ DRM_FORMATS = (
 )
 # (modifier_hi, modifier_lo): DRM_FORMAT_MOD_LINEAR and DRM_FORMAT_MOD_INVALID
 DRM_MODIFIERS = ((0, 0), (0x00ffffff, 0xffffffff))
+DRM_BAD_MODIFIERS = ((0x02000000, 1), (0x01000000, 1), (0, 1))
 DMABUF_DIMS = (16, 64, 128, 256, 320, 640, 1280, 1920)
 DMABUF_STRIDES = (64, 256, 512, 1024, 1280, 2560, 5120, 7680)
 DMABUF_OFFSETS = (0, 0, 0, 4096, 65536)
+DMABUF_MUTATIONS = (
+    "plane_gap",
+    "offset_stride_limit",
+    "modifier",
+    "size_mismatch",
+    "destroy_committed",
+    "swap_shm",
+    "viewport_transform",
+)
 # CIE 1931 xy coords scaled by 1e6 (sRGB/BT.709, Display P3, BT.2020)
 COLOR_CIE_COORDS = {
     "r_x": (640000, 680000, 708000),
@@ -167,6 +177,8 @@ class Mutator:
             # last, so that weight 0 draws exactly what it drew before
             (txn.weight if txn else 0, self.m_txn),
             (proto.weight if proto else 0, self.m_proto),
+            (4 if (self.dmabuf and "zwp_linux_dmabuf_v1" in self.model.globals) else 0,
+             self.m_dmabuf_mutate),
         ]
 
     # -- entry points -------------------------------------------------------
@@ -871,6 +883,247 @@ class Mutator:
         (engine/protogen.py)."""
         if self.proto:
             self.proto.mutate(prog, self.rng, self)
+
+    def m_dmabuf_mutate(self, prog, kind=None):
+        """Second-stage targeted mutation on a program that already creates
+        and attaches a DMA-BUF: change exactly one attribute or lifecycle
+        step (plane index gap, offset/stride limit, modifier, size mismatch,
+        destroy buffer/params while committed, dmabuf<->shm swap, or
+        viewport/transform)."""
+        if not (self.dmabuf and "zwp_linux_dmabuf_v1" in self.model.globals):
+            return
+        st_full = self._state(prog)
+        # Collect params with .add and .create/.create_immed ops, plus any
+        # created wl_buffer and its wl_surface.attach site.
+        adds, creates, bufs = {}, {}, {}
+        for i, l in enumerate(prog.lines):
+            if l.kind == "req" and l.fields and "." in l.fields[0]:
+                obj, _, meth = l.fields[0].partition(".")
+                if meth == "add" and len(l.fields) == 7:
+                    o = st_full.objs.get(obj)
+                    if o and o.iface == "zwp_linux_buffer_params_v1":
+                        adds.setdefault(obj, []).append((i, l))
+                elif meth in ("create", "create_immed") and len(l.fields) >= 5:
+                    o = st_full.objs.get(obj)
+                    if o and o.iface == "zwp_linux_buffer_params_v1":
+                        creates[obj] = (i, l, meth)
+                        if meth == "create_immed" and l.fields[1].startswith("new:"):
+                            bufs[obj] = l.fields[1][4:]
+            elif l.kind == "name" and len(l.fields) == 2 and l.fields[1].startswith("o:$ev:"):
+                ev = l.fields[1][6:]
+                if ev.endswith(".created.0"):
+                    bp = ev[:-len(".created.0")]
+                    if bp in adds or bp in creates:
+                        bufs[bp] = l.fields[0]
+        cands = [bp for bp in adds if bp in creates]
+        if not cands:
+            return self.m_insert_request(prog)
+        bp = self.rng.choice(cands)
+        bp_adds = adds[bp]
+        cr_i, cr_line, cr_meth = creates[bp]
+        buf_nm = bufs.get(bp)
+        # Find the first attach + commit of buf_nm on a surface, if present.
+        attach_info = None
+        if buf_nm:
+            for i, l in enumerate(prog.lines):
+                if l.kind == "req" and len(l.fields) >= 2 and l.fields[0].endswith(".attach"):
+                    if l.fields[1] == "o:" + buf_nm:
+                        surf = l.fields[0].rsplit(".", 1)[0]
+                        commit_i = None
+                        for j in range(i + 1, len(prog.lines)):
+                            lj = prog.lines[j]
+                            if lj.kind == "req" and lj.fields and lj.fields[0] == surf + ".commit":
+                                commit_i = j
+                                break
+                        attach_info = (i, surf, commit_i)
+                        break
+
+        avail = ["plane_gap", "offset_stride_limit", "modifier", "size_mismatch"]
+        if attach_info is not None:
+            avail += ["destroy_committed", "swap_shm", "viewport_transform"]
+        mut = kind if kind in DMABUF_MUTATIONS else self.rng.choice(avail)
+        if mut in ("destroy_committed", "swap_shm", "viewport_transform") and attach_info is None:
+            mut = self.rng.choice(["plane_gap", "offset_stride_limit", "modifier", "size_mismatch"])
+
+        if mut == "plane_gap":
+            ai, al = self.rng.choice(bp_adds)
+            sub = self.rng.choice(["set_gap", "dup_plane", "add_gap"])
+            if sub == "set_gap":
+                al.set_field(2, "u:%d" % self.rng.choice([1, 2, 3, 4]))
+            elif sub == "dup_plane":
+                dup = al.copy()
+                prog.lines.insert(ai + 1, dup)
+            else:
+                extra = al.copy()
+                extra.set_field(2, "u:%d" % self.rng.choice([2, 3]))
+                prog.lines.insert(ai + 1, extra)
+            return
+
+        if mut == "offset_stride_limit":
+            _, al = self.rng.choice(bp_adds)
+            sub = self.rng.choice([
+                "off_stride_ovf", "stride_zero", "off_big",
+                "off_page", "unaligned_stride", "stride_ovf",
+            ])
+            if sub == "off_stride_ovf":
+                al.set_field(3, "u:%d" % 0xfffff000)
+                al.set_field(4, "u:%d" % 0x2000)
+            elif sub == "stride_zero":
+                al.set_field(4, "u:0")
+            elif sub == "off_big":
+                al.set_field(3, "u:%d" % self.rng.choice([65536, 1048576, 16777216]))
+            elif sub == "off_page":
+                al.set_field(3, "u:4096")
+            elif sub == "unaligned_stride":
+                try:
+                    cur = int(al.fields[4][2:])
+                except ValueError:
+                    cur = 256
+                al.set_field(4, "u:%d" % max(4, cur + 4))
+            else:  # stride_ovf
+                al.set_field(4, "u:%d" % 0x10000000)
+            return
+
+        if mut == "modifier":
+            if len(bp_adds) > 1 and self.rng.random() < 0.35:
+                # mismatch modifier on one plane
+                _, al = self.rng.choice(bp_adds)
+                hi, lo = self.rng.choice(DRM_MODIFIERS + DRM_BAD_MODIFIERS)
+                al.set_field(5, "u:%d" % hi)
+                al.set_field(6, "u:%d" % lo)
+            else:
+                cur = (int(bp_adds[0][1].fields[5][2:]), int(bp_adds[0][1].fields[6][2:]))
+                pool = [m for m in DRM_MODIFIERS + DRM_BAD_MODIFIERS if m != cur]
+                hi, lo = self.rng.choice(pool)
+                for _, al in bp_adds:
+                    al.set_field(5, "u:%d" % hi)
+                    al.set_field(6, "u:%d" % lo)
+            return
+
+        if mut == "size_mismatch":
+            # create: [bp.create, i:w, i:h, u:fmt, u:flags]
+            # create_immed: [bp.create_immed, new:buf, i:w, i:h, u:fmt, u:flags]
+            wi = 2 if cr_meth == "create_immed" else 1
+            hi = wi + 1
+            try:
+                bw, bh = int(cr_line.fields[wi][2:]), int(cr_line.fields[hi][2:])
+            except ValueError:
+                bw, bh = 128, 128
+            sub = self.rng.choice(["tall", "wide", "zero_neg", "half"])
+            if sub == "tall":
+                cr_line.set_field(hi, "i:%d" % (bh + self.rng.choice([32, 128, 512])))
+            elif sub == "wide":
+                cr_line.set_field(wi, "i:%d" % (bw * 2))
+            elif sub == "zero_neg":
+                if self.rng.random() < 0.5:
+                    cr_line.set_field(wi, "i:%d" % self.rng.choice([0, -1]))
+                else:
+                    cr_line.set_field(hi, "i:%d" % self.rng.choice([0, -1]))
+            else:
+                cr_line.set_field(wi, "i:%d" % max(16, bw // 2))
+                cr_line.set_field(hi, "i:%d" % max(16, bh // 2))
+            return
+
+        att_i, surf, commit_i = attach_info
+        after = (commit_i + 1) if commit_i is not None else (att_i + 1)
+        st_at = self._state(prog, upto=after)
+        surf_obj = st_at.objs.get(surf)
+        client = surf_obj.client if surf_obj else None
+        if not client:
+            return
+
+        if mut == "destroy_committed":
+            if self.rng.random() < 0.35:
+                # Move bp.destroy after commit (or insert one if absent)
+                bp_dest = [i for i, l in enumerate(prog.lines)
+                           if l.kind == "req" and l.fields == [bp + ".destroy"]]
+                if bp_dest and bp_dest[0] < after:
+                    ln = prog.lines.pop(bp_dest[0])
+                    prog.lines.insert(after - 1, ln)
+                    return
+            # Drop any later buf_nm.destroy so we move destruction right after commit
+            for j in range(len(prog.lines) - 1, after - 1, -1):
+                if prog.lines[j].kind == "req" and prog.lines[j].fields == [buf_nm + ".destroy"]:
+                    del prog.lines[j]
+            # Destroy buffer right after commit while committed, then damage+commit
+            ins = [
+                Line("req", ["%s.destroy" % buf_nm]),
+                Line("roundtrip", [client]),
+                Line("req", ["%s.damage_buffer" % surf, "i:0", "i:0", "i:64", "i:64"]),
+                Line("req", ["%s.commit" % surf]),
+                Line("roundtrip", [client]),
+            ]
+            prog.lines[after:after] = ins
+            return
+
+        if mut == "swap_shm":
+            pools = st_at.live_objs(client=client, iface="wl_shm_pool")
+            ins = []
+            if pools:
+                pool_nm = pools[0].name
+            elif "wl_shm" in self.model.globals:
+                shms = st_at.live_objs(client=client, iface="wl_shm")
+                if shms:
+                    shm_nm = shms[0].name
+                else:
+                    shm_nm = self._fresh_name(prog, "shm")
+                    ins.append(Line("bind", [client, shm_nm, "wl_shm", "1"]))
+                pool_nm = self._fresh_name(prog, "pool")
+                ins.append(Line("req", ["%s.create_pool" % shm_nm, "new:" + pool_nm,
+                                        "h:shm:262144:80", "i:262144"]))
+            else:
+                return
+            sb = self._fresh_name(prog, "dshm")
+            ins += [
+                Line("req", ["%s.create_buffer" % pool_nm, "new:" + sb,
+                             "i:0", "i:64", "i:64", "i:256", "u:1"]),
+                Line("req", ["%s.attach" % surf, "o:" + sb, "i:0", "i:0"]),
+                Line("req", ["%s.damage_buffer" % surf, "i:0", "i:0", "i:64", "i:64"]),
+                Line("req", ["%s.commit" % surf]),
+                Line("roundtrip", [client]),
+                Line("wait", ["20"]),
+                Line("req", ["%s.attach" % surf, "o:" + buf_nm, "i:0", "i:0"]),
+                Line("req", ["%s.damage_buffer" % surf, "i:0", "i:0", "i:64", "i:64"]),
+                Line("req", ["%s.commit" % surf]),
+                Line("roundtrip", [client]),
+                Line("req", ["%s.destroy" % sb]),
+            ]
+            prog.lines[after:after] = ins
+            return
+
+        # mut == "viewport_transform"
+        tr = self.rng.choice([1, 2, 3, 4, 5, 6, 7])
+        ins = [Line("req", ["%s.set_buffer_transform" % surf, "i:%d" % tr])]
+        vp = None
+        has_live_vp = any(
+            l.kind == "req" and len(l.fields) == 3
+            and l.fields[0].endswith(".get_viewport")
+            and l.fields[2] == "o:" + surf
+            and l.fields[1].startswith("new:")
+            and st_at.objs.get(l.fields[1][4:]) and st_at.objs[l.fields[1][4:]].alive
+            for l in prog.lines[:after])
+        if "wp_viewporter" in self.model.globals and not has_live_vp:
+            vpms = st_at.live_objs(client=client, iface="wp_viewporter")
+            if vpms:
+                vpm_nm = vpms[0].name
+            else:
+                vpm_nm = self._fresh_name(prog, "vpm")
+                ins.append(Line("bind", [client, vpm_nm, "wp_viewporter", "1"]))
+            vp = self._fresh_name(prog, "dvp")
+            dw, dh = self.rng.choice([(64, 64), (160, 120), (256, 192)])
+            ins += [
+                Line("req", ["%s.get_viewport" % vpm_nm, "new:" + vp, "o:" + surf]),
+                Line("req", ["%s.set_destination" % vp, "i:%d" % dw, "i:%d" % dh]),
+            ]
+        ins += [
+            Line("req", ["%s.damage_buffer" % surf, "i:0", "i:0", "i:64", "i:64"]),
+            Line("req", ["%s.commit" % surf]),
+            Line("roundtrip", [client]),
+            Line("wait", ["20"]),
+        ]
+        if vp:
+            ins.append(Line("req", ["%s.destroy" % vp]))
+        prog.lines[after:after] = ins
 
     def m_time_wait(self, prog):
         """Insert a short time-dependent sequence (key repeat, urgency timer,
