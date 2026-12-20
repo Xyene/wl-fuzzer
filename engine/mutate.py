@@ -179,6 +179,7 @@ class Mutator:
             (proto.weight if proto else 0, self.m_proto),
             (4 if (self.dmabuf and "zwp_linux_dmabuf_v1" in self.model.globals) else 0,
              self.m_dmabuf_mutate),
+            (3, self.m_shm_fd),
         ]
 
     # -- entry points -------------------------------------------------------
@@ -637,13 +638,32 @@ class Mutator:
     def m_mutate_arg(self, prog):
         reqs = [(i, l) for i, l in enumerate(prog.lines)
                 if (l.kind in ("req", "rawreq") and len(l.fields) > 1)
-                or (l.kind == "syncobj_signal" and len(l.fields) == 2)]
+                or (l.kind == "syncobj_signal" and len(l.fields) == 2)
+                or (l.kind in ("fd_trunc", "fd_grow") and len(l.fields) >= 2)
+                or (l.kind == "fd_write" and len(l.fields) >= 3)]
         if not reqs:
             return
         i, line = self.rng.choice(reqs)
         if line.kind == "syncobj_signal":
             pt = self.rng.choice([0, 1, 2, 3, 4, 8, 16, (1 << 32) + 1])
             line.set_field(1, str(pt))
+            return
+        if line.kind in ("fd_trunc", "fd_grow"):
+            sz = self.rng.choice([0, 1, 16, 100, 1536, 3072, 4096, 8192, 65536, 131072])
+            line.set_field(1, str(sz))
+            if line.kind == "fd_grow" and len(line.fields) >= 3:
+                line.set_field(2, self.rng.choice(["00", "40", "44", "80", "cc", "ff"]))
+            return
+        if line.kind == "fd_write":
+            off = self.rng.choice([0, 0, 16, 36, 64, 4096])
+            line.set_field(1, str(off))
+            if len(line.fields) == 3 and line.fields[2].startswith("a:"):
+                line.set_field(2, "a:" + self.rng.choice(
+                    ["00000000", "deadbeef", "61637370", "ffffffff", "786b625f"]))
+            elif len(line.fields) >= 4:
+                ln = self.rng.choice([1, 16, 64, 1024, 4096])
+                line.set_field(2, str(ln))
+                line.set_field(3, self.rng.choice(["00", "41", "80", "aa", "cc", "ff"]))
             return
         # field 0 is NAME.request / NAME; for rawreq field 1 is the bare opcode.
         start = 2 if line.kind == "rawreq" else 1
@@ -1124,6 +1144,399 @@ class Mutator:
         if vp:
             ins.append(Line("req", ["%s.destroy" % vp]))
         prog.lines[after:after] = ins
+
+    def m_shm_fd(self, prog, mode=None):
+        """Exercise named shared-memory fds (fd_shm / h:$NAME / fd_trunc /
+        fd_grow / fd_write / fd_close) across shm pools, keymaps, gamma tables
+        and ICC profiles, including shrinking before and after commit."""
+        st_full = self._state(prog)
+        # Mode A: upgrade an existing shm/keymap/gamma/icc request in place.
+        if mode is None or mode == "inplace":
+            cands = []
+            for i, l in enumerate(prog.lines):
+                if l.kind != "req" or not l.fields or "." not in l.fields[0]:
+                    continue
+                obj, _, meth = l.fields[0].partition(".")
+                o = st_full.objs.get(obj)
+                if not o or not o.iface:
+                    continue
+                if o.iface == "wl_shm" and meth == "create_pool" and len(l.fields) == 4:
+                    if l.fields[2].startswith(("h:shm:", "h:$")):
+                        cands.append(("pool", i, l, o.client))
+                elif o.iface == "zwp_virtual_keyboard_v1" and meth == "keymap" and len(l.fields) == 4:
+                    if l.fields[2] == "h:keymap" or l.fields[2].startswith("h:$"):
+                        cands.append(("keymap", i, l, o.client))
+                elif o.iface == "zwlr_gamma_control_v1" and meth == "set_gamma" and len(l.fields) == 2:
+                    if l.fields[1].startswith(("h:shm:", "h:$")):
+                        cands.append(("gamma", i, l, o.client))
+                elif o.iface == "wp_image_description_creator_icc_v1" and meth == "set_icc_file" and len(l.fields) == 4:
+                    if l.fields[1].startswith(("h:shm:", "h:$")):
+                        cands.append(("icc", i, l, o.client))
+            if cands and (mode == "inplace" or self.rng.random() < 0.5):
+                kind, idx, line, client = self.rng.choice(cands)
+                if kind == "pool":
+                    fd_tok = line.fields[2]
+                    pool_nm = line.fields[1][4:] if line.fields[1].startswith("new:") else None
+                    try:
+                        sz = int(line.fields[3][2:])
+                    except ValueError:
+                        sz = 65536
+                    sz = max(4096, min(sz, 16 << 20))
+                    if fd_tok.startswith("h:$"):
+                        fd_nm = fd_tok[3:]
+                    else:
+                        fd_nm = self._fresh_name(prog, "mfd")
+                        prog.lines.insert(idx, Line("fd_shm", [fd_nm, str(sz), "80"]))
+                        idx += 1
+                        line.set_field(2, "h:$" + fd_nm)
+                    # Find a surface commit using a buffer from this pool, if any.
+                    bufs = set()
+                    surf_commit = None
+                    if pool_nm:
+                        for j in range(idx + 1, len(prog.lines)):
+                            lj = prog.lines[j]
+                            if lj.kind == "req" and lj.fields:
+                                if lj.fields[0] == pool_nm + ".create_buffer" and len(lj.fields) >= 2 and lj.fields[1].startswith("new:"):
+                                    bufs.add(lj.fields[1][4:])
+                                elif lj.fields[0].endswith(".attach") and len(lj.fields) >= 2 and lj.fields[1][2:] in bufs:
+                                    s_nm = lj.fields[0].rsplit(".", 1)[0]
+                                    for k in range(j + 1, len(prog.lines)):
+                                        lk = prog.lines[k]
+                                        if lk.kind == "req" and lk.fields and lk.fields[0] == s_nm + ".commit":
+                                            surf_commit = (k, s_nm)
+                                            break
+                                    if surf_commit:
+                                        break
+                    act = self.rng.choice(["shrink_before", "shrink_after", "grow_resize", "rewrite"])
+                    if act == "shrink_before" and surf_commit:
+                        ck, s_nm = surf_commit
+                        nsz = self.rng.choice([0, 1, 4096, max(0, sz // 2)])
+                        prog.lines.insert(ck, Line("fd_trunc", [fd_nm, str(nsz)]))
+                        ins_after = [Line("roundtrip", [client]), Line("wait", ["25"]),
+                                     Line("roundtrip", [client])]
+                        if self.rng.random() < 0.7:
+                            ins_after.append(Line("fd_close", [fd_nm]))
+                        prog.lines[ck + 2:ck + 2] = ins_after
+                    elif act == "shrink_after" and surf_commit:
+                        ck, s_nm = surf_commit
+                        nsz = self.rng.choice([0, 4096])
+                        ins = [Line("fd_trunc", [fd_nm, str(nsz)]),
+                               Line("wait", ["25"]),
+                               Line("req", ["%s.damage_buffer" % s_nm, "i:0", "i:0", "i:64", "i:64"]),
+                               Line("req", ["%s.commit" % s_nm]),
+                               Line("roundtrip", [client])]
+                        if self.rng.random() < 0.7:
+                            ins.append(Line("fd_close", [fd_nm]))
+                        prog.lines[ck + 1:ck + 1] = ins
+                    elif act == "grow_resize" and pool_nm and sz <= (8 << 20):
+                        nsz = min(16 << 20, sz + self.rng.choice([4096, 65536]))
+                        if self.rng.random() < 0.65:
+                            ins = [Line("fd_grow", [fd_nm, str(nsz), "44"]),
+                                   Line("req", ["%s.resize" % pool_nm, "i:%d" % nsz])]
+                        else:
+                            # resize pool larger than backing file, then shrink
+                            ins = [Line("req", ["%s.resize" % pool_nm, "i:%d" % nsz]),
+                                   Line("fd_trunc", [fd_nm, "4096"])]
+                        if self.rng.random() < 0.6:
+                            ins.append(Line("fd_close", [fd_nm]))
+                        prog.lines[idx + 1:idx + 1] = ins
+                    else:
+                        at_ins = (surf_commit[0] + 1) if surf_commit else (idx + 1)
+                        wlen = min(4096, sz)
+                        ins = [Line("fd_write", [fd_nm, "0", str(wlen), self.rng.choice(["44", "cc", "ff"])])]
+                        if self.rng.random() < 0.5:
+                            ins.append(Line("fd_trunc", [fd_nm, str(self.rng.choice([0, 4096]))]))
+                        if surf_commit:
+                            s_nm = surf_commit[1]
+                            ins += [Line("req", ["%s.damage_buffer" % s_nm, "i:0", "i:0", "i:64", "i:64"]),
+                                    Line("req", ["%s.commit" % s_nm]),
+                                    Line("wait", ["25"])]
+                        if self.rng.random() < 0.7:
+                            ins.append(Line("fd_close", [fd_nm]))
+                        prog.lines[at_ins:at_ins] = ins
+                    return
+                if kind == "keymap":
+                    fd_tok = line.fields[2]
+                    if fd_tok.startswith("h:$"):
+                        fd_nm = fd_tok[3:]
+                    else:
+                        fd_nm = self._fresh_name(prog, "kmfd")
+                        prog.lines.insert(idx, Line("fd_shm", [fd_nm, "keymap"]))
+                        idx += 1
+                        line.set_field(2, "h:$" + fd_nm)
+                    act = self.rng.choice(["trunc_before", "rewrite_before", "trunc_after"])
+                    if act == "trunc_before":
+                        prog.lines.insert(idx, Line("fd_trunc", [fd_nm, str(self.rng.choice([0, 16, 256]))]))
+                    elif act == "rewrite_before":
+                        prog.lines.insert(idx, Line("fd_write", [fd_nm, "0", "64", "41"]))
+                    else:
+                        prog.lines[idx + 1:idx + 1] = [
+                            Line("fd_trunc", [fd_nm, str(self.rng.choice([0, 16]))]),
+                            Line("fd_close", [fd_nm]),
+                        ]
+                    return
+                # gamma or icc in-place
+                fd_tok = line.fields[1]
+                if fd_tok.startswith("h:$"):
+                    fd_nm = fd_tok[3:]
+                else:
+                    fd_nm = self._fresh_name(prog, "gfd" if kind == "gamma" else "ifd")
+                    sz0 = 3072 if kind == "gamma" else 4096
+                    prog.lines.insert(idx, Line("fd_shm", [fd_nm, str(sz0), "80"]))
+                    idx += 1
+                    line.set_field(1, "h:$" + fd_nm)
+                act = self.rng.choice(["trunc", "grow", "write"])
+                if act == "trunc":
+                    prog.lines.insert(idx, Line("fd_trunc", [fd_nm, str(self.rng.choice([0, 64, 100]))]))
+                elif act == "grow":
+                    prog.lines.insert(idx, Line("fd_grow", [fd_nm, "8192", "44"]))
+                else:
+                    prog.lines.insert(idx, Line("fd_write", [fd_nm, "0", "64", "cc"]))
+                prog.lines.insert(idx + 2, Line("fd_close", [fd_nm]))
+                return
+
+        # Mode B: insert a self-contained named-shm-fd flow.
+        gl = self.model.globals
+        avail = []
+        if all(g in gl for g in ("wl_compositor", "xdg_wm_base", "wl_shm")):
+            avail.append(("shm_pool", 5))
+        if all(g in gl for g in ("zwp_virtual_keyboard_manager_v1", "wl_seat")):
+            avail.append(("keymap", 2))
+        if all(g in gl for g in ("zwlr_gamma_control_manager_v1", "wl_output")):
+            avail.append(("gamma", 2))
+        if "wp_color_manager_v1" in gl:
+            avail.append(("icc", 1))
+        if not avail:
+            return
+        if mode in ("shm_pool", "keymap", "gamma", "icc") and any(k == mode for k, _ in avail):
+            target = mode
+        else:
+            target = self.rng.choices([k for k, _ in avail], weights=[w for _, w in avail], k=1)[0]
+
+        at, st = self._pick_insert(prog)
+        taken = {l.fields[0] for l in prog.lines if l.kind == "connect" and l.fields}
+        free = [c for c in CLIENTS if c not in st.clients and c not in taken]
+        if free and (not st.usable_clients() or target in ("keymap", "icc") or self.rng.random() < 0.5):
+            client, new_cl = free[0], True
+        elif st.usable_clients():
+            client, new_cl = self.rng.choice(st.usable_clients()), False
+        else:
+            return
+        ins = []
+        if new_cl:
+            ins.append(Line("connect", [client]))
+
+        if target == "shm_pool":
+            comp = self._fresh_name(prog, "scomp")
+            wm = self._fresh_name(prog, "swm")
+            shm = self._fresh_name(prog, "sshm")
+            mfd = self._fresh_name(prog, "mfd")
+            pool = self._fresh_name(prog, "mpool")
+            buf = self._fresh_name(prog, "mbuf")
+            surf = self._fresh_name(prog, "msurf")
+            xs = self._fresh_name(prog, "mxs")
+            tl = self._fresh_name(prog, "mtl")
+            sub = self.rng.choice(
+                ["shrink_before", "shrink_after", "grow_resize", "rewrite_shrink"]
+                + (["screencopy_shrunk"] if all(g in gl for g in ("zwlr_screencopy_manager_v1", "wl_output")) else []))
+            if sub == "screencopy_shrunk":
+                out = self._fresh_name(prog, "mout")
+                scm = self._fresh_name(prog, "mscm")
+                fr = self._fresh_name(prog, "mfr")
+                ins += [
+                    Line("bind", [client, out, "wl_output", str(min(4, gl["wl_output"]))]),
+                    Line("bind", [client, scm, "zwlr_screencopy_manager_v1",
+                                  str(min(3, gl["zwlr_screencopy_manager_v1"]))]),
+                    Line("bind", [client, shm, "wl_shm", str(min(2, gl["wl_shm"]))]),
+                    Line("req", ["%s.capture_output" % scm, "new:" + fr, "i:1", "o:" + out]),
+                    Line("roundtrip", [client]),
+                    Line("fd_shm", [mfd, "4096000", "00"]),
+                    Line("req", ["%s.create_pool" % shm, "new:" + pool, "h:$" + mfd, "i:4096000"]),
+                    Line("req", ["%s.create_buffer" % pool, "new:" + buf, "i:0",
+                                 "i:$ev!:%s.buffer.1" % fr, "i:$ev:%s.buffer.2" % fr,
+                                 "i:$ev:%s.buffer.3" % fr, "u:$ev:%s.buffer.0" % fr]),
+                    Line("fd_trunc", [mfd, str(self.rng.choice([0, 4096]))]),
+                    Line("req", ["%s.copy" % fr, "o:" + buf]),
+                    Line("wait", ["30"]),
+                    Line("roundtrip", [client]),
+                    Line("fd_close", [mfd]),
+                ]
+            else:
+                init_sz = 4096 if sub == "grow_resize" else 65536
+                ins += [
+                    Line("bind", [client, comp, "wl_compositor", str(min(6, gl["wl_compositor"]))]),
+                    Line("bind", [client, wm, "xdg_wm_base", str(min(5, gl["xdg_wm_base"]))]),
+                    Line("bind", [client, shm, "wl_shm", str(min(2, gl["wl_shm"]))]),
+                    Line("fd_shm", [mfd, str(init_sz), "80"]),
+                    Line("req", ["%s.create_pool" % shm, "new:" + pool, "h:$" + mfd, "i:%d" % init_sz]),
+                    Line("req", ["%s.create_surface" % comp, "new:" + surf]),
+                    Line("req", ["%s.get_xdg_surface" % wm, "new:" + xs, "o:" + surf]),
+                    Line("req", ["%s.get_toplevel" % xs, "new:" + tl]),
+                    Line("req", ["%s.commit" % surf]),
+                    Line("roundtrip", [client]),
+                    Line("req", ["%s.ack_configure" % xs, "u:$ev!:%s.configure.0" % xs]),
+                ]
+                if sub == "grow_resize":
+                    if self.rng.random() < 0.65:
+                        ins.append(Line("fd_grow", [mfd, "65536", "44"]))
+                    ins += [
+                        Line("req", ["%s.resize" % pool, "i:65536"]),
+                        Line("req", ["%s.create_buffer" % pool, "new:" + buf, "i:0",
+                                     "i:128", "i:128", "i:512", "u:1"]),
+                        Line("req", ["%s.attach" % surf, "o:" + buf, "i:0", "i:0"]),
+                        Line("req", ["%s.damage_buffer" % surf, "i:0", "i:0", "i:128", "i:128"]),
+                        Line("req", ["%s.commit" % surf]),
+                        Line("wait", ["25"]),
+                        Line("roundtrip", [client]),
+                        Line("fd_trunc", [mfd, "4096"]),
+                        Line("req", ["%s.damage_buffer" % surf, "i:0", "i:0", "i:128", "i:128"]),
+                        Line("req", ["%s.commit" % surf]),
+                        Line("wait", ["25"]),
+                        Line("roundtrip", [client]),
+                    ]
+                elif sub == "shrink_before":
+                    ins += [
+                        Line("req", ["%s.create_buffer" % pool, "new:" + buf, "i:0",
+                                     "i:128", "i:128", "i:512", "u:1"]),
+                        Line("fd_trunc", [mfd, str(self.rng.choice([0, 1, 4096, 16384]))]),
+                        Line("req", ["%s.attach" % surf, "o:" + buf, "i:0", "i:0"]),
+                        Line("req", ["%s.damage_buffer" % surf, "i:0", "i:0", "i:128", "i:128"]),
+                        Line("req", ["%s.commit" % surf]),
+                        Line("wait", ["25"]),
+                        Line("roundtrip", [client]),
+                    ]
+                elif sub == "shrink_after":
+                    ins += [
+                        Line("req", ["%s.create_buffer" % pool, "new:" + buf, "i:0",
+                                     "i:128", "i:128", "i:512", "u:1"]),
+                        Line("req", ["%s.attach" % surf, "o:" + buf, "i:0", "i:0"]),
+                        Line("req", ["%s.damage_buffer" % surf, "i:0", "i:0", "i:128", "i:128"]),
+                        Line("req", ["%s.commit" % surf]),
+                        Line("fd_trunc", [mfd, str(self.rng.choice([0, 4096]))]),
+                        Line("wait", ["25"]),
+                        Line("roundtrip", [client]),
+                        Line("req", ["%s.damage_buffer" % surf, "i:0", "i:0", "i:128", "i:128"]),
+                        Line("req", ["%s.commit" % surf]),
+                        Line("wait", ["25"]),
+                        Line("roundtrip", [client]),
+                    ]
+                else:  # rewrite_shrink
+                    ins += [
+                        Line("req", ["%s.create_buffer" % pool, "new:" + buf, "i:0",
+                                     "i:128", "i:128", "i:512", "u:1"]),
+                        Line("req", ["%s.attach" % surf, "o:" + buf, "i:0", "i:0"]),
+                        Line("req", ["%s.damage_buffer" % surf, "i:0", "i:0", "i:128", "i:128"]),
+                        Line("req", ["%s.commit" % surf]),
+                        Line("fd_write", [mfd, "0", "4096", self.rng.choice(["44", "cc", "ff"])]),
+                        Line("fd_write", [mfd, "0", "a:ff00ff00"]),
+                        Line("wait", ["20"]),
+                        Line("fd_trunc", [mfd, "0"]),
+                        Line("req", ["%s.damage_buffer" % surf, "i:0", "i:0", "i:128", "i:128"]),
+                        Line("req", ["%s.commit" % surf]),
+                        Line("wait", ["25"]),
+                        Line("roundtrip", [client]),
+                    ]
+                if self.rng.random() < 0.75:
+                    ins.append(Line("fd_close", [mfd]))
+
+        elif target == "keymap":
+            seat = self._fresh_name(prog, "kseat")
+            vkm = self._fresh_name(prog, "kvkm")
+            vk = self._fresh_name(prog, "kvk")
+            kfd = self._fresh_name(prog, "kmfd")
+            ins += [
+                Line("bind", [client, seat, "wl_seat", str(min(9, gl["wl_seat"]))]),
+                Line("bind", [client, vkm, "zwp_virtual_keyboard_manager_v1", "1"]),
+                Line("req", ["%s.create_virtual_keyboard" % vkm, "o:" + seat, "new:" + vk]),
+                Line("fd_shm", [kfd, "keymap"]),
+                Line("req", ["%s.keymap" % vk, "u:1", "h:$" + kfd, "u:$keymap_size"]),
+                Line("roundtrip", [client]),
+            ]
+            sub = self.rng.choice(["shrink", "rewrite", "grow"])
+            if sub == "shrink":
+                ins += [
+                    Line("fd_trunc", [kfd, str(self.rng.choice([0, 16, 256]))]),
+                    Line("req", ["%s.keymap" % vk, "u:1", "h:$" + kfd, "u:$keymap_size"]),
+                ]
+            elif sub == "rewrite":
+                ins += [
+                    Line("fd_write", [kfd, "0", "64", "41"]),
+                    Line("req", ["%s.keymap" % vk, "u:1", "h:$" + kfd, "u:$keymap_size"]),
+                ]
+            else:
+                ins += [
+                    Line("fd_grow", [kfd, "131072", "00"]),
+                    Line("req", ["%s.keymap" % vk, "u:1", "h:$" + kfd, "u:131072"]),
+                ]
+            ins += [Line("roundtrip", [client]), Line("fd_close", [kfd])]
+
+        elif target == "gamma":
+            out = self._fresh_name(prog, "gout")
+            gcm = self._fresh_name(prog, "ggcm")
+            gc = self._fresh_name(prog, "ggc")
+            gfd = self._fresh_name(prog, "gfd")
+            ins += [
+                Line("bind", [client, out, "wl_output", str(min(4, gl["wl_output"]))]),
+                Line("bind", [client, gcm, "zwlr_gamma_control_manager_v1", "1"]),
+                Line("req", ["%s.get_gamma_control" % gcm, "new:" + gc, "o:" + out]),
+                Line("roundtrip", [client]),
+                Line("fd_shm", [gfd, "3072", "80"]),
+            ]
+            sub = self.rng.choice(["shrink_before", "grow_before", "valid_rewrite_shrink"])
+            if sub == "shrink_before":
+                ins += [
+                    Line("fd_trunc", [gfd, str(self.rng.choice([0, 100, 3070]))]),
+                    Line("req", ["%s.set_gamma" % gc, "h:$" + gfd]),
+                ]
+            elif sub == "grow_before":
+                ins += [
+                    Line("fd_grow", [gfd, "6144", "40"]),
+                    Line("req", ["%s.set_gamma" % gc, "h:$" + gfd]),
+                ]
+            else:
+                ins += [
+                    Line("req", ["%s.set_gamma" % gc, "h:$" + gfd]),
+                    Line("roundtrip", [client]),
+                    Line("fd_write", [gfd, "0", "3072", "40"]),
+                    Line("req", ["%s.set_gamma" % gc, "h:$" + gfd]),
+                    Line("fd_trunc", [gfd, "0"]),
+                ]
+            ins += [Line("roundtrip", [client]), Line("fd_close", [gfd])]
+
+        else:  # icc
+            cm = self._fresh_name(prog, "icm")
+            ic = self._fresh_name(prog, "iic")
+            desc = self._fresh_name(prog, "idesc")
+            ifd = self._fresh_name(prog, "ifd")
+            ins += [
+                Line("bind", [client, cm, "wp_color_manager_v1",
+                              str(min(2, gl["wp_color_manager_v1"]))]),
+                Line("fd_shm", [ifd, "4096", "00"]),
+                Line("fd_write", [ifd, "0", "a:00001000"]),
+                Line("fd_write", [ifd, "36", "a:61637370"]),
+                Line("req", ["%s.create_icc_creator" % cm, "new:" + ic]),
+                Line("req", ["%s.set_icc_file" % ic, "h:$" + ifd, "u:0", "u:4096"]),
+            ]
+            sub = self.rng.choice(["shrink_before", "shrink_after", "grow_rewrite"])
+            if sub == "shrink_before":
+                ins += [
+                    Line("fd_trunc", [ifd, str(self.rng.choice([0, 64]))]),
+                    Line("req", ["%s.create" % ic, "new:" + desc]),
+                ]
+            elif sub == "shrink_after":
+                ins += [
+                    Line("req", ["%s.create" % ic, "new:" + desc]),
+                    Line("fd_trunc", [ifd, "0"]),
+                ]
+            else:
+                ins += [
+                    Line("fd_grow", [ifd, "8192", "00"]),
+                    Line("fd_write", [ifd, "0", "64", "ff"]),
+                    Line("req", ["%s.create" % ic, "new:" + desc]),
+                ]
+            ins += [Line("roundtrip", [client]), Line("fd_close", [ifd])]
+
+        prog.lines[at:at] = ins
 
     def m_time_wait(self, prog):
         """Insert a short time-dependent sequence (key repeat, urgency timer,
@@ -1641,12 +2054,16 @@ def names_used_strict(line):
         for t in line.fields[1:]:
             if t.startswith("o:") and not t.startswith(("o:#", "o:$")) and t != "o:null":
                 out.append(t[2:])
+            elif t.startswith("h:$") and NAME_RE.match(t[3:]):
+                out.append(t[3:])
     elif line.kind == "rawreq" and line.fields and "#" not in line.fields[0]:
         out.append(line.fields[0])
     elif line.kind == "name" and len(line.fields) >= 2 and line.fields[1].startswith("o:$ev:"):
         # its host unknown, `name` is skip:unresolved and names nothing
         out.append(line.fields[1][6:].split(".", 1)[0])
     elif line.kind == "syncobj_signal" and line.fields and NAME_RE.match(line.fields[0]):
+        out.append(line.fields[0])
+    elif line.kind in ("fd_trunc", "fd_grow", "fd_write", "fd_close") and line.fields and NAME_RE.match(line.fields[0]):
         out.append(line.fields[0])
     return out
 
@@ -1720,7 +2137,8 @@ def prune_dangling(prog, model):
                 conn[c] = None if l.fields[1:2] == ["sec"] else True
             elif l.kind == "disconnect":
                 conn.pop(c, None)
-        if l.is_op and l.kind in ("req", "rawreq", "name", "syncobj_signal"):
+        if l.is_op and l.kind in ("req", "rawreq", "name", "syncobj_signal",
+                                  "fd_trunc", "fd_grow", "fd_write", "fd_close"):
             bad = False
             for nm in names_used_strict(l):
                 if nm in defined:

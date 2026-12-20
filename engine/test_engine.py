@@ -620,5 +620,64 @@ mode_vals = [int(l.fields[1][2:]) for l in p_en.lines if l.kind == "req" and l.f
 check("m_invalid_enum_mutates_to_invalid", bool(mode_vals) and any(v not in (1, 2) for v in mode_vals))
 check("m_invalid_enum_adds_roundtrip", any(l.kind == "roundtrip" for l in p_en.lines))
 
+# named shared-memory fds: parse/roundtrip, names_defined/used, rename, prune_dangling, m_shm_fd
+from wlfz import names_defined, names_used
+p_fd = Program.parse(
+    "# wlfz v1\nconnect c0\nbind c0 shm wl_shm 1\n"
+    "fd_shm m0 65536 80\n"
+    "req shm.create_pool new:p0 h:$m0 i:65536\n"
+    "fd_trunc m0 4096\n"
+    "fd_grow m0 131072 44\n"
+    "fd_write m0 0 4096 cc\n"
+    "fd_write m0 0 a:deadbeef\n"
+    "fd_close m0\n")
+check("named_fd_roundtrip", p_fd.serialize() == Program.parse(p_fd.serialize(), strict=True).serialize())
+check("named_fd_defined", names_defined(p_fd.lines[3]) == ["m0"])
+check("named_fd_used_req", "m0" in names_used(p_fd.lines[4]))
+check("named_fd_used_ops", all(names_used(p_fd.lines[k]) == ["m0"] for k in (5, 6, 7, 8, 9)))
+rn_req = rename_line(p_fd.lines[4], {"m0": "x_m0"})
+rn_tr = rename_line(p_fd.lines[5], {"m0": "x_m0"})
+check("named_fd_rename", "h:$x_m0" in rn_req.fields and rn_tr.fields[0] == "x_m0")
+p_fd_prune = Program.parse(
+    "connect c0\nbind c0 shm wl_shm 1\n"
+    "req shm.create_pool new:p0 h:$missing i:4096\n"
+    "fd_trunc missing 0\nfd_grow missing 8192 44\n"
+    "fd_write missing 0 16 ff\nfd_close missing\n")
+check("named_fd_prune_dangling", prune_dangling(p_fd_prune, MODEL) == 5)
+# m_shm_fd in-place upgrade and self-contained modes
+m_fd = Mutator(MODEL, rng=random.Random(11))
+p_pool = Program.parse(
+    "# wlfz v1\nconnect c0\nbind c0 comp wl_compositor 6\nbind c0 shm wl_shm 1\n"
+    "req shm.create_pool new:p0 h:shm:65536:80 i:65536\n"
+    "req p0.create_buffer new:b0 i:0 i:128 i:128 i:512 u:1\n"
+    "req comp.create_surface new:s0\nreq s0.attach o:b0 i:0 i:0\nreq s0.commit\n")
+p_up = p_pool.copy()
+m_fd.m_shm_fd(p_up, mode="inplace")
+up_txt = p_up.serialize()
+check("m_shm_fd_inplace", "fd_shm " in up_txt and "h:$" in up_txt and
+      any(op in up_txt for op in ("fd_trunc ", "fd_grow ", "fd_write ")))
+# self-contained modes across full sway globals (including wp_color_manager_v1)
+full_gl = dict(MODEL.globals)
+full_gl.update({
+    "zwp_virtual_keyboard_manager_v1": 1, "wl_seat": 9,
+    "zwlr_gamma_control_manager_v1": 1, "wl_output": 4,
+    "zwlr_screencopy_manager_v1": 3, "wp_color_manager_v1": 2,
+})
+m_full_model = Model({"interfaces": MODEL.raw["interfaces"], "enums": MODEL.enums,
+                      "enum_meta": MODEL.enum_meta, "globals": full_gl})
+m_fd_full = Mutator(m_full_model, rng=random.Random(13))
+for tgt, marker in [("shm_pool", ".create_pool"), ("keymap", "fd_shm "),
+                    ("gamma", ".set_gamma"), ("icc", ".set_icc_file")]:
+    pc = Program.parse("# wlfz v1\nconnect c0\n")
+    m_fd_full.m_shm_fd(pc, mode=tgt)
+    txt = pc.serialize()
+    check("m_shm_fd_mode_%s" % tgt,
+          marker in txt and "h:$" in txt and Program.parse(txt, strict=True).serialize() == txt)
+# m_mutate_arg mutates fd_trunc/fd_grow/fd_write without breaking syntax
+p_fa = Program.parse("connect c0\nfd_shm m0 4096 80\nfd_trunc m0 100\nfd_grow m0 8192 44\nfd_write m0 0 64 aa\n")
+for _ in range(50):
+    m_fd.m_mutate_arg(p_fa)
+check("m_mutate_arg_fd_ops", Program.parse(p_fa.serialize(), strict=True).serialize() == p_fa.serialize())
+
 print("\n%d passed, %d failed" % (PASS, FAIL))
 sys.exit(1 if FAIL else 0)

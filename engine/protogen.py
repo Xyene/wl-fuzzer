@@ -126,6 +126,7 @@ KINDS = [
                                     "wl_compositor", "xdg_wm_base", "wl_shm"]),
     ("wlr_hotplug", 2, 1, True, False, ["wl_seat", "wl_compositor", "xdg_wm_base", "wl_shm"]),
     ("wlr_mgr", 2, 1, False, False, ["wl_compositor", "xdg_wm_base", "wl_shm", "wl_seat"]),
+    ("shmfd", 2, 1, False, False, ["wl_compositor", "xdg_wm_base", "wl_shm"]),
     ("xsel", 6, 1, True, True, ["wl_data_device_manager", "wl_seat", "wl_compositor",
                                 "xdg_wm_base", "wl_shm"]),
     ("xdnd", 3, 1, True, True, ["wl_data_device_manager", "wl_seat", "wl_compositor",
@@ -2638,3 +2639,183 @@ class ProtoGen:
         for obj in (pref, odesc, cmf, cms, cmo, cm):
             s.req("%s.destroy" % obj)
         s.rt(c)
+
+    def _shmfd(self, s, free, xfree):
+        """Named shared-memory fds (`fd_shm` + `h:$NAME`) shrunk, grown,
+        rewritten and closed after being sent for shm pools (before/after
+        commit and screencopy), virtual keyboard keymaps, gamma tables and
+        ICC profiles."""
+        rng = s.rng
+        c = free[0]
+        s.add("connect", c)
+        choices = [("pool", 5)]
+        if all(g in self.gl for g in ("zwp_virtual_keyboard_manager_v1", "wl_seat")):
+            choices.append(("keymap", 2))
+        if all(g in self.gl for g in ("zwlr_gamma_control_manager_v1", "wl_output")):
+            choices.append(("gamma", 2))
+        if "wp_color_manager_v1" in self.gl:
+            choices.append(("icc", 1))
+        kind = rng.choices([k for k, _ in choices], weights=[w for _, w in choices], k=1)[0]
+
+        if kind == "pool":
+            comp = s.glob(c, "comp", "wl_compositor", 6)
+            wm = s.glob(c, "wm", "xdg_wm_base", 5)
+            shm = s.glob(c, "shm", "wl_shm", 2)
+            mfd = s.n("mfd")
+            pool = s.n("mpool")
+            buf = s.n("mbuf")
+            sub = rng.choice(
+                ["shrink_before", "shrink_after", "grow_resize", "rewrite_shrink"]
+                + (["screencopy_shrunk"] if all(g in self.gl for g in ("zwlr_screencopy_manager_v1", "wl_output")) else []))
+            if sub == "screencopy_shrunk":
+                out = s.bind(c, "out", "wl_output", 4)
+                scm = s.bind(c, "scm", "zwlr_screencopy_manager_v1",
+                             min(3, self.gl["zwlr_screencopy_manager_v1"]))
+                fr = s.n("fr")
+                s.req("%s.capture_output" % scm, "new:" + fr, "i:1", "o:" + out)
+                s.rt(c)
+                s.add("fd_shm", mfd, "4096000", "00")
+                s.req("%s.create_pool" % shm, "new:" + pool, "h:$" + mfd, "i:4096000")
+                s.req("%s.create_buffer" % pool, "new:" + buf, "i:0",
+                      "i:$ev!:%s.buffer.1" % fr, "i:$ev:%s.buffer.2" % fr,
+                      "i:$ev:%s.buffer.3" % fr, "u:$ev:%s.buffer.0" % fr)
+                s.add("fd_trunc", mfd, str(rng.choice([0, 4096])))
+                s.req("%s.copy" % fr, "o:" + buf)
+                s.wait(30)
+                s.rt(c)
+                s.add("fd_close", mfd)
+                return
+
+            surf, xs, tl = s.n("surf"), s.n("xs"), s.n("tl")
+            init_sz = 4096 if sub == "grow_resize" else 65536
+            s.add("fd_shm", mfd, str(init_sz), "80")
+            s.req("%s.create_pool" % shm, "new:" + pool, "h:$" + mfd, "i:%d" % init_sz)
+            s.req("%s.create_surface" % comp, "new:" + surf)
+            s.req("%s.get_xdg_surface" % wm, "new:" + xs, "o:" + surf)
+            s.req("%s.get_toplevel" % xs, "new:" + tl)
+            s.req("%s.commit" % surf)
+            s.rt(c)
+            s.req("%s.ack_configure" % xs, "u:$ev!:%s.configure.0" % xs)
+            if sub == "grow_resize":
+                if rng.random() < 0.65:
+                    s.add("fd_grow", mfd, "65536", "44")
+                s.req("%s.resize" % pool, "i:65536")
+                s.req("%s.create_buffer" % pool, "new:" + buf, "i:0", "i:128", "i:128", "i:512", "u:1")
+                s.req("%s.attach" % surf, "o:" + buf, "i:0", "i:0")
+                s.req("%s.damage_buffer" % surf, "i:0", "i:0", "i:128", "i:128")
+                s.req("%s.commit" % surf)
+                s.wait(25)
+                s.rt(c)
+                s.add("fd_trunc", mfd, "4096")
+                s.req("%s.damage_buffer" % surf, "i:0", "i:0", "i:128", "i:128")
+                s.req("%s.commit" % surf)
+                s.wait(25)
+                s.rt(c)
+            elif sub == "shrink_before":
+                s.req("%s.create_buffer" % pool, "new:" + buf, "i:0", "i:128", "i:128", "i:512", "u:1")
+                s.add("fd_trunc", mfd, str(rng.choice([0, 1, 4096, 16384])))
+                s.req("%s.attach" % surf, "o:" + buf, "i:0", "i:0")
+                s.req("%s.damage_buffer" % surf, "i:0", "i:0", "i:128", "i:128")
+                s.req("%s.commit" % surf)
+                s.wait(25)
+                s.rt(c)
+            elif sub == "shrink_after":
+                s.req("%s.create_buffer" % pool, "new:" + buf, "i:0", "i:128", "i:128", "i:512", "u:1")
+                s.req("%s.attach" % surf, "o:" + buf, "i:0", "i:0")
+                s.req("%s.damage_buffer" % surf, "i:0", "i:0", "i:128", "i:128")
+                s.req("%s.commit" % surf)
+                s.add("fd_trunc", mfd, str(rng.choice([0, 4096])))
+                s.wait(25)
+                s.rt(c)
+                s.req("%s.damage_buffer" % surf, "i:0", "i:0", "i:128", "i:128")
+                s.req("%s.commit" % surf)
+                s.wait(25)
+                s.rt(c)
+            else:
+                s.req("%s.create_buffer" % pool, "new:" + buf, "i:0", "i:128", "i:128", "i:512", "u:1")
+                s.req("%s.attach" % surf, "o:" + buf, "i:0", "i:0")
+                s.req("%s.damage_buffer" % surf, "i:0", "i:0", "i:128", "i:128")
+                s.req("%s.commit" % surf)
+                s.add("fd_write", mfd, "0", "4096", rng.choice(["44", "cc", "ff"]))
+                s.add("fd_write", mfd, "0", "a:ff00ff00")
+                s.wait(20)
+                s.add("fd_trunc", mfd, "0")
+                s.req("%s.damage_buffer" % surf, "i:0", "i:0", "i:128", "i:128")
+                s.req("%s.commit" % surf)
+                s.wait(25)
+                s.rt(c)
+            if rng.random() < 0.75:
+                s.add("fd_close", mfd)
+            return
+
+        if kind == "keymap":
+            seat = s.glob(c, "seat", "wl_seat", 9)
+            vkm = s.glob(c, "vkm", "zwp_virtual_keyboard_manager_v1", 1)
+            vk = s.n("vk")
+            kfd = s.n("kfd")
+            s.req("%s.create_virtual_keyboard" % vkm, "o:" + seat, "new:" + vk)
+            s.add("fd_shm", kfd, "keymap")
+            s.req("%s.keymap" % vk, "u:1", "h:$" + kfd, "u:$keymap_size")
+            s.rt(c)
+            sub = rng.choice(["shrink", "rewrite", "grow"])
+            if sub == "shrink":
+                s.add("fd_trunc", kfd, str(rng.choice([0, 16, 256])))
+                s.req("%s.keymap" % vk, "u:1", "h:$" + kfd, "u:$keymap_size")
+            elif sub == "rewrite":
+                s.add("fd_write", kfd, "0", "64", "41")
+                s.req("%s.keymap" % vk, "u:1", "h:$" + kfd, "u:$keymap_size")
+            else:
+                s.add("fd_grow", kfd, "131072", "00")
+                s.req("%s.keymap" % vk, "u:1", "h:$" + kfd, "u:131072")
+            s.rt(c)
+            s.add("fd_close", kfd)
+            return
+
+        if kind == "gamma":
+            out = s.bind(c, "out", "wl_output", 4)
+            gcm = s.bind(c, "gcm", "zwlr_gamma_control_manager_v1", 1)
+            gc = s.n("gc")
+            gfd = s.n("gfd")
+            s.req("%s.get_gamma_control" % gcm, "new:" + gc, "o:" + out)
+            s.rt(c)
+            s.add("fd_shm", gfd, "3072", "80")
+            sub = rng.choice(["shrink_before", "grow_before", "valid_rewrite_shrink"])
+            if sub == "shrink_before":
+                s.add("fd_trunc", gfd, str(rng.choice([0, 100, 3070])))
+                s.req("%s.set_gamma" % gc, "h:$" + gfd)
+            elif sub == "grow_before":
+                s.add("fd_grow", gfd, "6144", "40")
+                s.req("%s.set_gamma" % gc, "h:$" + gfd)
+            else:
+                s.req("%s.set_gamma" % gc, "h:$" + gfd)
+                s.rt(c)
+                s.add("fd_write", gfd, "0", "3072", "40")
+                s.req("%s.set_gamma" % gc, "h:$" + gfd)
+                s.add("fd_trunc", gfd, "0")
+            s.rt(c)
+            s.add("fd_close", gfd)
+            return
+
+        # icc
+        cm = s.bind(c, "cm", "wp_color_manager_v1", min(2, self.gl["wp_color_manager_v1"]))
+        ic = s.n("ic")
+        desc = s.n("idesc")
+        ifd = s.n("ifd")
+        s.add("fd_shm", ifd, "4096", "00")
+        s.add("fd_write", ifd, "0", "a:00001000")
+        s.add("fd_write", ifd, "36", "a:61637370")
+        s.req("%s.create_icc_creator" % cm, "new:" + ic)
+        s.req("%s.set_icc_file" % ic, "h:$" + ifd, "u:0", "u:4096")
+        sub = rng.choice(["shrink_before", "shrink_after", "grow_rewrite"])
+        if sub == "shrink_before":
+            s.add("fd_trunc", ifd, str(rng.choice([0, 64])))
+            s.req("%s.create" % ic, "new:" + desc)
+        elif sub == "shrink_after":
+            s.req("%s.create" % ic, "new:" + desc)
+            s.add("fd_trunc", ifd, "0")
+        else:
+            s.add("fd_grow", ifd, "8192", "00")
+            s.add("fd_write", ifd, "0", "64", "ff")
+            s.req("%s.create" % ic, "new:" + desc)
+        s.rt(c)
+        s.add("fd_close", ifd)

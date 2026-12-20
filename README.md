@@ -235,7 +235,11 @@ Wayland-to-Wayland clipboard/primary/data-control paste (`wlsel`),
 object-lifetime sequences (transient seat destruction during active
 drag/grab/constraint/inhibitor/tablet use, output unplug/reconfigure
 during drag/popup/layer-surface use, input hotplug mid-gesture/drag,
-and manager-before-child teardown orderings), GPU-renderer flows
+and manager-before-child teardown orderings), named shared-memory fd
+flows (`shmfd` in `protogen.py` and `m_shm_fd` in `mutate.py`, creating
+persistent `fd_shm` / `h:$NAME` memfds and truncating, growing, rewriting
+and closing them before/after commit for shm pools, screencopy targets,
+virtual keyboard keymaps, gamma tables and ICC profiles), GPU-renderer flows
 (`zwp_linux_dmabuf_v1` two-stage flows that first render a valid 1-, 2-,
 or 3-plane `h:udmabuf` buffer via async `create`/`created` or
 `create_immed` and then apply one targeted parameter or lifecycle

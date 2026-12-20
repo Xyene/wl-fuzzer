@@ -12,7 +12,8 @@ import re
 NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
 OP_KINDS = ("connect", "disconnect", "bind", "bind!", "req", "rawreq", "raw",
             "roundtrip", "dispatch", "ctl", "wait", "x11", "name", "sendsize",
-            "drain", "xfercheck", "syncobj_signal")
+            "drain", "xfercheck", "syncobj_signal",
+            "fd_shm", "fd_trunc", "fd_grow", "fd_write", "fd_close")
 # old op names still accepted: "ipc" was "ctl" in programs from earlier
 # campaigns. Parsed as the new kind; the line's text is kept as written.
 OP_ALIASES = {"ipc": "ctl"}
@@ -247,6 +248,8 @@ def names_defined(line: Line) -> list[str]:
         out.append(line.fields[1])
     elif line.kind == "name" and line.fields and NAME_RE.match(line.fields[0]):
         out.append(line.fields[0])
+    elif line.kind == "fd_shm" and line.fields and NAME_RE.match(line.fields[0]):
+        out.append(line.fields[0])
     elif line.kind == "connect" and line.fields:
         # the client's display and registry (implicit names)
         out += [line.fields[0] + "_display", line.fields[0] + "_registry"]
@@ -274,9 +277,13 @@ def names_used(line: Line) -> list[str]:
             elif t.startswith(("u:$ev:", "i:$ev:", "f:$ev:", "s:$ev:")):
                 ref = t.split(":", 2)[2]
                 out.append(ref.split(".", 1)[0])
+            elif t.startswith("h:$") and NAME_RE.match(t[3:]):
+                out.append(t[3:])
     elif line.kind == "name" and len(line.fields) >= 2 and line.fields[1].startswith("o:$ev:"):
         out.append(line.fields[1][6:].split(".", 1)[0])
     elif line.kind == "syncobj_signal" and line.fields and NAME_RE.match(line.fields[0]):
+        out.append(line.fields[0])
+    elif line.kind in ("fd_trunc", "fd_grow", "fd_write", "fd_close") and line.fields and NAME_RE.match(line.fields[0]):
         out.append(line.fields[0])
     return out
 
@@ -309,6 +316,8 @@ def rename_line(line: Line, mapping: dict[str, str]) -> Line:
         f[1] = "o:$ev:" + rn(obj) + "." + rest
     elif nl.kind == "syncobj_signal" and f and NAME_RE.match(f[0]):
         f[0] = rn(f[0])
+    elif nl.kind in ("fd_shm", "fd_trunc", "fd_grow", "fd_write", "fd_close") and f and NAME_RE.match(f[0]):
+        f[0] = rn(f[0])
     if nl.kind in ("req", "rawreq"):
         for i in range(1, len(f)):
             t = f[i]
@@ -319,6 +328,8 @@ def rename_line(line: Line, mapping: dict[str, str]) -> Line:
                     f[i] = ":".join(parts)
             elif t.startswith("o:") and not t.startswith(("o:#", "o:$")) and t != "o:null":
                 f[i] = "o:" + rn(t[2:])
+            elif t.startswith("h:$") and NAME_RE.match(t[3:]):
+                f[i] = "h:$" + rn(t[3:])
             elif re.match(r"[uifs]:\$ev:", t):
                 pre, ref = t[:5], t[5:]
                 obj, _, rest = ref.partition(".")

@@ -105,7 +105,7 @@ def main():
           sorted(kinds) == sorted(k[0] for k in protogen.KINDS), kinds)
     check("no input: no input kinds",
           sorted(k for k, _ in ProtoGen(2, GL, None, True).kinds())
-          == ["fixes", "outmgr", "secctx", "vkmap", "wlr_mgr"])
+          == ["fixes", "outmgr", "secctx", "shmfd", "vkmap", "wlr_mgr"])
     check("no X11: no X11 kinds",
           not {"xsel", "xdnd"} & {k for k, _ in ProtoGen(2, GL, INPUT, False).kinds()})
     gx = ProtoGen(weight=2, globals=GL, input=INPUT, x11=True, xfer=True, kill=True)
@@ -147,6 +147,7 @@ def main():
     check("weight 0 draws what no generator draws", pa.serialize() == pb.serialize())
     xdnd_and_xsel_checks(g, gx)
     gpu_proto_checks()
+    shmfd_checks()
     model_name_checks()
     print("%d passed, %d failed" % (PASS, FAIL))
     return 1 if FAIL else 0
@@ -473,6 +474,40 @@ def m_proto_fresh(g, base):
         analyze(prog, MODEL)
     else:
         check("m_proto: 60 insertions with fresh clients and names, nothing dangling" + tag, True)
+
+
+def shmfd_checks():
+    gpu_gl = dict(GL)
+    gpu_gl["wp_color_manager_v1"] = 2
+    g_shm = ProtoGen(weight=2, globals=gpu_gl, input=INPUT, x11=False)
+    shm_bad = []
+    saw = set()
+    for seed in range(150):
+        lines = g_shm.snippet(random.Random(seed), "shmfd", "p0_", ["c1", "c2"], [])
+        p = verify(lines, ["c1", "c2"], [], gl=gpu_gl)
+        if p:
+            shm_bad.append((seed, p[:3]))
+        txt = "\n".join(l.render() for l in lines)
+        if ".create_pool" in txt:
+            saw.add("pool")
+        if ".keymap" in txt:
+            saw.add("keymap")
+        if ".set_gamma" in txt:
+            saw.add("gamma")
+        if ".set_icc_file" in txt:
+            saw.add("icc")
+        if "fd_trunc " in txt:
+            saw.add("trunc")
+        if "fd_grow " in txt:
+            saw.add("grow")
+        if "fd_write " in txt:
+            saw.add("write")
+        if "fd_close " in txt:
+            saw.add("close")
+    check("proto_shmfd_150_valid", not shm_bad, shm_bad[:2])
+    check("proto_shmfd_all_targets_and_ops",
+          saw == {"pool", "keymap", "gamma", "icc", "trunc", "grow", "write", "close"},
+          sorted(saw))
 
 
 def model_name_checks():
