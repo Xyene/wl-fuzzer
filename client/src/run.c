@@ -254,6 +254,8 @@ struct ctx {
 	bool degraded_cur;
 	struct jbuf skipped, degraded, perrs, cdead, ctlfail;
 	int nskipped, ndegraded, nperrs, ncdead, nctlfail;
+	char **srv_names;       /* unique cN_IFACE_K names adopted during the run */
+	int nsrv_names, capsrv_names;
 	int cp_stride, nsync;  /* checkpoint after every cp_stride-th sync point */
 	/* session lock isolation: lock_obj got ext_session_lock_v1.locked
 	 * and wasn't unlocked yet. A connection is armed once a sync on it
@@ -598,6 +600,24 @@ static void xfer_note_send(struct ctx *x, int fd);
 static int dispatcher(const void *data, void *target, uint32_t opcode,
 		      const struct wl_message *msg, union wl_argument *args);
 
+static void record_srv_name(struct ctx *x, const char *nm)
+{
+	if (x->nsrv_names >= 256)
+		return;
+	for (int i = 0; i < x->nsrv_names; i++)
+		if (!strcmp(x->srv_names[i], nm))
+			return;
+	if (x->nsrv_names == x->capsrv_names) {
+		int nc = x->capsrv_names ? x->capsrv_names * 2 : 16;
+		char **n = realloc(x->srv_names, (size_t)nc * sizeof *n);
+		if (!n)
+			exit(EXIT_INTERNAL);
+		x->srv_names = n;
+		x->capsrv_names = nc;
+	}
+	x->srv_names[x->nsrv_names++] = xstrdup(nm);
+}
+
 static void adopt_server_obj(struct ctx *x, int ci, struct wl_proxy *np,
 			     const struct wl_interface *iface)
 {
@@ -625,6 +645,7 @@ static void adopt_server_obj(struct ctx *x, int ci, struct wl_proxy *np,
 		name_obj(x, no, nm, false);
 		snprintf(nm, sizeof nm, "c%d_%s_%d", ci, m->name, k);
 		name_obj(x, no, nm, false);
+		record_srv_name(x, nm);
 	}
 }
 
@@ -4031,6 +4052,13 @@ static void write_result(struct ctx *x, const struct program *p, FILE *out)
 	} else {
 		jb_raw(&b, ", \"enum_accepted\": []");
 	}
+	jb_raw(&b, ", \"server_objs\": [");
+	for (int k = 0; k < x->nsrv_names; k++) {
+		if (k)
+			jb_raw(&b, ", ");
+		jb_cstr(&b, x->srv_names[k]);
+	}
+	jb_raw(&b, "]");
 	if (x->xcheck)
 		xfer_json(x, &b);
 	if (x11_used()) {
@@ -4371,6 +4399,9 @@ static int ctx_finish(struct ctx *x, const struct program *p, const struct run_o
 	jb_free(&x->lockleak);
 	jb_free(&x->kbdj);
 	jb_free(&x->kmap_stale);
+	for (int i = 0; i < x->nsrv_names; i++)
+		free(x->srv_names[i]);
+	free(x->srv_names);
 	for (int ci = 0; ci < MAX_CLIENTS; ci++)
 		for (int k = 0; k < x->n_client_app_ids[ci]; k++)
 			free(x->client_app_ids[ci][k]);

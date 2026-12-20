@@ -277,6 +277,19 @@ printf 'connect c0\nsendsize c0 65536 bogus\n' > $OUT/sholdbad.wlfz
 $BIN --result $OUT/sholdbad.jsonl $OUT/sholdbad.wlfz 2>/dev/null; rc=$?
 step $([ $rc = 2 ] && grep -q '"parse_error": "line 2' $OUT/sholdbad.jsonl && echo 0 || echo 1) "bad sendsize trailing token -> exit 2 (got $rc)"
 
+# 3g. server_objs reports adopted cN_IFACE_K names (preserved across disconnect)
+cat > $OUT/srv.wlfz <<'EOF'
+connect c0
+bind c0 om zwlr_output_manager_v1 4
+roundtrip c0
+disconnect c0
+EOF
+$BIN --result $OUT/srv.jsonl $OUT/srv.wlfz 2>$OUT/srv.err; rc=$?
+step $([ $rc = 0 ] \
+	&& python3 -c 'import json, sys; d = json.load(open(sys.argv[1])); objs = d.get("server_objs"); assert isinstance(objs, list) and "c0_zwlr_output_head_v1_0" in objs and "c0_zwlr_output_mode_v1_0" in objs and len(objs) == len(set(objs)), objs' $OUT/srv.jsonl \
+	&& ! grep -q "ERROR: AddressSanitizer\|runtime error:\|LeakSanitizer" $OUT/srv.err \
+	&& echo 0 || echo 1) "server_objs reports adopted cN_IFACE_K (exit $rc)"
+
 # 4. compositor gone -> exit 3
 WAYLAND_DISPLAY=wayland-nonexistent $BIN --result $OUT/nc.jsonl examples/xdg_toplevel_shm.wlfz 2>/dev/null; rc=$?
 step $([ $rc = 3 ] && grep -q '"connect_failed": true' $OUT/nc.jsonl && echo 0 || echo 1) "connect failure -> exit 3 (got $rc)"

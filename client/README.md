@@ -297,6 +297,10 @@ Additions (all backwards compatible):
     followed. Whether the virtual keyboard is the seat's keyboard is the
     target's to tell (sway: `kbd_keymap_stale`).
   - `compositor_responsive`: null unless `timeout`; see deviation 4.
+  - `server_objs`: list of unique `cN_IFACE_K` names of server-created
+    objects adopted by any client during the program (capped at 256),
+    preserved across disconnects so the engine can feed observed server
+    objects back into mutation instead of guessing `_0`.
 - **Index convention.** `op_index` and the indices in `skipped` and
   `degraded` are 0-based over op lines. Blank and comment lines are not
   counted.
