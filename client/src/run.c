@@ -29,6 +29,7 @@ extern const struct wl_interface wlfz_wl_registry_interface;
 
 #define MAX_KEEP_FDS 256
 #define MAX_SYNCOBJS 128
+#define MAX_SHM_FDS 64
 /* data transfers: source send fds being written (sendsize), receive pipe
  * read ends being drained */
 #define MAX_XFER_FDS 64
@@ -201,6 +202,12 @@ struct syncobj_ent {
 	char *name;
 };
 
+struct shm_fd_ent {
+	char *name;
+	int fd;
+	uint32_t size;
+};
+
 struct ctx {
 	const struct program *p;
 	const struct run_opts *o;
@@ -222,6 +229,8 @@ struct ctx {
 	bool drm_failed;
 	struct syncobj_ent syncobjs[MAX_SYNCOBJS];
 	int nsyncobjs;
+	struct shm_fd_ent shm_fds[MAX_SHM_FDS];
+	int nshm_fds;
 	struct xfer xfer[MAX_XFER_FDS];
 	int nxfer;
 	uint64_t data_sent, data_received;
@@ -1781,6 +1790,26 @@ static int make_fd(struct ctx *x, const struct arg *t, bool receive,
 		x->nsyncobjs++;
 		return exp.fd;
 	}
+	case FD_NAMED: {
+		struct shm_fd_ent *ent = NULL;
+		for (int i = 0; i < x->nshm_fds; i++)
+			if (!strcmp(x->shm_fds[i].name, t->str)) {
+				ent = &x->shm_fds[i];
+				break;
+			}
+		if (!ent) {
+			*why = "unknown_fd";
+			return -1;
+		}
+		if (ent->fd < 0) {
+			*why = "fd_closed";
+			return -1;
+		}
+		fd = fcntl(ent->fd, F_DUPFD_CLOEXEC, 0);
+		if (fd < 0)
+			return -1;
+		return fd;
+	}
 	case FD_KEYMAP:
 		keymap_init();
 		if (!keymap_str) {
@@ -3303,6 +3332,225 @@ static int op_syncobj_signal(struct ctx *x, const struct op *op)
 	return 0;
 }
 
+static struct shm_fd_ent *find_shm_fd(struct ctx *x, const char *name)
+{
+	for (int i = 0; i < x->nshm_fds; i++)
+		if (!strcmp(x->shm_fds[i].name, name))
+			return &x->shm_fds[i];
+	return NULL;
+}
+
+/* Write via pwrite() only (never mmap) so shrinking a named shm fd cannot
+ * SIGBUS the client on its own mapping. */
+static int pwrite_all(int fd, const void *buf, size_t len, off_t off)
+{
+	const uint8_t *p = buf;
+	size_t done = 0;
+	while (done < len) {
+		ssize_t w = pwrite(fd, p + done, len - done, off + (off_t)done);
+		if (w < 0) {
+			if (errno == EINTR)
+				continue;
+			return -1;
+		}
+		if (w == 0)
+			return -1;
+		done += (size_t)w;
+	}
+	return 0;
+}
+
+static int pwrite_fill(int fd, off_t off, size_t len, uint8_t byte)
+{
+	uint8_t chunk[4096];
+	memset(chunk, byte, sizeof chunk);
+	size_t done = 0;
+	while (done < len) {
+		size_t n = len - done;
+		if (n > sizeof chunk)
+			n = sizeof chunk;
+		if (pwrite_all(fd, chunk, n, off + (off_t)done) < 0)
+			return -1;
+		done += n;
+	}
+	return 0;
+}
+
+static int op_fd_shm(struct ctx *x, const struct op *op)
+{
+	uint32_t sz;
+	if (op->bang) {
+		keymap_init();
+		if (!keymap_str) {
+			add_skip(x, "no_keymap");
+			return 1;
+		}
+		sz = (uint32_t)keymap_len;
+	} else {
+		sz = (uint32_t)op->u64;
+	}
+	if (x->shm_total + sz > MAX_SHM_TOTAL) {
+		add_skip(x, "shm_limit");
+		return 1;
+	}
+	struct shm_fd_ent *ent = find_shm_fd(x, op->name);
+	if (!ent && x->nshm_fds >= MAX_SHM_FDS) {
+		add_skip(x, "fd_limit");
+		return 1;
+	}
+	int fd = memfd_create("wlfz-fd-shm", MFD_CLOEXEC);
+	if (fd < 0) {
+		add_skip(x, "fd_error");
+		return 1;
+	}
+	if (ftruncate(fd, (off_t)sz) < 0) {
+		close(fd);
+		add_skip(x, "fd_error");
+		return 1;
+	}
+	if (op->bang) {
+		if (pwrite_all(fd, keymap_str, keymap_len, 0) < 0) {
+			close(fd);
+			add_skip(x, "fd_error");
+			return 1;
+		}
+	} else if (op->k > 0 && sz > 0) {
+		if (pwrite_fill(fd, 0, sz, (uint8_t)op->k) < 0) {
+			close(fd);
+			add_skip(x, "fd_error");
+			return 1;
+		}
+	}
+	if (ent) {
+		if (ent->fd >= 0)
+			close(ent->fd);
+		ent->fd = fd;
+		ent->size = sz;
+	} else {
+		x->shm_fds[x->nshm_fds].name = xstrdup(op->name);
+		x->shm_fds[x->nshm_fds].fd = fd;
+		x->shm_fds[x->nshm_fds].size = sz;
+		x->nshm_fds++;
+	}
+	x->shm_total += sz;
+	return 0;
+}
+
+static int op_fd_trunc(struct ctx *x, const struct op *op)
+{
+	struct shm_fd_ent *ent = find_shm_fd(x, op->name);
+	if (!ent) {
+		add_skip(x, "unknown_fd");
+		return 1;
+	}
+	if (ent->fd < 0) {
+		add_skip(x, "fd_closed");
+		return 1;
+	}
+	uint32_t nsz = (uint32_t)op->u64;
+	uint32_t grow = nsz > ent->size ? nsz - ent->size : 0;
+	if (grow && x->shm_total + grow > MAX_SHM_TOTAL) {
+		add_skip(x, "shm_limit");
+		return 1;
+	}
+	if (ftruncate(ent->fd, (off_t)nsz) < 0) {
+		add_skip(x, "fd_error");
+		return 1;
+	}
+	x->shm_total += grow;
+	ent->size = nsz;
+	return 0;
+}
+
+static int op_fd_grow(struct ctx *x, const struct op *op)
+{
+	struct shm_fd_ent *ent = find_shm_fd(x, op->name);
+	if (!ent) {
+		add_skip(x, "unknown_fd");
+		return 1;
+	}
+	if (ent->fd < 0) {
+		add_skip(x, "fd_closed");
+		return 1;
+	}
+	uint32_t nsz = (uint32_t)op->u64;
+	if (nsz <= ent->size)
+		return 0;
+	uint32_t grow = nsz - ent->size;
+	if (x->shm_total + grow > MAX_SHM_TOTAL) {
+		add_skip(x, "shm_limit");
+		return 1;
+	}
+	if (ftruncate(ent->fd, (off_t)nsz) < 0) {
+		add_skip(x, "fd_error");
+		return 1;
+	}
+	if (op->k > 0 && pwrite_fill(ent->fd, (off_t)ent->size, grow, (uint8_t)op->k) < 0) {
+		add_skip(x, "fd_error");
+		return 1;
+	}
+	x->shm_total += grow;
+	ent->size = nsz;
+	return 0;
+}
+
+static int op_fd_write(struct ctx *x, const struct op *op)
+{
+	struct shm_fd_ent *ent = find_shm_fd(x, op->name);
+	if (!ent) {
+		add_skip(x, "unknown_fd");
+		return 1;
+	}
+	if (ent->fd < 0) {
+		add_skip(x, "fd_closed");
+		return 1;
+	}
+	uint64_t off = op->u64;
+	size_t len = op->bytes ? op->nbytes : op->ver;
+	uint64_t end = off + len;
+	if (end > MAX_SHM_ONE) {
+		add_skip(x, "shm_limit");
+		return 1;
+	}
+	uint32_t grow = end > ent->size ? (uint32_t)(end - ent->size) : 0;
+	if (grow && x->shm_total + grow > MAX_SHM_TOTAL) {
+		add_skip(x, "shm_limit");
+		return 1;
+	}
+	if (op->bytes) {
+		if (pwrite_all(ent->fd, op->bytes, op->nbytes, (off_t)off) < 0) {
+			add_skip(x, "fd_error");
+			return 1;
+		}
+	} else if (len > 0) {
+		if (pwrite_fill(ent->fd, (off_t)off, len, (uint8_t)op->k) < 0) {
+			add_skip(x, "fd_error");
+			return 1;
+		}
+	}
+	if (grow) {
+		x->shm_total += grow;
+		ent->size = (uint32_t)end;
+	}
+	return 0;
+}
+
+static int op_fd_close(struct ctx *x, const struct op *op)
+{
+	struct shm_fd_ent *ent = find_shm_fd(x, op->name);
+	if (!ent) {
+		add_skip(x, "unknown_fd");
+		return 1;
+	}
+	if (ent->fd < 0) {
+		add_skip(x, "fd_closed");
+		return 1;
+	}
+	close(ent->fd);
+	ent->fd = -1;
+	return 0;
+}
+
 /* shot: sync every client, then save what the output shows */
 static int op_shot(struct ctx *x, const struct op *op)
 {
@@ -3489,6 +3737,7 @@ static void xfer_json(struct ctx *x, struct jbuf *b)
 static const char *op_names[] = {
 	"connect", "disconnect", "bind", "req", "rawreq", "raw", "roundtrip", "dispatch", "ctl", "wait",
 	"x11", "name", "sendsize", "drain", "xfercheck", "mark", "shot", "syncobj_signal",
+	"fd_shm", "fd_trunc", "fd_grow", "fd_write", "fd_close",
 };
 
 /* ---- program driver ---- */
@@ -3926,6 +4175,11 @@ static bool exec_op(struct ctx *x, const struct op *op, int idx)
 	case OP_MARK: r = op_mark(x, op); break;
 	case OP_SHOT: r = op_shot(x, op); break;
 	case OP_SYNCOBJ_SIGNAL: r = op_syncobj_signal(x, op); break;
+	case OP_FD_SHM: r = op_fd_shm(x, op); break;
+	case OP_FD_TRUNC: r = op_fd_trunc(x, op); break;
+	case OP_FD_GROW: r = op_fd_grow(x, op); break;
+	case OP_FD_WRITE: r = op_fd_write(x, op); break;
+	case OP_FD_CLOSE: r = op_fd_close(x, op); break;
 	}
 	if (r != 1 && !x->connect_failed)
 		x->ops_executed++;
@@ -4100,6 +4354,11 @@ static int ctx_finish(struct ctx *x, const struct program *p, const struct run_o
 			ioctl(x->drm_fd, DRM_IOCTL_SYNCOBJ_DESTROY, &des);
 		}
 		free(x->syncobjs[i].name);
+	}
+	for (int i = 0; i < x->nshm_fds; i++) {
+		if (x->shm_fds[i].fd >= 0)
+			close(x->shm_fds[i].fd);
+		free(x->shm_fds[i].name);
 	}
 	if (x->drm_fd >= 0)
 		close(x->drm_fd);

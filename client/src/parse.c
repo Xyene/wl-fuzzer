@@ -593,6 +593,13 @@ static int parse_arg(struct pstate *ps, const char *t, struct arg *a)
 			}
 			return 0;
 		}
+		if (v[0] == '$') {
+			if (!is_namez(v + 1))
+				return perr(ps, "bad named fd '%.32s'", v);
+			a->fdk = FD_NAMED;
+			a->str = xstrndup(v + 1, strlen(v + 1));
+			return 0;
+		}
 		return perr(ps, "bad fd kind '%.32s'", v);
 	}
 #undef PFX
@@ -810,6 +817,89 @@ static int parse_op(struct pstate *ps, struct op *op, char **t, int n)
 		}
 		if (!parse_u64(t[2], &op->u64))
 			return perr(ps, "bad syncobj point '%.32s'", t[2]);
+		return 0;
+	}
+	if (!strcmp(k, "fd_shm")) {
+		op->kind = OP_FD_SHM;
+		op->k = -1;
+		if ((n != 3 && n != 4) || !is_namez(t[1]))
+			return perr(ps, "fd_shm NAME SIZE [BYTE] | fd_shm NAME keymap");
+		op->name = xstrndup(t[1], strlen(t[1]));
+		if (n == 3 && !strcmp(t[2], "keymap")) {
+			op->bang = true;
+			return 0;
+		}
+		int64_t sz;
+		if (!parse_num(t[2], 0, MAX_SHM_ONE, &sz))
+			return perr(ps, "bad fd_shm size (0..16MiB)");
+		op->u64 = (uint64_t)sz;
+		if (n == 4) {
+			if (strlen(t[3]) < 1 || strlen(t[3]) > 2 || hexval(t[3][0]) < 0 ||
+			    (t[3][1] && hexval(t[3][1]) < 0))
+				return perr(ps, "bad fd_shm fill byte");
+			op->k = (int)strtoul(t[3], NULL, 16);
+		}
+		return 0;
+	}
+	if (!strcmp(k, "fd_trunc")) {
+		op->kind = OP_FD_TRUNC;
+		int64_t sz;
+		if (n != 3 || !is_namez(t[1]) || !parse_num(t[2], 0, MAX_SHM_ONE, &sz))
+			return perr(ps, "fd_trunc NAME NEW_SIZE (0..16MiB)");
+		op->name = xstrndup(t[1], strlen(t[1]));
+		op->u64 = (uint64_t)sz;
+		return 0;
+	}
+	if (!strcmp(k, "fd_grow")) {
+		op->kind = OP_FD_GROW;
+		op->k = -1;
+		int64_t sz;
+		if ((n != 3 && n != 4) || !is_namez(t[1]) || !parse_num(t[2], 0, MAX_SHM_ONE, &sz))
+			return perr(ps, "fd_grow NAME NEW_SIZE [BYTE] (0..16MiB)");
+		op->name = xstrndup(t[1], strlen(t[1]));
+		op->u64 = (uint64_t)sz;
+		if (n == 4) {
+			if (strlen(t[3]) < 1 || strlen(t[3]) > 2 || hexval(t[3][0]) < 0 ||
+			    (t[3][1] && hexval(t[3][1]) < 0))
+				return perr(ps, "bad fd_grow fill byte");
+			op->k = (int)strtoul(t[3], NULL, 16);
+		}
+		return 0;
+	}
+	if (!strcmp(k, "fd_write")) {
+		op->kind = OP_FD_WRITE;
+		op->k = -1;
+		int64_t off;
+		if ((n != 4 && n != 5) || !is_namez(t[1]) || !parse_num(t[2], 0, MAX_SHM_ONE, &off))
+			return perr(ps, "fd_write NAME OFFSET (LEN BYTE | a:HEX)");
+		op->name = xstrndup(t[1], strlen(t[1]));
+		op->u64 = (uint64_t)off;
+		if (n == 4) {
+			if (strncmp(t[3], "a:", 2))
+				return perr(ps, "fd_write NAME OFFSET a:HEX");
+			if (parse_hex(ps, t[3] + 2, &op->bytes, &op->nbytes))
+				return -1;
+			if ((uint64_t)off + op->nbytes > MAX_SHM_ONE)
+				return perr(ps, "fd_write past 16MiB");
+			return 0;
+		}
+		int64_t len;
+		if (!parse_num(t[3], 0, MAX_SHM_ONE, &len))
+			return perr(ps, "bad fd_write length (0..16MiB)");
+		if (strlen(t[4]) < 1 || strlen(t[4]) > 2 || hexval(t[4][0]) < 0 ||
+		    (t[4][1] && hexval(t[4][1]) < 0))
+			return perr(ps, "bad fd_write fill byte");
+		if ((uint64_t)off + (uint64_t)len > MAX_SHM_ONE)
+			return perr(ps, "fd_write past 16MiB");
+		op->ver = (uint32_t)len;
+		op->k = (int)strtoul(t[4], NULL, 16);
+		return 0;
+	}
+	if (!strcmp(k, "fd_close")) {
+		op->kind = OP_FD_CLOSE;
+		if (n != 2 || !is_namez(t[1]))
+			return perr(ps, "fd_close NAME");
+		op->name = xstrndup(t[1], strlen(t[1]));
 		return 0;
 	}
 	return perr(ps, "unknown op '%.32s'", k);

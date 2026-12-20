@@ -133,6 +133,31 @@ Additions (all backwards compatible):
   `TARGET` is either the `new:NAME` of the request that created it or a
   0-based index into the program's created syncobjs. Skips cleanly with
   `skip:no_drm`, `skip:unknown_syncobj`, or `skip:syncobj_error`.
+- **Named shared-memory fds (`fd_shm`, `h:$NAME`, `fd_trunc`, `fd_grow`,
+  `fd_write`, `fd_close`)**: a per-program table of up to 64 unsealed
+  memfds that stay open in the client after being sent (each `h:$NAME`
+  sends a `dup` and leaves the table's fd open), counted against the
+  64 MiB shm budget and written via `pwrite()` only (never `mmap()`) so
+  shrinking a file cannot SIGBUS the client on its own mapping:
+  - `fd_shm NAME SIZE [BYTE]` creates a `SIZE`-byte (0..16 MiB) memfd
+    optionally filled with hex `BYTE`; `fd_shm NAME keymap` creates a
+    memfd pre-filled with the xkbcommon keymap (`u:$keymap_size` bytes).
+    Re-defining `NAME` closes its previous fd.
+  - `h:$NAME` passes a duplicate of the named shm fd in any `req` or
+    `rawreq` fd slot (e.g. `wl_shm.create_pool`, `zwp_virtual_keyboard_v1.keymap`,
+    `zwlr_gamma_control_v1.set_gamma`, `wp_image_description_creator_icc_v1.set_icc_file`).
+  - `fd_trunc NAME NEW_SIZE` calls `ftruncate()` to `NEW_SIZE` (0..16 MiB)
+    to shrink or resize a backing file before or after a commit.
+  - `fd_grow NAME NEW_SIZE [BYTE]` extends the file when `NEW_SIZE` is
+    larger than its current size, optionally filling the added range
+    with hex `BYTE` (no-op if already at least `NEW_SIZE`).
+  - `fd_write NAME OFFSET LEN BYTE` fills `LEN` bytes at `OFFSET` with
+    hex `BYTE`; `fd_write NAME OFFSET a:HEX` writes raw hex bytes at
+    `OFFSET` (extending the file if `OFFSET + LEN` is past EOF, up to
+    16 MiB).
+  - `fd_close NAME` closes the client's fd in slot `NAME`.
+  Skips cleanly with `skip:unknown_fd`, `skip:fd_closed`, `skip:fd_limit`,
+  `skip:shm_limit`, `skip:no_keymap`, or `skip:fd_error`.
 - **`shot OUTPUT PATH`**: save what an output shows as a PPM. Syncs every
   client, then captures the OUTPUT-th `wl_output` global (from 0) with
   `zwlr_screencopy_v1`, cursor included, on a connection of its own. The
@@ -557,9 +582,10 @@ reasons: `x11_unsupported` (client built with `X11=0`), `x11_no_display`,
   - interfaces and globals: `unknown_iface`, `no_global`;
   - request validation: `no_request`, `since`, `argc`, `argtype`, `null`,
     `iface`, `raw_id`, `unresolved`, `stale`;
-  - limits: `obj_limit`, `too_big`, `too_many_fds`, `shm_limit`, `syncobj_limit`;
-  - fds: `closed_fd`, `fd_error`, `no_keymap`, `no_udmabuf`, `no_drm`,
-    `no_syncobj`;
+  - limits: `obj_limit`, `too_big`, `too_many_fds`, `shm_limit`, `syncobj_limit`,
+    `fd_limit`;
+  - fds: `closed_fd`, `fd_error`, `unknown_fd`, `fd_closed`, `no_keymap`,
+    `no_udmabuf`, `no_drm`, `no_syncobj`;
   - syncobj: `unknown_syncobj`, `syncobj_error`;
   - roundtrip: `rt_timeout`;
   - shot: `shot_no_output`, `shot_no_screencopy`, `shot_capture_failed`,
@@ -587,7 +613,9 @@ run too.
 
 ## Known limitations
 
-- No GPU-native GEM/GBM fds. `h:` gives memfd, sealed memfd, Linux
+- No GPU-native GEM/GBM fds. `h:` gives memfd, sealed memfd, named
+  shared-memory fds (`fd_shm` / `h:$NAME`, manipulable after send via
+  `fd_trunc`, `fd_grow`, `fd_write`, `fd_close`), Linux
   `udmabuf` DMA-BUF (`h:udmabuf:SIZE[:BYTE]`, requiring `/dev/udmabuf`),
   DRM sync objects (`h:syncobj[:SIGNAL_POINT]`, using `/dev/dri/renderD128`
   or `$WLFZ_DRM_RENDER_DEV`), keymap, /dev/null, pipe ends, listening

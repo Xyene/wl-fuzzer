@@ -108,6 +108,61 @@ if [ -r /dev/dri/renderD128 ] && [ -w /dev/dri/renderD128 ]; then
 	step $([ $rc = 0 ] && grep -q '"skipped": \[\[6, "skip:unknown_syncobj"\]\]' $OUT/sok.jsonl && ! grep -q "ERROR: AddressSanitizer\|runtime error:\|LeakSanitizer" $OUT/sok.err && echo 0 || echo 1) "h:syncobj creation + syncobj_signal (exit $rc)"
 fi
 
+# 3c2c. named shm fds (fd_shm, h:$NAME, fd_trunc, fd_grow, fd_write, fd_close)
+printf 'connect c0\nfd_shm 0bad 4096\n' > $OUT/fdbad1.wlfz
+$BIN --result $OUT/fdbad1.jsonl $OUT/fdbad1.wlfz 2>/dev/null; rc=$?
+step $([ $rc = 2 ] && grep -q '"parse_error": "line 2' $OUT/fdbad1.jsonl && echo 0 || echo 1) "fd_shm bad name -> exit 2 (got $rc)"
+printf 'connect c0\nfd_write m0 16777216 1 00\n' > $OUT/fdbad2.wlfz
+$BIN --result $OUT/fdbad2.jsonl $OUT/fdbad2.wlfz 2>/dev/null; rc=$?
+step $([ $rc = 2 ] && grep -q '"parse_error": "line 2: fd_write past 16MiB' $OUT/fdbad2.jsonl && echo 0 || echo 1) "fd_write past 16MiB -> exit 2 (got $rc)"
+printf 'connect c0\nreq shm.create_pool new:p h:$123 i:4096\n' > $OUT/fdbad3.wlfz
+$BIN --result $OUT/fdbad3.jsonl $OUT/fdbad3.wlfz 2>/dev/null; rc=$?
+step $([ $rc = 2 ] && grep -q '"parse_error": "line 2: bad named fd' $OUT/fdbad3.jsonl && echo 0 || echo 1) "h:\$ bad name -> exit 2 (got $rc)"
+cat > $OUT/namedfd.wlfz <<'EOF'
+connect c0
+bind c0 comp wl_compositor 4
+bind c0 shm wl_shm 1
+bind c0 wm xdg_wm_base 2
+fd_shm m0 4096 80
+req shm.create_pool new:p0 h:$m0 i:4096
+fd_grow m0 65536 44
+req p0.resize i:65536
+req p0.create_buffer new:b0 i:0 i:128 i:128 i:512 u:1
+req comp.create_surface new:s0
+req wm.get_xdg_surface new:xs0 o:s0
+req xs0.get_toplevel new:tl0
+req s0.commit
+roundtrip c0
+req xs0.ack_configure u:$ev!:xs0.configure.0
+req s0.attach o:b0 i:0 i:0
+req s0.damage_buffer i:0 i:0 i:128 i:128
+req s0.commit
+fd_write m0 0 4096 cc
+fd_write m0 0 a:deadbeef
+fd_trunc m0 4096
+wait 25
+roundtrip c0
+req s0.damage_buffer i:0 i:0 i:128 i:128
+req s0.commit
+fd_trunc m0 0
+wait 25
+roundtrip c0
+fd_shm km keymap
+fd_close m0
+fd_trunc m0 0
+req shm.create_pool new:p_closed h:$m0 i:4096
+fd_trunc missing_fd 0
+fd_close km
+roundtrip c0
+EOF
+$BIN --result $OUT/namedfd.jsonl $OUT/namedfd.wlfz 2>$OUT/namedfd.err; rc=$?
+step $([ $rc = 0 ] \
+	&& grep -q 'skip:fd_closed' $OUT/namedfd.jsonl \
+	&& grep -q 'skip:unknown_fd' $OUT/namedfd.jsonl \
+	&& grep -q '"protocol_errors": \[\]' $OUT/namedfd.jsonl \
+	&& ! grep -q "ERROR: AddressSanitizer\|runtime error:\|LeakSanitizer" $OUT/namedfd.err \
+	&& echo 0 || echo 1) "named shm fds (shrink/grow/write/close, no client SIGBUS, exit $rc)"
+
 # 3c3. shot: a fullscreen buffer comes back pixel for pixel; no such output -> skip
 if [ "$T" = sway ]; then
 	cat > $OUT/shot.wlfz <<EOF
