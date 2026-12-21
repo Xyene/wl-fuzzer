@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import random
+import re
 
 from wlfz import Line, Program, names_defined
 
@@ -244,8 +245,35 @@ class State:
         return out
 
 
+SRV_HDR = "# wlfz-srv: "
+_SRV_NAME_RE = re.compile(r"^(c[0-3])_([A-Za-z_][A-Za-z0-9_]*?)_(\d+)$")
+
+
+def parse_srv_header(prog: Program):
+    """Parse `# wlfz-srv: c0_IFACE_K ...` comment lines from `prog`.
+    Returns None when absent (caller falls back to guessing `_0`),
+    [] for `# wlfz-srv: -` (client ran and adopted none), or
+    [(full_name, client, iface), ...] in observed order."""
+    found = False
+    seen = set()
+    out = []
+    for l in prog.lines:
+        if not l.is_op and l.raw and l.raw.startswith(SRV_HDR):
+            found = True
+            body = l.raw[len(SRV_HDR):].strip()
+            if not body or body == "-":
+                continue
+            for tok in body.split():
+                m = _SRV_NAME_RE.match(tok)
+                if m and tok not in seen:
+                    seen.add(tok)
+                    out.append((tok, m.group(1), m.group(2)))
+    return out if found else None
+
+
 def analyze(prog: Program, model: Model, upto: int | None = None) -> State:
     st = State()
+    observed_srv = parse_srv_header(prog)
     for i, line in enumerate(prog.lines):
         if upto is not None and i >= upto:
             break
@@ -267,7 +295,10 @@ def analyze(prog: Program, model: Model, upto: int | None = None) -> State:
             elif k == "raw" and f and f[0] in st.clients:
                 st.doomed.add(f[0])
             elif k in ("roundtrip", "dispatch") and f and f[0] in st.clients:
-                _adopt_server_objs(st, model, f[0])
+                if observed_srv is None:
+                    _adopt_server_objs(st, model, f[0])
+                else:
+                    _adopt_observed_server_objs(st, model, f[0], observed_srv)
             elif k in ("bind", "bind!") and len(f) >= 4:
                 client, name, iface_spec, ver = f[0], f[1], f[2], f[3]
                 iface = iface_spec.split("@", 1)[0]
@@ -285,9 +316,10 @@ def analyze(prog: Program, model: Model, upto: int | None = None) -> State:
                     st.doomed.add(client)
             elif k == "req" and f:
                 _apply_req(st, model, line)
-            elif k == "name" and len(f) == 2 and f[1].startswith("o:$ev:"):
-                # name NAME o:$ev:OBJ.EVENT.IDX: the object in that event arg
-                obj, ev, idx = f[1][6:].rsplit(".", 2)
+            elif k == "name" and len(f) == 2 and (f[1].startswith("o:$ev:") or f[1].startswith("o:$ev!:")):
+                # name NAME o:$ev[!]:OBJ.EVENT.IDX: the object in that event arg
+                ref = f[1].split(":", 2)[2]
+                obj, ev, idx = ref.rsplit(".", 2)
                 host = st.objs.get(obj)
                 it = model.iface(host.iface) if host and host.iface else None
                 evd = next((e for e in it.events if e["name"] == ev), None) if it else None
@@ -325,6 +357,46 @@ def _adopt_server_objs(st, model, client):
                 no = Obj(nm, client, t, o.version, server=True)
                 st.objs[nm] = no
                 todo.append(no)
+
+
+def _creatable_server_ifaces(st, model, client):
+    """{iface: max_version} of server-created interfaces reachable from
+    live objects of `client` via event new_id args (transitively)."""
+    ver = {}
+    todo = [(o.iface, o.version) for o in st.objs.values()
+            if o.client == client and o.alive and o.iface]
+    while todo:
+        iname, ov = todo.pop()
+        it = model.iface(iname)
+        if not it:
+            continue
+        for e in it.events:
+            if e.get("since", 1) > ov:
+                continue
+            for a in e["args"]:
+                t = a.get("interface")
+                if a["type"] != "new_id" or not t or not model.iface(t):
+                    continue
+                tv = min(ov, model.iface(t).version)
+                if tv > ver.get(t, 0):
+                    ver[t] = tv
+                    todo.append((t, tv))
+    return ver
+
+
+def _adopt_observed_server_objs(st, model, client, observed_srv):
+    """Populate `st` with the server-created objects the client actually
+    adopted on `client`, once a live creator exists for each interface."""
+    if not observed_srv:
+        return
+    creatable = _creatable_server_ifaces(st, model, client)
+    for nm, c, iface in observed_srv:
+        if c != client or nm in st.objs or not model.iface(iface):
+            continue
+        v = creatable.get(iface)
+        if v is None:
+            continue
+        st.objs[nm] = Obj(nm, client, iface, v, server=True)
 
 
 def _apply_rawreq(st, model, line):

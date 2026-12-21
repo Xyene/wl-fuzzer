@@ -445,6 +445,8 @@ VARIANT_HDR = "# wlfz-variant: "
 VARIANT_RE = re.compile(r"^# wlfz-variant: (\S+)[ \t]*$", re.M)
 DIED_HDR = "# wlfz-died: "
 DIED_RE = re.compile(r"^# wlfz-died: ([^\n]+)$", re.M)
+SRV_HDR = "# wlfz-srv: "
+SRV_RE = re.compile(r"^# wlfz-srv: ([^\n]+)$", re.M)
 
 
 def with_variant_header(text, variant):
@@ -467,6 +469,38 @@ def with_died_header(text, died):
             at += 1
         lines.insert(at, DIED_HDR + died)
     return "\n".join(lines)
+
+
+def with_srv_header(text, srv):
+    """Program text with its observed server-object header (any inherited one
+    dropped) naming `srv` (e.g. 'c0_wl_data_offer_0 ...' or '-'), after
+    '# wlfz v1' / variant / died."""
+    lines = [l for l in text.split("\n") if not l.startswith(SRV_HDR)]
+    if srv is not None:
+        at = 1 if lines and lines[0].strip() == "# wlfz v1" else 0
+        while at < len(lines) and (lines[at].startswith(VARIANT_HDR) or lines[at].startswith(DIED_HDR)):
+            at += 1
+        lines.insert(at, SRV_HDR + srv)
+    return "\n".join(lines)
+
+
+def client_server_objs(results):
+    """Extract adopted server-created object names (`cN_IFACE_K`) from
+    wlfz-client result JSON (`server_objs`). Returns 'c0_... ...', '-' when
+    the client ran and adopted none, or None when absent (older client / mock)."""
+    if not results or not isinstance(results[0], dict):
+        return None
+    r = results[0]
+    raw = r.get("server_objs")
+    if not isinstance(raw, list):
+        return None
+    seen = set()
+    names = []
+    for nm in raw:
+        if isinstance(nm, str) and nm and nm not in seen and " " not in nm:
+            seen.add(nm)
+            names.append(nm)
+    return " ".join(names) if names else "-"
 
 
 def client_deaths(results):
@@ -1216,10 +1250,11 @@ class Worker:
                             pass
         return progs
 
-    def save_corpus(self, prog, tag, found=True, died=None):
+    def save_corpus(self, prog, tag, found=True, died=None, srv=None):
         """Save prog to the corpus; `found`: on this instance, whose
-        variant and client-death op indices its headers then name (else,
-        a seed: as it is)."""
+        variant, client-death op indices and observed server objects its
+        headers then name (else, a seed: variant kept as is; explicit
+        died/srv recorded when given)."""
         if getattr(self, "ndebug_spec", None) is not None and not getattr(self, "ndebug_cov", False):
             return None    # single-build NDEBUG worker only reads the corpus
         # monotonic per-worker counter avoids an O(n) listdir on every save
@@ -1233,6 +1268,13 @@ class Worker:
                 text = with_variant_header(text, self.variant)
                 d_hdr = died if died is not None else getattr(self, "_last_died", None)
                 text = with_died_header(text, d_hdr)
+                s_hdr = srv if srv is not None else getattr(self, "_last_srv", None)
+                text = with_srv_header(text, s_hdr)
+            else:
+                if died is not None:
+                    text = with_died_header(text, died)
+                if srv is not None:
+                    text = with_srv_header(text, srv)
             f.write(text)
         os.replace(tmp, os.path.join(self.corpus_dir, fn))  # atomic; readers skip partials
         if fn not in self._corpus_names:
@@ -1425,6 +1467,7 @@ class Worker:
         self._cp_viol, self._cp_state = [], None
         self._cp_enum = {}
         self._last_died = None
+        self._last_srv = None
         env = None
         if self.state_fn:
             try:
@@ -1473,6 +1516,7 @@ class Worker:
                 self._cp_enum.update(client_enum_details(results))
         if results:
             self._last_died = client_deaths(results)
+            self._last_srv = client_server_objs(results)
             try:
                 self.rq.account(prog, results[0], self.model)
             except Exception:
@@ -1671,7 +1715,9 @@ class Worker:
         # seeds are always kept, regardless of coverage novelty, with the
         # variant (if any) of the instance that found them
         if self.write_seed_copies:
-            self.save_corpus(prog, "seed%d" % i, found=False)
+            self.save_corpus(prog, "seed%d" % i, found=False,
+                             died=getattr(self, "_last_died", None),
+                             srv=getattr(self, "_last_srv", None))
         self._flush_ubsan_cross()
 
     def _loop(self):

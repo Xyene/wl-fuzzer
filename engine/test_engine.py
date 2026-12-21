@@ -400,6 +400,55 @@ for _ in range(300):
     _srv_reqs |= {l.fields[0] for l in c.lines if l.kind == "req"}
 check("server_objs_requests_generated", {"c0_tool_0.destroy", "c0_ring_0.set_feedback"} <= _srv_reqs)
 
+# observed server objects (# wlfz-srv:): use real cN_IFACE_K (including _1+)
+# instead of guessing _0; '-' means none observed; absent falls back to _0
+from model import parse_srv_header
+import fuzz as _fz
+_sp_obs = Program.parse(
+    "# wlfz v1\n# wlfz-srv: c0_tool_0 c0_tool_1\n"
+    "connect c0\nroundtrip c0\nbind c0 m mgr 2\nroundtrip c0\n")
+check("srv_header_parsed",
+      parse_srv_header(_sp_obs) == [("c0_tool_0", "c0", "tool"), ("c0_tool_1", "c0", "tool")])
+check("srv_header_absent_is_none", parse_srv_header(_sp) is None)
+# before mgr is bound (at first roundtrip, line index 4), c0_tool_0 is not yet adopted
+check("srv_obs_waits_for_creator",
+      "c0_tool_0" not in analyze(_sp_obs, _SM, upto=4).objs)
+_sst_obs = analyze(_sp_obs, _SM)
+check("srv_obs_uses_exact_names",
+      {"c0_tool_0", "c0_tool_1"} <= set(_sst_obs.objs) and
+      "c0_ring_0" not in _sst_obs.objs and
+      _sst_obs.objs["c0_tool_1"].server and _sst_obs.objs["c0_tool_1"].version == 2)
+_sp_none = Program.parse("# wlfz v1\n# wlfz-srv: -\nconnect c0\nbind c0 m mgr 2\nroundtrip c0\n")
+check("srv_obs_dash_adopts_none",
+      not analyze(_sp_none, _SM).live_objs(server=True))
+_msv_obs = Mutator(_SM, None, rng=random.Random(14))
+_obs_reqs = set()
+for _ in range(300):
+    c = _sp_obs.copy()
+    _msv_obs.m_insert_request(c)
+    _obs_reqs |= {l.fields[0] for l in c.lines if l.kind == "req"}
+check("srv_obs_generates_multi_instance",
+      "c0_tool_1.destroy" in _obs_reqs and
+      not any(r.startswith("c0_ring_0.") for r in _obs_reqs))
+# prune_dangling drops uncreated server objects when # wlfz-srv: is present
+_p_srv_prune = Program.parse(
+    "# wlfz v1\n# wlfz-srv: c0_tool_0\n"
+    "connect c0\nbind c0 m mgr 2\nroundtrip c0\n"
+    "req c0_tool_0.destroy\nreq c0_ring_0.set_feedback s:\"x\"\n")
+check("prune_dangling_respects_srv_header",
+      prune_dangling(_p_srv_prune, _SM) == 1 and
+      [l.fields[0] for l in _p_srv_prune.lines if l.kind == "req"] == ["c0_tool_0.destroy"])
+# header helpers in fuzz.py
+check("fuzz_client_server_objs_absent", _fz.client_server_objs([{}]) is None)
+check("fuzz_client_server_objs_empty", _fz.client_server_objs([{"server_objs": []}]) == "-")
+check("fuzz_client_server_objs_dedup",
+      _fz.client_server_objs([{"server_objs": ["c0_a_0", "c0_a_1", "c0_a_0"]}]) == "c0_a_0 c0_a_1")
+_hdr_t = _fz.with_srv_header("# wlfz v1\n# wlfz-variant: v\n# wlfz-died: c0@2\nconnect c0\n", "c0_a_0")
+check("fuzz_with_srv_header_order",
+      _hdr_t.splitlines()[:4] == ["# wlfz v1", "# wlfz-variant: v", "# wlfz-died: c0@2", "# wlfz-srv: c0_a_0"])
+check("fuzz_with_srv_header_replace",
+      _fz.with_srv_header(_hdr_t, "-").count("# wlfz-srv:") == 1 and "# wlfz-srv: -" in _fz.with_srv_header(_hdr_t, "-"))
+
 # fd args named for a listening socket / hangup pipe get one
 from mutate import FD_TOKENS, UDMABUF_FD_TOKENS, SYNCOBJ_FD_TOKENS
 check("fd_tokens_listen_sock", "h:listen_sock" in FD_TOKENS)

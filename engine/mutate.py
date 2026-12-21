@@ -2117,10 +2117,18 @@ def prune_dangling(prog, model):
     """Drop ops the client skips without sending anything: req/rawreq/name
     ops that use a name no earlier op defines (unknown_name; names are only
     created by bind and new:, plus server-created IFACE_K names, which are
-    kept), ops on a client no earlier op connected (no_client) and a
-    connect of a client that is connected (already_connected). Removing
-    them never changes what is sent; it just stops corpus programs from
-    accumulating dead ops. Returns the number of ops dropped."""
+    kept — restricted to observed names when `# wlfz-srv:` is present), ops
+    on a client no earlier op connected (no_client) and a connect of a
+    client that is connected (already_connected). Removing them never
+    changes what is sent; it just stops corpus programs from accumulating
+    dead ops. Returns the number of ops dropped."""
+    obs_srv = M.parse_srv_header(prog)
+    obs_allowed = None
+    if obs_srv is not None:
+        obs_allowed = set()
+        for nm, _, iface in obs_srv:
+            obs_allowed.add(nm)
+            obs_allowed.add("%s_%s" % (iface, nm.rsplit("_", 1)[1]))
     defined = set()
     # client -> True connected, None maybe (a `connect cN sec` the client
     # skips when no listener takes it), absent: not connected
@@ -2145,7 +2153,8 @@ def prune_dangling(prog, model):
                     continue
                 m = _SERVER_NAME_RE.match(nm)
                 if m and model.iface(m.group(1)):
-                    continue
+                    if obs_allowed is None or nm in obs_allowed:
+                        continue
                 bad = True
                 break
             if bad:
