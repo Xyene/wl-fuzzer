@@ -52,7 +52,8 @@ import backend as backend_mod
 import buildmix
 import merge as merge_mod
 import report as report_mod
-from reqstats import ReqStats, merge as rq_merge, atomic_json
+from reqstats import (ReqStats, merge as rq_merge, load_prior as rq_load_prior,
+                      write_merged as rq_write_merged, atomic_json)
 import targets
 from harness.targetspec import TargetSpec
 from harness.instance import BootCrash
@@ -1132,6 +1133,8 @@ class Worker:
             self._last_periodic = time.time()
             if self.rq.dirty:
                 try:
+                    self.rq.build_label = self.build_label()
+                    self.rq.renderer = self.spec().renderer_name()
                     self.rq.write(self._rq_path)
                 except OSError:
                     pass
@@ -2917,6 +2920,13 @@ def cmd_run(args):
                          args.config_variants or current_spec().variant or False,
                          args.state_feedback))
     run_until = time.time() + args.duration
+    rq_run_id = "%d-%d" % (os.getpid(), int(time.time() * 1000))
+    prior_reqstats = rq_load_prior(out)
+    for wid in range(workers):
+        try:
+            os.unlink(os.path.join(out, "worker%d" % wid, "reqstats.json"))
+        except FileNotFoundError:
+            pass
     procs = []
     if mix_plans is not None:
         any_loaded = any(m.get("virgin_loaded") for m in map_specs)
@@ -2965,6 +2975,7 @@ def cmd_run(args):
                        write_seed_copies=w_write_seeds,
                        cross_builds=cross_dicts,
                        ndebug_cov=bool(pl["is_ndebug"] and pl["coverage"]))
+            w.rq.run_id = rq_run_id
             p = mp.Process(target=w.run, name="w%d-%s" % (wid, pl["build_name"]))
             p.start()
             procs.append(p)
@@ -3017,6 +3028,7 @@ def cmd_run(args):
                        lsan=(wid == lsan_wid),
                        txn_timeout=w_txn, max_wait_ms=w_max_wait,
                        nogesture=wid in ng_wids)
+            w.rq.run_id = rq_run_id
             p = mp.Process(target=w.run, name="w%d" % wid)
             p.start()
             procs.append(p)
@@ -3038,7 +3050,8 @@ def cmd_run(args):
             now = time.time()
             if now - last_periodic >= PERIODIC_S:
                 last_periodic = now
-                write_periodic(out, shared, workers)
+                write_periodic(out, shared, workers,
+                               prior_reqstats=prior_reqstats, rq_run_id=rq_run_id)
                 _save_all_virgins()
             if ma is not None and ma < MEM_WARN_BYTES and now - last_mem_warn > 30:
                 sys.stderr.write("[engine] WARNING: MemAvailable %.2f GiB < 1 GiB\n" % (ma / 2 ** 30))
@@ -3055,7 +3068,8 @@ def cmd_run(args):
         for p in procs:
             p.join(timeout=5)
         write_stats(stats_path, shared, workers, args, final=True)
-        write_periodic(out, shared, workers)
+        write_periodic(out, shared, workers,
+                       prior_reqstats=prior_reqstats, rq_run_id=rq_run_id)
         _save_all_virgins()
         # stamp final occurrence counts into each crash dir's (and each
         # stack-keyed hang dir's) repro.json
@@ -3294,10 +3308,10 @@ def load_ubsan_build_hits(shared, out):
     ubh.update(seed)
 
 
-def write_periodic(out, shared, workers):
+def write_periodic(out, shared, workers, prior_reqstats=None, rq_run_id=None):
     """hits.json, hits_by_build.json, ubsan_hits.json, site.json hit counts,
-    merged reqstats.json. Parent-only writer (workers create site dirs
-    once), all atomic."""
+    merged reqstats.json (and per-build/renderer reqstats/*.json). Parent-only
+    writer (workers create site dirs once), all atomic."""
     try:
         atomic_json(os.path.join(out, "hits.json"), dict(sorted(dict(shared.hits).items())))
         atomic_json(os.path.join(out, "hits_by_build.json"),
@@ -3342,18 +3356,24 @@ def write_periodic(out, shared, workers):
             pth = os.path.join(out, "worker%d" % wid, "reqstats.json")
             if os.path.exists(pth):
                 try:
-                    parts.append(json.load(open(pth)))
+                    d = json.load(open(pth))
                 except (OSError, ValueError):
-                    pass
+                    continue
+                if rq_run_id and d.get("run_id") != rq_run_id:
+                    continue
+                parts.append(d)
         if parts:
-            model = getattr(write_periodic, "_model", None)
+            mkey = (BACKEND_KIND, current_spec().renderer_name())
+            cache = getattr(write_periodic, "_models", {})
+            model = cache.get(mkey)
             if model is None:
                 try:
                     model = load_model(BACKEND_KIND == "mock")
-                    write_periodic._model = model
+                    cache[mkey] = model
+                    write_periodic._models = cache
                 except Exception:
                     pass
-            atomic_json(os.path.join(out, "reqstats.json"), rq_merge(parts, model))
+            rq_write_merged(out, parts, prior=prior_reqstats, model=model)
     except Exception:
         pass
 

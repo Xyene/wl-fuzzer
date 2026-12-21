@@ -23,6 +23,9 @@ import re
 
 # IFACE_K, or the per-client alias cN_IFACE_K
 _SERVER_NAME_RE = re.compile(r"^(?:c[0-3]_)?(?P<iface>[A-Za-z_][A-Za-z0-9_]*?)_(?P<k>\d+)$")
+_DISPLAY_NAME_RE = re.compile(r"^c[0-3]_display$")
+_REGISTRY_NAME_RE = re.compile(r"^c[0-3]_registry$")
+_SAFE_LABEL_RE = re.compile(r"[^A-Za-z0-9._+-]+")
 
 
 def op_keys(prog, model):
@@ -35,6 +38,10 @@ def op_keys(prog, model):
         it = ifaces.get(name)
         if it:
             return it
+        if _DISPLAY_NAME_RE.match(name):
+            return "wl_display"
+        if _REGISTRY_NAME_RE.match(name):
+            return "wl_registry"
         m = _SERVER_NAME_RE.match(name)
         if m and model.iface(m.group("iface")):
             return m.group("iface")
@@ -44,10 +51,24 @@ def op_keys(prog, model):
         k, f = line.kind, line.fields
         key = None
         try:
-            if k in ("bind", "bind!") and len(f) >= 3:
+            if k == "connect" and f:
+                ifaces[f[0] + "_display"] = "wl_display"
+                ifaces[f[0] + "_registry"] = "wl_registry"
+            elif k in ("bind", "bind!") and len(f) >= 3:
                 iface = f[2].split("@", 1)[0]
                 ifaces[f[1]] = iface
                 key = iface
+            elif k == "name" and len(f) == 2 and (f[1].startswith("o:$ev:") or f[1].startswith("o:$ev!:")):
+                ref = f[1].split(":", 2)[2]
+                obj, ev, idx = ref.rsplit(".", 2)
+                hi = host_iface(obj)
+                it = model.iface(hi) if hi else None
+                evd = next((e for e in it.events if e["name"] == ev), None) if it else None
+                ai = int(idx)
+                if evd and 0 <= ai < len(evd["args"]):
+                    ti = evd["args"][ai].get("interface")
+                    if ti:
+                        ifaces[f[0]] = ti
             elif k == "req" and f:
                 obj, _, rq = f[0].partition(".")
                 hi = host_iface(obj)
@@ -98,7 +119,10 @@ def op_keys(prog, model):
 
 
 class ReqStats:
-    def __init__(self):
+    def __init__(self, build_label=None, renderer=None, run_id=None):
+        self.build_label = build_label
+        self.renderer = renderer
+        self.run_id = run_id
         self.requests = {}
         self.binds = {}
         self.skip_reasons = {}
@@ -151,10 +175,17 @@ class ReqStats:
         self.dirty = True
 
     def to_dict(self):
-        return {"programs": self.programs, "ops_total": self.ops_total,
-                "ops_executed": self.ops_executed, "ops_skipped": self.ops_skipped,
-                "requests": self.requests, "binds": self.binds,
-                "skip_reasons": self.skip_reasons}
+        d = {"programs": self.programs, "ops_total": self.ops_total,
+             "ops_executed": self.ops_executed, "ops_skipped": self.ops_skipped,
+             "requests": self.requests, "binds": self.binds,
+             "skip_reasons": self.skip_reasons}
+        if self.build_label:
+            d["build_label"] = self.build_label
+        if self.renderer:
+            d["renderer"] = self.renderer
+        if self.run_id:
+            d["run_id"] = self.run_id
+        return d
 
     def write(self, path):
         atomic_json(path, self.to_dict())
@@ -208,23 +239,138 @@ def merge(parts, model=None):
 
 
 def reachable_requests(model):
-    """{"iface.request"} on interfaces reachable from the model's globals:
-    a global, or created by a new_id arg of a request or an event of a
-    reachable interface (wl_display: every client has one)."""
-    seen = set()
-    todo = [g for g in list(model.globals) + ["wl_display"] if model.iface(g)]
+    """{"iface.request"} on interfaces reachable from the model's globals,
+    honouring `since` versions on advertised globals, requests and events
+    (wl_display v1: every client has one)."""
+    max_ver = {}
+    todo = []
+    for g, gv in model.globals.items():
+        it = model.iface(g)
+        if not it:
+            continue
+        try:
+            v = int(gv)
+        except (TypeError, ValueError):
+            v = 1
+        v = min(max(v, 1), it.version)
+        if v > max_ver.get(g, 0):
+            max_ver[g] = v
+            todo.append(g)
+    if model.iface("wl_display") and "wl_display" not in max_ver:
+        max_ver["wl_display"] = 1
+        todo.append("wl_display")
     while todo:
         n = todo.pop()
-        if n in seen:
-            continue
-        seen.add(n)
+        v = max_ver[n]
         it = model.iface(n)
         for m in it.requests + it.events:
+            if m.get("since", 1) > v:
+                continue
             for a in m["args"]:
                 t = a.get("interface")
-                if a["type"] == "new_id" and t and t not in seen and model.iface(t):
-                    todo.append(t)
-    return {"%s.%s" % (n, r["name"]) for n in seen for r in model.iface(n).requests}
+                if a["type"] == "new_id" and t and model.iface(t):
+                    nv = min(v, model.iface(t).version)
+                    if nv > max_ver.get(t, 0):
+                        max_ver[t] = nv
+                        todo.append(t)
+    return {"%s.%s" % (n, r["name"]) for n, v in max_ver.items()
+            for r in model.iface(n).requests if r.get("since", 1) <= v}
+
+
+def safe_label(label):
+    """Filename-safe token for a build+renderer label."""
+    s = _SAFE_LABEL_RE.sub("_", str(label or "default")).strip("._")
+    return s or "default"
+
+
+def load_prior(out_dir):
+    """Load persisted per-build/renderer reqstats from `<out>/reqstats/*.json`.
+    Returns `{build_label: dict}`."""
+    rdir = os.path.join(out_dir, "reqstats")
+    out = {}
+    if not os.path.isdir(rdir):
+        return out
+    for fn in sorted(os.listdir(rdir)):
+        if not fn.endswith(".json") or fn.startswith("."):
+            continue
+        try:
+            with open(os.path.join(rdir, fn)) as f:
+                d = json.load(f)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(d, dict):
+            continue
+        lbl = d.get("build_label") or fn[:-5]
+        out[lbl] = d
+    return out
+
+
+def merge_by_build(parts, prior=None, model=None):
+    """Merge current-run worker `parts` with `prior` (`{build_label: dict}`)
+    keeping separate statistics per build and renderer.
+    Returns `(combined, per_build, updated_labels)`:
+      - `per_build`: `{label: merged_dict}` (prior-only labels preserved as-is
+        so a phase switch does not overwrite their renderer-specific stats);
+      - `updated_labels`: labels present in `parts`;
+      - `combined`: overall merged dict across all labels plus `by_build`."""
+    prior = dict(prior or {})
+    grouped = {}
+    renderers = {}
+    for p in parts:
+        if not isinstance(p, dict):
+            continue
+        lbl = p.get("build_label") or "default"
+        grouped.setdefault(lbl, []).append(p)
+        if p.get("renderer"):
+            renderers[lbl] = p["renderer"]
+
+    per_build = {}
+    updated = set()
+    for lbl in sorted(set(prior) | set(grouped)):
+        if lbl in grouped:
+            lparts = ([prior[lbl]] if lbl in prior else []) + grouped[lbl]
+            md = merge(lparts, model=model)
+            md["build_label"] = lbl
+            r = renderers.get(lbl) or (prior[lbl].get("renderer") if lbl in prior else None)
+            if r:
+                md["renderer"] = r
+            per_build[lbl] = md
+            updated.add(lbl)
+        else:
+            per_build[lbl] = prior[lbl]
+
+    combined = merge(list(per_build.values()), model=model)
+    by_build = {}
+    for lbl, d in sorted(per_build.items()):
+        ent = {
+            "programs": d.get("programs", 0),
+            "ops_total": d.get("ops_total", 0),
+            "ops_executed": d.get("ops_executed", 0),
+            "ops_skipped": d.get("ops_skipped", 0),
+            "skip_ratio": d.get("skip_ratio", 0.0),
+            "requests_never_executed": d.get("requests_never_executed", 0),
+            "skip_reasons": d.get("skip_reasons", {}),
+            "file": "reqstats/%s.json" % safe_label(lbl),
+        }
+        if d.get("renderer"):
+            ent["renderer"] = d["renderer"]
+        by_build[lbl] = ent
+    combined["by_build"] = by_build
+    return combined, per_build, updated
+
+
+def write_merged(out_dir, parts, prior=None, model=None):
+    """Merge current worker `parts` with `prior` and atomically write
+    `<out>/reqstats/<safe_label>.json` (for updated labels) and the combined
+    `<out>/reqstats.json` (with `by_build`)."""
+    combined, per_build, updated = merge_by_build(parts, prior=prior, model=model)
+    if updated:
+        rdir = os.path.join(out_dir, "reqstats")
+        os.makedirs(rdir, exist_ok=True)
+        for lbl in sorted(updated):
+            atomic_json(os.path.join(rdir, safe_label(lbl) + ".json"), per_build[lbl])
+    atomic_json(os.path.join(out_dir, "reqstats.json"), combined)
+    return combined
 
 
 def atomic_json(path, data, indent=1):

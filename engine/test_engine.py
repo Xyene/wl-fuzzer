@@ -100,6 +100,70 @@ check("reqstats_never_real_only",
       "wl_surface.attach" in _mg["never_executed"] and
       "wl_surface.commit" not in _mg["never_executed"])
 
+# reqstats: name op (o:$ev: and o:$ev!:), cN_display/cN_registry, since version
+# gates in reachable_requests(), and per-build/renderer merging
+from reqstats import reachable_requests, merge_by_build
+_RM = Model({
+    "interfaces": {
+        "wl_display": {"version": 1, "requests": [
+            {"name": "sync", "opcode": 0, "since": 1, "args": [
+                {"name": "cb", "type": "new_id", "interface": "wl_callback"}]},
+            {"name": "get_registry", "opcode": 1, "since": 1, "args": [
+                {"name": "reg", "type": "new_id", "interface": "wl_registry"}]},
+        ], "events": []},
+        "wl_callback": {"version": 1, "requests": [], "events": []},
+        "wl_registry": {"version": 1, "requests": [
+            {"name": "bind", "opcode": 0, "since": 1, "args": [
+                {"name": "name", "type": "uint"}, {"name": "id", "type": "new_id", "interface": None}]},
+        ], "events": []},
+        "mgr_v": {"version": 2, "requests": [
+            {"name": "ping_v1", "opcode": 0, "since": 1, "args": []},
+            {"name": "ping_v2", "opcode": 1, "since": 2, "args": []},
+        ], "events": [
+            {"name": "offer_v1", "since": 1, "args": [
+                {"name": "id", "type": "new_id", "interface": "off_v1"}]},
+            {"name": "offer_v2", "since": 2, "args": [
+                {"name": "id", "type": "new_id", "interface": "off_v2"}]},
+        ]},
+        "off_v1": {"version": 2, "requests": [
+            {"name": "destroy", "opcode": 0, "since": 1, "args": []},
+            {"name": "v2_only", "opcode": 1, "since": 2, "args": []},
+        ], "events": []},
+        "off_v2": {"version": 2, "requests": [
+            {"name": "destroy", "opcode": 0, "since": 1, "args": []},
+        ], "events": []},
+    },
+    "globals": {"mgr_v": 1},
+})
+_p_nm = Program.parse(
+    "connect c0\n"
+    "bind c0 m mgr_v 1\n"
+    "req c0_display.get_registry new:r0\n"
+    "name o1 o:$ev:m.offer_v1.0\n"
+    "req o1.destroy\n"
+    "name o2 o:$ev!:m.offer_v1.0\n"
+    "req o2.destroy\n")
+check("reqstats_name_and_display",
+      [k for _, k in op_keys(_p_nm, _RM)] ==
+      [None, "mgr_v", "wl_display.get_registry", None, "off_v1.destroy", None, "off_v1.destroy"])
+_rr = reachable_requests(_RM)
+check("reqstats_reachable_honours_since",
+      "mgr_v.ping_v1" in _rr and "off_v1.destroy" in _rr and
+      "mgr_v.ping_v2" not in _rr and "off_v1.v2_only" not in _rr and
+      "off_v2.destroy" not in _rr)
+_rs1 = ReqStats(build_label="giga:asan-input", renderer="pixman")
+_rs1.account(_p_nm, {"ops_total": 7, "ops_executed": 7, "skipped": []}, _RM)
+_rs2 = ReqStats(build_label="giga:asan-input+gles2", renderer="gles2")
+_rs2.account(_p_nm, {"ops_total": 7, "ops_executed": 7, "skipped": []}, _RM)
+_comb1, _pb1, _upd1 = merge_by_build([_rs1.to_dict()], model=_RM)
+_comb2, _pb2, _upd2 = merge_by_build([_rs2.to_dict()], prior=_pb1, model=_RM)
+check("reqstats_merge_by_build_preserves_prior",
+      set(_pb2) == {"giga:asan-input", "giga:asan-input+gles2"} and
+      _upd2 == {"giga:asan-input+gles2"} and
+      _comb2["programs"] == 2 and
+      _comb2["by_build"]["giga:asan-input"]["programs"] == 1 and
+      _comb2["by_build"]["giga:asan-input+gles2"]["renderer"] == "gles2")
+
 # ---- mutators: never crash, parseable output, type-correctness-ish ----
 rng = random.Random(42)
 # a made-up target's ctl commands; only the allowed ones may be inserted

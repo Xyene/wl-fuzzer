@@ -189,6 +189,37 @@ try:
           "zwp_linux_dmabuf_v1" not in m_vk.globals
           and "wp_linux_drm_syncobj_manager_v1" not in m_vk.globals
           and m_vk.globals.get("wp_color_manager_v1") == 2, m_vk.globals)
+
+    # 5) reqstats persistence across renderer phase switches (pixman -> gles2 -> pixman)
+    out_ph = os.path.join(tmp, "out-phases")
+    for ph_i, rend in enumerate(("pixman", "gles2", "pixman")):
+        cmd_ph = [sys.executable, "-I", os.path.join(HERE, "fuzz.py"), "run",
+                  "--target", "sway", "--build", "mock", "--mock", "--workers", "1",
+                  "--duration", "4", "--seeds", seeds, "--out", out_ph, "--restart-n", "50",
+                  "--rng-seed", str(10 + ph_i), "--renderer", rend]
+        r_ph = subprocess.run(cmd_ph, capture_output=True, text=True)
+        check("reqstats_phase_%d_%s_rc0" % (ph_i, rend), r_ph.returncode == 0, r_ph.stderr[-300:])
+        if ph_i == 0:
+            rq0 = json.load(open(os.path.join(out_ph, "reqstats.json")))
+            p0_progs = rq0["by_build"]["mock"]["programs"]
+        elif ph_i == 1:
+            rq1 = json.load(open(os.path.join(out_ph, "reqstats.json")))
+            check("reqstats_phase_gles2_keeps_pixman",
+                  "mock" in rq1.get("by_build", {}) and
+                  "mock+gles2" in rq1.get("by_build", {}) and
+                  rq1["by_build"]["mock"]["programs"] == p0_progs and
+                  rq1["by_build"]["mock+gles2"]["programs"] > 0 and
+                  rq1["by_build"]["mock+gles2"]["renderer"] == "gles2",
+                  rq1.get("by_build"))
+            g1_progs = rq1["by_build"]["mock+gles2"]["programs"]
+        else:
+            rq2 = json.load(open(os.path.join(out_ph, "reqstats.json")))
+            check("reqstats_phase_pixman2_accumulates_and_keeps_gles2",
+                  rq2["by_build"]["mock"]["programs"] > p0_progs and
+                  rq2["by_build"]["mock+gles2"]["programs"] == g1_progs and
+                  os.path.exists(os.path.join(out_ph, rq2["by_build"]["mock"]["file"])) and
+                  os.path.exists(os.path.join(out_ph, rq2["by_build"]["mock+gles2"]["file"])),
+                  rq2.get("by_build"))
 finally:
     shutil.rmtree(tmp, ignore_errors=True)
 

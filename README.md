@@ -274,11 +274,18 @@ their edges only).
 
 Resume and persistence: when resuming into an existing `--out`, the engine
 preloads confirmed buckets from `<out>/{crashes,hangs,state}` alongside
-`--known` and restores the persisted coverage virgin map (`virgin.bin`,
+`--known`, restores the persisted coverage virgin map (`virgin.bin`,
 keyed to the target build fingerprint and map size) so restarts skip
-re-priming (`--reprime` forces priming). Compositor crashes during startup
-(`BootCrash`) are recorded under `crashes/` (`boot_crashes` in
-`stats.json`) and retried with a fresh variant before failing a worker.
+re-priming (`--reprime` forces priming), and preserves per-build and
+per-renderer request execution statistics under `<out>/reqstats/<label>.json`
+(summarized in `by_build` of `<out>/reqstats.json`) so switching phases
+or renderers does not overwrite earlier phases' request counts. Corpus
+files also carry comment headers (`# wlfz-variant:`, `# wlfz-died:`,
+`# wlfz-srv:`) feeding observed client deaths and server-created objects
+(`cN_IFACE_K`) back into mutation (falling back to `_0` guesses when
+absent). Compositor crashes during startup (`BootCrash`) are recorded
+under `crashes/` (`boot_crashes` in `stats.json`) and retried with a
+fresh variant before failing a worker.
 
 Mixed-build campaigns: `--build-mix NAME=PATH[:BUILD][@WEIGHT],...`
 (repeatable, with optional `--build-shares NAME=W,...`) splits workers
