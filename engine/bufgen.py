@@ -240,10 +240,13 @@ class UploadFailGen:
         if not roles:
             return []
         free = [c for c in CLIENTS if c not in st.clients and c not in taken]
-        if free and (not st.clients or rng.random() < 0.5):
+        usable = st.usable_clients()
+        if free and (not usable or rng.random() < 0.5):
             client, new = free[0], True
+        elif usable:
+            client, new = rng.choice(usable), False
         else:
-            client, new = rng.choice(sorted(st.clients)), False
+            return []
         s = _Snip(rng, self.gl, client, prefix)
         if new:
             s.add("connect", client)

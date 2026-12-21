@@ -216,5 +216,16 @@ for i in range(200):
             conn.add(l.fields[0])
 check("bufgen_free_client", conn == {"c3"})
 
+st_doomed = State()
+st_doomed.clients.add("c0")
+st_doomed.doomed.add("c0")
+# with c0 doomed and c1..c3 taken, snippet emits nothing rather than dead c0 ops
+check("bufgen_skips_all_doomed",
+      gen.snippet(rng, st_doomed, "ud_", taken={"c0", "c1", "c2", "c3"}) == [])
+# with c1 free and c0 doomed, snippet connects c1 instead of reusing doomed c0
+sn_d = gen.snippet(rng, st_doomed, "ud2_", taken={"c0", "c2", "c3"})
+check("bufgen_prefers_free_over_doomed",
+      bool(sn_d) and sn_d[0].kind == "connect" and sn_d[0].fields == ["c1"])
+
 print("\n%d passed, %d failed" % (PASS, FAIL))
 sys.exit(1 if FAIL else 0)

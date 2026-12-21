@@ -615,6 +615,46 @@ m_lim._prune_client_death(p_m, d_map2, mode="move")
 op_kinds = [l.kind for l in p_m.lines if l.is_op]
 check("died_move_puts_kill_at_tail", op_kinds[-1] == "raw")
 
+# multi-client death pruning + doomed-client avoidance during mutation
+p_multi_dead = Program.parse(
+    "# wlfz v1\n# wlfz-died: c0@2 c1@6\n"
+    "connect c0\n"
+    "bind c0 comp0 wl_compositor 6\n"
+    "roundtrip c0\n"
+    "req comp0.create_surface new:s0\n"
+    "connect c1\n"
+    "bind c1 comp1 wl_compositor 6\n"
+    "roundtrip c1\n"
+    "req comp1.create_surface new:s1\n")
+p_md = p_multi_dead.copy()
+d_multi = strip_died_header(p_md)
+m_md = Mutator(MODEL, None, rng=random.Random(1))
+dead_at = m_md._prune_client_deaths(p_md, d_multi)
+check("died_multi_prunes_both_clients",
+      not any(l.kind == "req" for l in p_md.lines) and len(dead_at) == 2)
+st_after = analyze(p_md, MODEL, dead_lines=dead_at)
+check("died_marks_both_doomed", st_after.doomed == {"c0", "c1"} and st_after.usable_clients() == [])
+# mutate() on a dead-c0 program does not append new c0 requests after c0's death line
+p_dead_only = Program.parse(
+    "# wlfz v1\n# wlfz-died: c0@2\n"
+    "connect c0\n"
+    "bind c0 comp0 wl_compositor 6\n"
+    "roundtrip c0\n"
+    "req comp0.create_surface new:s0\n"
+    "req s0.commit\n")
+_appended_dead_c0 = 0
+for _s in range(50):
+    _mm = Mutator(MODEL, None, rng=random.Random(_s))
+    _ch = _mm.mutate(p_dead_only, rounds=1)
+    _cl = op_clients(_ch)
+    _ops = [(i, l) for i, l in enumerate(_ch.lines) if l.is_op]
+    _rts = [i for i, l in _ops if l.kind == "roundtrip" and l.fields == ["c0"]]
+    if _rts:
+        # no req on c0 should be appended after c0's final death roundtrip
+        if any(l.kind == "req" and _cl.get(i) == "c0" for i, l in _ops if i > _rts[-1]):
+            _appended_dead_c0 += 1
+check("died_mutate_avoids_dead_client_tail", _appended_dead_c0 == 0)
+
 # invalid-enum model helpers and m_invalid_enum mutator
 enum_model = Model({
     "interfaces": {

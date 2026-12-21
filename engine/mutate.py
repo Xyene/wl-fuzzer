@@ -144,6 +144,8 @@ class Mutator:
         self.dmabuf = bool(dmabuf)
         self.syncobj = (bool(syncobj)
                         and "wp_linux_drm_syncobj_manager_v1" in self.model.globals)
+        self._mut_prog = None
+        self._dead_at = None
         self.fd_tokens = (list(FD_TOKENS)
                           + (list(UDMABUF_FD_TOKENS) if self.dmabuf else [])
                           + (list(SYNCOBJ_FD_TOKENS) if self.syncobj else []))
@@ -187,34 +189,47 @@ class Mutator:
     def mutate(self, prog: Program, rounds: int | None = None) -> Program:
         child = prog.copy()
         died = strip_died_header(child)
-        if died:
-            r = self.rng.random()
-            if r < 0.5:
-                self._prune_client_death(child, died, mode="truncate")
-            elif r < 0.75:
-                self._prune_client_death(child, died, mode="move")
-        n = rounds if rounds is not None else self.rng.choice([1, 1, 1, 2, 2, 3])
-        methods = [m for _, m in self._weighted]
-        weights = [w for w, _ in self._weighted]
-        for _ in range(n):
-            m = self.rng.choices(methods, weights=weights, k=1)[0]
-            try:
-                m(child)
-            except Exception:
-                pass
-        self._enforce_limits(child)
+        dead_at = self._prune_client_deaths(child, died) if died else {}
+        self._mut_prog = child
+        self._dead_at = dead_at or None
+        try:
+            n = rounds if rounds is not None else self.rng.choice([1, 1, 1, 2, 2, 3])
+            methods = [m for _, m in self._weighted]
+            weights = [w for w, _ in self._weighted]
+            for _ in range(n):
+                m = self.rng.choices(methods, weights=weights, k=1)[0]
+                try:
+                    m(child)
+                except Exception:
+                    pass
+            self._enforce_limits(child)
+        finally:
+            self._mut_prog = None
+            self._dead_at = None
         return child
 
-    def _prune_client_death(self, prog: Program, died: dict[str, int], mode: str = "truncate"):
-        """Given `{client: op_index}` recorded when the parent ran, either
-        truncate dead ops of that client after `op_index`, or move the killing
-        op to the client's tail so later ops can actually execute."""
+    def _prune_client_deaths(self, prog: Program, died: dict[str, int]) -> dict[int, set[str]]:
+        """Prune dead tail ops for every client in `died` and return
+        `{id(line): {client}}` marking where each client died so analyze()
+        treats it as doomed during subsequent mutation rounds."""
         op_lines = [i for i, l in enumerate(prog.lines) if l.is_op]
-        cands = [(c, idx) for c, idx in sorted(died.items()) if 0 <= idx < len(op_lines)]
-        if not cands:
-            return
-        client, op_idx = self.rng.choice(cands)
-        death_line = op_lines[op_idx]
+        targets = [(c, prog.lines[op_lines[idx]])
+                   for c, idx in sorted(died.items()) if 0 <= idx < len(op_lines)]
+        dead_at: dict[int, set[str]] = {}
+        for client, death_obj in targets:
+            death_line = next((i for i, l in enumerate(prog.lines) if l is death_obj), None)
+            if death_line is None:
+                continue
+            mode = "move" if self.rng.random() < 0.2 else "truncate"
+            mark = self._prune_one_death(prog, client, death_line, mode=mode)
+            if mark is not None:
+                dead_at.setdefault(id(mark), set()).add(client)
+        return dead_at
+
+    def _prune_one_death(self, prog: Program, client: str, death_line: int,
+                         mode: str = "truncate"):
+        """Prune one dead client starting at `death_line`. Returns the Line
+        object where `client` dies (after any move), or None."""
         cl = op_clients(prog)
         if mode == "move":
             kill_line = None
@@ -238,8 +253,9 @@ class Mutator:
                 if not used_later and tail is not None and tail > kill_line + 1:
                     line = prog.lines.pop(kill_line)
                     prog.lines.insert(tail - 1, line)
-                    return
+                    return line
         # truncate: drop ops on `client` after death_line (until any reconnect)
+        death_obj = prog.lines[death_line]
         to_del = []
         for k in range(death_line + 1, len(prog.lines)):
             if cl.get(k) != client:
@@ -249,11 +265,24 @@ class Mutator:
             to_del.append(k)
         for k in reversed(to_del):
             del prog.lines[k]
+        return death_obj
+
+    def _prune_client_death(self, prog: Program, died: dict[str, int], mode: str = "truncate"):
+        """Given `{client: op_index}` recorded when the parent ran, either
+        truncate dead ops of that client after `op_index`, or move the killing
+        op to the client's tail so later ops can actually execute."""
+        op_lines = [i for i, l in enumerate(prog.lines) if l.is_op]
+        cands = [(c, idx) for c, idx in sorted(died.items()) if 0 <= idx < len(op_lines)]
+        if not cands:
+            return
+        client, op_idx = self.rng.choice(cands)
+        self._prune_one_death(prog, client, op_lines[op_idx], mode=mode)
 
     # -- helpers ------------------------------------------------------------
 
     def _state(self, prog, upto=None):
-        return analyze(prog, self.model, upto)
+        dl = self._dead_at if prog is self._mut_prog else None
+        return analyze(prog, self.model, upto, dead_lines=dl)
 
     def _op_indices(self, prog):
         return [i for i, l in enumerate(prog.lines) if l.is_op]
@@ -1705,8 +1734,8 @@ class Mutator:
             out.append(l)
         renamed = [rename_line(l, mapping) for l in out]
         # binds keep the donor's client field; move them onto the host client
-        if client is None and st.clients:
-            client = self.rng.choice(sorted(st.clients))
+        if client is None and st.usable_clients():
+            client = self.rng.choice(st.usable_clients())
         for l in renamed:
             if l.kind in ("bind", "bind!") and client and l.fields:
                 l.set_field(0, client)
@@ -2058,9 +2087,9 @@ def names_used_strict(line):
                 out.append(t[3:])
     elif line.kind == "rawreq" and line.fields and "#" not in line.fields[0]:
         out.append(line.fields[0])
-    elif line.kind == "name" and len(line.fields) >= 2 and line.fields[1].startswith("o:$ev:"):
+    elif line.kind == "name" and len(line.fields) >= 2 and (line.fields[1].startswith("o:$ev:") or line.fields[1].startswith("o:$ev!:")):
         # its host unknown, `name` is skip:unresolved and names nothing
-        out.append(line.fields[1][6:].split(".", 1)[0])
+        out.append(line.fields[1].split(":", 2)[2].split(".", 1)[0])
     elif line.kind == "syncobj_signal" and line.fields and NAME_RE.match(line.fields[0]):
         out.append(line.fields[0])
     elif line.kind in ("fd_trunc", "fd_grow", "fd_write", "fd_close") and line.fields and NAME_RE.match(line.fields[0]):
@@ -2101,8 +2130,8 @@ def op_clients(prog):
         elif l.kind in ("req", "rawreq"):
             h = f[0].split(".", 1)[0] if l.kind == "req" else f[0]
             c = h.split("#", 1)[0] if "#" in h else _name_client(h, owner)
-        elif l.kind == "name" and len(f) >= 2 and f[1].startswith("o:$ev:"):
-            c = _name_client(f[1][6:].split(".", 1)[0], owner)
+        elif l.kind == "name" and len(f) >= 2 and (f[1].startswith("o:$ev:") or f[1].startswith("o:$ev!:")):
+            c = _name_client(f[1].split(":", 2)[2].split(".", 1)[0], owner)
         elif l.kind == "syncobj_signal" and NAME_RE.match(f[0]):
             c = _name_client(f[0], owner)
         if c is None:

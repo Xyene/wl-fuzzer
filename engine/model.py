@@ -271,7 +271,8 @@ def parse_srv_header(prog: Program):
     return out if found else None
 
 
-def analyze(prog: Program, model: Model, upto: int | None = None) -> State:
+def analyze(prog: Program, model: Model, upto: int | None = None,
+            dead_lines: dict | None = None) -> State:
     st = State()
     observed_srv = parse_srv_header(prog)
     for i, line in enumerate(prog.lines):
@@ -330,6 +331,10 @@ def analyze(prog: Program, model: Model, upto: int | None = None) -> State:
                 _apply_rawreq(st, model, line)
         except Exception:
             pass
+        if dead_lines and id(line) in dead_lines:
+            for dc in dead_lines[id(line)]:
+                if dc in st.clients:
+                    st.doomed.add(dc)
     return st
 
 
