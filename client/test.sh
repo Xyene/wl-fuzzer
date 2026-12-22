@@ -165,6 +165,9 @@ step $([ $rc = 0 ] \
 
 # 3c3. shot: a fullscreen buffer comes back pixel for pixel; no such output -> skip
 if [ "$T" = sway ]; then
+	# the window of the program before never takes its size: let the layout
+	# change that waits for it time out, or the image still shows that window
+	sleep 0.5
 	cat > $OUT/shot.wlfz <<EOF
 ctl "output HEADLESS-1 mode 640x480"
 ctl "output HEADLESS-1 scale 1"
