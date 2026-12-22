@@ -313,10 +313,11 @@ apportion proportionally across builds. Every finding records `build_name`, `bui
 `cross_build_status` (`both`, `only:<build>`, `partial`) from replaying
 the finding once on each other build in the mix; `stats.json` adds
 `by_build` (per-build throughput, edges, and known-crash reboot overhead).
-`fuzz.py cmin` accepts `--build-mix`, `--ndebug` (auto-enabled when
-`--write-virgin DIR` already contains `virgin-<slot>-ndebug.json`), and
-`--write-virgin DIR` to preserve coverage across all builds (including
-`<slot>-ndebug`) while updating virgin maps. `fuzz.py merge` combines
+`fuzz.py cmin` accepts `--build-mix`, `--ndebug` (also evaluate each
+slot's NDEBUG build, one more run of every input per build; without it,
+programs only NDEBUG builds need are dropped), and `--write-virgin DIR`
+to preserve coverage across all evaluated builds while updating virgin
+maps. `fuzz.py merge` combines
 multiple campaign directories (corpora, `states.bin`, matching virgin
 maps including `<slot>-ndebug` and separate `<slot>-xwl`, findings, hit
 counters, and `known-extra/`, with optional `--replay-edges` / `--cmin`

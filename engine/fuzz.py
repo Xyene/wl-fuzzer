@@ -3902,28 +3902,17 @@ def cmd_cmin(args):
             sys.exit(2)
 
     if mix_slots:
-        include_nd_slots = set()
-        include_xwl_slots = set()
-        for slot in mix_slots:
-            if getattr(args, "ndebug", False):
-                include_nd_slots.add(slot.name)
-            elif write_virgin_dir:
-                _, mp_nd = buildmix.virgin_paths(write_virgin_dir, slot.name + "-ndebug")
-                if os.path.exists(mp_nd):
-                    include_nd_slots.add(slot.name)
-            if write_virgin_dir and slot.x11_spec is not None and not slot.x11_same_install:
-                _, mp_x = buildmix.virgin_paths(write_virgin_dir, slot.name + "-xwl")
-                if os.path.exists(mp_x):
-                    include_xwl_slots.add(slot.name)
-        all_targets = buildmix.expand_targets(
-            mix_slots, include_ndebug=True, include_x11=True,
+        # companion builds only on request: each one runs every input again,
+        # which must not depend on what maps a campaign's --write-virgin
+        # directory happens to have
+        eval_targets = buildmix.expand_targets(
+            mix_slots, include_ndebug=bool(getattr(args, "ndebug", False)),
             fingerprint_fn=build_fingerprint, mock=args.mock)
-        eval_targets = [
-            t for t in all_targets
-            if t["role"] == "normal"
-            or (t["role"] == "ndebug" and t["slot"] in include_nd_slots)
-            or (t["role"] == "x11" and t["slot"] in include_xwl_slots)
-        ]
+        if getattr(args, "ndebug", False):
+            for slot in mix_slots:
+                if slot.ndebug_spec is None:
+                    sys.stderr.write("[cmin] --ndebug: %s (%s) has no NDEBUG build, skipped\n"
+                                     % (slot.name, slot.build))
         feats = {}                  # idx -> array('I') of namespaced features
         per_build = {}
         skipped = {}
@@ -4289,8 +4278,9 @@ def main():
                         "preserving edge coverage on every build")
     c.add_argument("--ndebug", dest="ndebug", action="store_true",
                    help="with --build-mix: also evaluate each slot's NDEBUG build "
-                        "(<slot>-ndebug) and write its virgin map (auto-enabled when "
-                        "--write-virgin already contains virgin-<slot>-ndebug.json)")
+                        "(<slot>-ndebug), so that programs only it needs are kept, "
+                        "and write its virgin map; runs every input once more per "
+                        "NDEBUG build")
     c.add_argument("--write-virgin", dest="write_virgin", default=None, metavar="DIR",
                    help="also write/merge observed coverage into virgin*.bin+json under DIR")
     c.add_argument("--json", default=None, help="also write the summary here")

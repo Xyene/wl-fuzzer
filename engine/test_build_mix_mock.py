@@ -381,7 +381,7 @@ try:
     # -----------------------------------------------------------------------
     # 5. Coverage-guided --ndebug-workers under --build-mix:
     #    own <slot>-ndebug virgin map, corpus additions + rate cap, cross-build
-    #    replay, resume, and cmin --ndebug + auto-detect
+    #    replay, resume, and cmin with and without --ndebug
     # -----------------------------------------------------------------------
     fake_builds = os.path.join(tmp, "fake_sway_builds")
     for bname in ("mock-giga", "mock-giga-ndebug", "mock-master", "mock-master-ndebug"):
@@ -519,19 +519,23 @@ try:
           and open(os.path.join(cmin_nd_vdir, "virgin-giga.bin"), "rb").read()
           != open(os.path.join(cmin_nd_vdir, "virgin-giga-ndebug.bin"), "rb").read())
 
-    # cmin without --ndebug auto-detects existing virgin-*-ndebug.json in --write-virgin
-    cmin_auto_out = os.path.join(tmp, "cmin_auto_out")
-    rc_auto = subprocess.run([
+    # cmin without --ndebug runs only the builds it names, whatever maps
+    # --write-virgin already has, and leaves the other maps alone
+    cmin_plain_out = os.path.join(tmp, "cmin_plain_out")
+    nd_map = os.path.join(cmin_nd_vdir, "virgin-giga-ndebug.bin")
+    nd_before = open(nd_map, "rb").read()
+    rc_plain = subprocess.run([
         sys.executable, os.path.join(HERE, "fuzz.py"), "cmin",
         "--mock", "--target", "sway", "--workers", "2",
         "--build-mix", "giga=mock-giga,master=mock-master",
-        "--in", cmin_in, "--out", cmin_auto_out, "--write-virgin", cmin_nd_vdir,
+        "--in", cmin_in, "--out", cmin_plain_out, "--write-virgin", cmin_nd_vdir,
     ], capture_output=True, text=True, env=env_nd)
-    check("cmin_ndebug_autodetect_ok", rc_auto.returncode == 0, rc_auto.stderr[-500:])
-    csum_auto = json.loads(rc_auto.stdout.strip().splitlines()[-1])
-    check("cmin_ndebug_autodetect_includes_ndebug",
-          "giga-ndebug" in csum_auto.get("by_build", {})
-          and "master-ndebug" in csum_auto.get("by_build", {}), csum_auto.get("by_build"))
+    check("cmin_without_ndebug_ok", rc_plain.returncode == 0, rc_plain.stderr[-500:])
+    csum_plain = json.loads(rc_plain.stdout.strip().splitlines()[-1])
+    check("cmin_without_ndebug_runs_named_builds_only",
+          set(csum_plain.get("by_build", {})) == {"giga", "master"}
+          and csum_plain["ran"] == 2 * csum_plain["in"], csum_plain)
+    check("cmin_without_ndebug_leaves_ndebug_map", open(nd_map, "rb").read() == nd_before)
 
 finally:
     shutil.rmtree(tmp, ignore_errors=True)
