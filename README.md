@@ -178,6 +178,17 @@ events never reach clients on the other workers. Their variant gets the
 `nogestures` profile (with a random variant's `gestures` profile dropped)
 and findings record it like any other variant.
 
+`--ipcsub-workers N` runs the target's passive IPC event subscriber
+(sway: `targets/sway/ipcsub.py`, gated by `WLFZ_SWAY_IPCSUB`) on only N
+workers, setting it off (`WLFZ_SWAY_IPCSUB=0`) on the remaining workers.
+Because the subscriber issues asynchronous IPC queries in response to
+compositor events, isolating it to a subset of workers preserves IPC
+event/query coverage while cutting coverage flicker on the rest. When the
+target supports it, N defaults to `ceil(workers / 4)` (e.g. 4 of 16, 2 of
+6, 1 of 4; or 0 if `WLFZ_SWAY_IPCSUB=0` is set in the environment).
+`stats.json` records `ipcsub_workers`, `cov_confirms`, `confirm_rate`,
+and per-lane `ipcsub_stats` (`ipcsub` vs `no_ipcsub`).
+
 `--ndebug-workers K` makes K workers fuzz the target's release-style
 build, compiled with `NDEBUG` as distributions ship it (sway:
 `BUILD-ndebug`, see
@@ -296,8 +307,8 @@ its own coverage virgin map (`virgin-<name>.bin` and `virgin-<name>.json`,
 falling back to legacy `virgin.bin` when its fingerprint matches) so edge
 positions are never mixed across binaries. Worker splits (`--x11-workers`,
 `--ndebug-workers`, `--config-variant-workers`, `--nogesture-workers`,
-`--fast-txn-workers`, `--state-feedback-workers`) apportion proportionally
-across builds. Every finding records `build_name`, `build_label`,
+`--ipcsub-workers`, `--fast-txn-workers`, `--state-feedback-workers`)
+apportion proportionally across builds. Every finding records `build_name`, `build_label`,
 `hits_by_build`, and (for newly confirmed buckets) `cross_build` /
 `cross_build_status` (`both`, `only:<build>`, `partial`) from replaying
 the finding once on each other build in the mix; `stats.json` adds

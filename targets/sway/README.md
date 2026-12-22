@@ -42,9 +42,13 @@ WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1` (another renderer with
 and `uninstrumented_pixman=True` (see pixman below);
 `inst.ipc(type, payload)` sends a raw IPC request.
 
-Every instance also runs a passive IPC subscriber, as a status bar does
-(`ipcsub.py`, a separate process started once sway is up; off with
-`WLFZ_SWAY_IPCSUB=0`). It subscribes to all ten event types (workspace,
+Every standalone instance runs a passive IPC subscriber, as a status bar
+does (`ipcsub.py`, a separate process started once sway is up; off with
+`WLFZ_SWAY_IPCSUB=0`). Under `engine/fuzz.py run`, `--ipcsub-workers N`
+isolates the subscriber to N workers (default `ceil(workers / 4)`, or 0
+when `WLFZ_SWAY_IPCSUB=0` is set in the environment) and sets
+`WLFZ_SWAY_IPCSUB=0` on the remaining workers to reduce coverage flicker.
+It subscribes to all ten event types (workspace,
 output, mode, window, barconfig_update, binding, shutdown, tick,
 bar_state_update, input), reads and parses every event, and like waybar
 answers workspace, window, output, input, mode and bar events with

@@ -293,7 +293,8 @@ def plan_workers(slots, workers, x11_workers=None, ndebug_workers=None,
                  config_variants=False, config_variant_workers=None,
                  nogesture_workers=None, fast_txn_workers=0, fast_txn_ms=40,
                  max_wait_ms=None, state_feedback="off", state_feedback_workers=None,
-                 lsan_worker=False, no_cov=False, mock=False, fingerprint_fn=None):
+                 lsan_worker=False, ipcsub_workers=None, no_cov=False, mock=False,
+                 fingerprint_fn=None):
     """Build per-worker plans and coverage map descriptors for a --build-mix run.
 
     Returns (plans, map_specs):
@@ -372,6 +373,25 @@ def plan_workers(slots, workers, x11_workers=None, ndebug_workers=None,
             for j, wid in enumerate(wids):
                 if n_s and (j * cnt) // n_s != ((j + 1) * cnt) // n_s:
                     ft_wids.add(wid)
+
+    # Passive IPC subscriber split across slots (spread evenly within each slot;
+    # None means target does not configure ipcsub per worker)
+    ipc_wids = None
+    if ipcsub_workers is not None:
+        if not (0 <= ipcsub_workers <= workers):
+            raise ValueError("--ipcsub-workers %d out of range 0..%d" % (ipcsub_workers, workers))
+        ipc_wids = set()
+        if ipcsub_workers > 0:
+            ipc_counts = allocate_counts(
+                ipcsub_workers, [slot_counts[i] for i in range(n_slots)],
+                caps=slot_counts,
+                min_one=(ipcsub_workers >= sum(1 for c in slot_counts if c > 0)))
+            for i, cnt in enumerate(ipc_counts):
+                wids = slot_wids[i]
+                n_s = len(wids)
+                for j, wid in enumerate(wids):
+                    if n_s and (j * cnt) // n_s != ((j + 1) * cnt) // n_s:
+                        ipc_wids.add(wid)
 
     # Build worker plans + assign coverage maps
     plans = [None] * workers
@@ -453,6 +473,7 @@ def plan_workers(slots, workers, x11_workers=None, ndebug_workers=None,
                 "map_name": map_name,
                 "state_feedback": False,
                 "lsan": False,
+                "ipcsub": (wid in ipc_wids) if ipc_wids is not None else None,
             }
 
     # State-feedback workers: spread proportionally across slots' non-ndebug

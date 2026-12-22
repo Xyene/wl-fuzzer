@@ -862,6 +862,37 @@ def load_virgin(out, shared, fp, map_id=0, map_name=None, load_states=True):
     return True
 
 
+def default_ipcsub_workers(workers):
+    """Default number of workers running the target's passive IPC subscriber:
+    about a quarter of `workers` (ceil(workers / 4), so 4/16, 2/6, 1/4, 1/1)."""
+    return (workers + 3) // 4 if workers > 0 else 0
+
+
+def select_ipcsub_wids(workers, n_ipcsub, cov_wids=None):
+    """Pick `n_ipcsub` worker IDs evenly spread across `cov_wids` (preferring
+    coverage workers over non-coverage ones so IPC subscriber coverage is
+    captured without cluttering worker 0 unless all workers have it)."""
+    if n_ipcsub <= 0 or workers <= 0:
+        return set()
+    n_ipcsub = min(n_ipcsub, workers)
+    if cov_wids is None:
+        pool_a, pool_b = list(range(workers)), []
+    else:
+        cov_set = set(cov_wids)
+        pool_a = [w for w in range(workers) if w in cov_set]
+        pool_b = [w for w in range(workers) if w not in cov_set]
+    out = set()
+    for pool, need in ((pool_a, min(n_ipcsub, len(pool_a))),
+                       (pool_b, max(0, n_ipcsub - len(pool_a)))):
+        n_p = len(pool)
+        if not n_p or need <= 0:
+            continue
+        for j, wid in enumerate(pool):
+            if (j * need) // n_p != ((j + 1) * need) // n_p:
+                out.add(wid)
+    return out
+
+
 class Worker:
     def __init__(self, wid, build, out, shared, seeds, coverage, restart_n,
                  last_k, mock, run_until, rng_seed=1234, ubsan_nonfatal=False,
@@ -869,9 +900,11 @@ class Worker:
                  x11_spec=None, ndebug_spec=None, primers=None, skip_prime=False,
                  state_feedback=True, lsan=False, txn_timeout=None, max_wait_ms=None,
                  nogesture=False, build_name=None, worker_spec=None, map_id=0,
-                 write_seed_copies=True, cross_builds=None, ndebug_cov=False):
+                 write_seed_copies=True, cross_builds=None, ndebug_cov=False,
+                 ipcsub=None):
         self.wid = wid
         self.nogesture = bool(nogesture)   # --nogesture-workers: no gesture bindings
+        self.ipcsub = None if ipcsub is None else bool(ipcsub)  # --ipcsub-workers
         self.build_name = build_name       # --build-mix slot name (e.g. "giga", "master")
         self.worker_spec = worker_spec     # --build-mix per-worker TargetSpec
         self.map_id = 0 if map_id is None else int(map_id)
@@ -948,6 +981,7 @@ class Worker:
         self.write_seed_copies = getattr(self, "write_seed_copies", True)
         self.cross_builds = getattr(self, "cross_builds", None)
         self.ndebug_cov = getattr(self, "ndebug_cov", False)
+        self.ipcsub = getattr(self, "ipcsub", None)
         self._pending_ubsan_cross = []
         self.rq = ReqStats()
         self._rq_path = os.path.join(self.work, "reqstats.json")
@@ -1568,8 +1602,13 @@ class Worker:
 
     def _apply_spec(self):
         """Switch this process to its --build-mix, --x11-workers,
-        --ndebug-workers, --fast-txn-workers or wait-budget settings (the
-        parent built the Worker under the main spec)."""
+        --ndebug-workers, --fast-txn-workers, --ipcsub-workers or
+        wait-budget settings (the parent built the Worker under the main
+        spec)."""
+        if getattr(self, "ipcsub", None) is not None:
+            env_name = getattr(current_spec().module(), "IPCSUB_ENV", None)
+            if env_name:
+                os.environ[env_name] = "1" if self.ipcsub else "0"
         if (self.worker_spec is None and self.x11_spec is None
                 and self.ndebug_spec is None and self.txn_timeout is None
                 and self.max_wait_ms is None):
@@ -1783,7 +1822,7 @@ class Worker:
         st1 = self.last_states or set()
         snew = self.novel_states(st1) if st1 else set()
         if new or (snew and self.state_mode == "keep" and self.state_room()):
-            self.confirm_and_keep(prog, bucketed, st1, snew)
+            self.confirm_and_keep(prog, bucketed, st1, snew, cov_cand=bool(new))
         elif snew:
             self.commit_states(snew)    # observe mode, or no room: count only
         # (not when the re-run ended this instance: the state is a new one's)
@@ -1809,13 +1848,24 @@ class Worker:
         if rebooted:
             self.boot()
 
-    def confirm_and_keep(self, prog, bucketed1, st1=frozenset(), snew1=frozenset()):
+    def confirm_and_keep(self, prog, bucketed1, st1=frozenset(), snew1=frozenset(),
+                         cov_cand=None):
         # re-run once; keep only bits (states) novel in BOTH runs. Retire
         # those bits, and all states seen in either run; a new bit only one
         # run had stays new until it missed FLAKY_MISSES re-runs (it may
         # depend on what earlier cases left on the instance, and a program
         # that reaches it reproducibly is still to be found)
-        self.bump(confirms=1)
+        is_cov_cand = (bucketed1 is not None) if cov_cand is None else bool(cov_cand)
+        ipc_suf = (None if getattr(self, "ipcsub", None) is None
+                   else ("_ipcsub" if self.ipcsub else "_no_ipcsub"))
+        inc = {"confirms": 1}
+        if is_cov_cand:
+            inc["cov_confirms"] = 1
+        if ipc_suf:
+            inc["confirms" + ipc_suf] = 1
+            if is_cov_cand:
+                inc["cov_confirms" + ipc_suf] = 1
+        self.bump(**inc)
         self.bk.replay = True
         try:
             bucketed2, rc, state, status, _ = self.exec_prog(prog)
@@ -1848,24 +1898,33 @@ class Worker:
             if gained:
                 self.bump(edges=gained)
             if flaky:
-                self.bump(flaky_bits=flaky.bit_count(), flaky_retired=retired.bit_count())
+                fb = flaky.bit_count()
+                finc = {"flaky_bits": fb, "flaky_retired": retired.bit_count()}
+                if ipc_suf:
+                    finc["flaky_bits" + ipc_suf] = fb
+                self.bump(**finc)
         st2 = self.last_states or set()
         srepro = snew1 & self.novel_states(st2) if snew1 else set()
         if st1 or st2:
             self.commit_states(set(st1) | st2)
         if repro_new:
+            kinc = {"confirm_kept": 1}
+            if ipc_suf:
+                kinc["confirm_kept" + ipc_suf] = 1
             if getattr(self, "ndebug_spec", None) is not None and getattr(self, "ndebug_cov", False):
                 if (not hasattr(self.sh, "try_claim_ndebug_corpus_slot")
                         or self.sh.try_claim_ndebug_corpus_slot()):
                     self.save_corpus(prog, "ndcov")
-                    self.bump(confirm_kept=1, ndebug_corpus_kept=1)
+                    kinc["ndebug_corpus_kept"] = 1
+                    self.bump(**kinc)
                 else:
                     self.bump(ndebug_corpus_capped=1)
             else:
                 self.save_corpus(prog, "cov")
                 if hasattr(self.sh, "record_corpus_add"):
                     self.sh.record_corpus_add(is_ndebug=False)
-                self.bump(confirm_kept=1, normal_corpus_kept=1)
+                kinc["normal_corpus_kept"] = 1
+                self.bump(**kinc)
         elif srepro and self.state_mode == "keep" and self.state_room():
             self.save_corpus(prog, "state")
             if hasattr(self.sh, "record_corpus_add"):
@@ -2717,6 +2776,21 @@ def cmd_run(args):
     if args.build_shares and not args.build_mix:
         sys.stderr.write("[engine] --build-shares requires --build-mix\n")
         sys.exit(2)
+    ipcsub_env = getattr(current_spec().module(), "IPCSUB_ENV", None)
+    if args.ipcsub_workers is not None:
+        if not ipcsub_env:
+            sys.stderr.write("[engine] target %r does not support --ipcsub-workers\n"
+                             % current_spec().target)
+            sys.exit(2)
+        if not (0 <= args.ipcsub_workers <= workers):
+            sys.stderr.write("[engine] --ipcsub-workers needs 0..%d\n" % workers)
+            sys.exit(2)
+        n_ipcsub = args.ipcsub_workers
+    elif ipcsub_env:
+        n_ipcsub = 0 if os.environ.get(ipcsub_env) == "0" else default_ipcsub_workers(workers)
+    else:
+        n_ipcsub = None
+    args._ipcsub_workers = n_ipcsub
     mix_slots = None
     mix_plans = None
     map_specs = None
@@ -2774,6 +2848,7 @@ def cmd_run(args):
                 state_feedback=args.state_feedback,
                 state_feedback_workers=args.state_feedback_workers,
                 lsan_worker=args.lsan_worker,
+                ipcsub_workers=n_ipcsub,
                 no_cov=args.no_cov,
                 mock=args.mock,
                 fingerprint_fn=build_fingerprint,
@@ -2913,12 +2988,14 @@ def cmd_run(args):
     load_ubsan_build_hits(shared, out)
     args._known_n = len(kc)
     sys.stderr.write("[engine] rng_seed=%d known: %d crash buckets, %d ubsan sites%s "
-                     "ubsan_nonfatal=%s config_variants=%s state_feedback=%s\n" % (
+                     "ubsan_nonfatal=%s config_variants=%s state_feedback=%s%s\n" % (
                          args.rng_seed, len(kc), len(ku),
                          (" (name mismatch: %s)" % kinfo["name_mismatch"])
                          if kinfo["name_mismatch"] else "", args.ubsan_nonfatal,
                          args.config_variants or current_spec().variant or False,
-                         args.state_feedback))
+                         args.state_feedback,
+                         (" ipcsub_workers=%d/%d" % (n_ipcsub, workers))
+                         if n_ipcsub is not None else ""))
     run_until = time.time() + args.duration
     rq_run_id = "%d-%d" % (os.getpid(), int(time.time() * 1000))
     prior_reqstats = rq_load_prior(out)
@@ -2974,7 +3051,8 @@ def cmd_run(args):
                        map_id=pl["map_id"] or 0,
                        write_seed_copies=w_write_seeds,
                        cross_builds=cross_dicts,
-                       ndebug_cov=bool(pl["is_ndebug"] and pl["coverage"]))
+                       ndebug_cov=bool(pl["is_ndebug"] and pl["coverage"]),
+                       ipcsub=pl["ipcsub"])
             w.rq.run_id = rq_run_id
             p = mp.Process(target=w.run, name="w%d-%s" % (wid, pl["build_name"]))
             p.start()
@@ -3004,6 +3082,10 @@ def cmd_run(args):
         if args.lsan_worker:
             non_nd = [wid for wid in range(workers) if not (nd_lo <= wid < nd_hi)]
             lsan_wid = non_nd[-1] if non_nd else 0
+        ipcsub_wids = None
+        if n_ipcsub is not None:
+            cov_wids = [wid for wid in range(workers) if not (nd_lo <= wid < nd_hi)]
+            ipcsub_wids = select_ipcsub_wids(workers, n_ipcsub, cov_wids=cov_wids)
         for wid in range(workers):
             w_txn = args.fast_txn_ms if wid in fast_txn_wids else None
             eff_txn = w_txn if w_txn is not None else current_spec().txn_timeout
@@ -3027,7 +3109,8 @@ def cmd_run(args):
                        state_feedback=(sf_workers is None or wid in sf_workers),
                        lsan=(wid == lsan_wid),
                        txn_timeout=w_txn, max_wait_ms=w_max_wait,
-                       nogesture=wid in ng_wids)
+                       nogesture=wid in ng_wids,
+                       ipcsub=(wid in ipcsub_wids) if ipcsub_wids is not None else None)
             w.rq.run_id = rq_run_id
             p = mp.Process(target=w.run, name="w%d" % wid)
             p.start()
@@ -3132,7 +3215,12 @@ def write_stats(path, shared, workers, args, final=False):
         "per_boot_fallback": c.get("per_boot_fallback", 0),
         "x11_parents_dropped": c.get("x11_parents_dropped", 0),  # x11 programs, no X
         "confirms": c.get("confirms", 0),              # re-runs of a case with new bits
+        "cov_confirms": c.get("cov_confirms", 0),      # re-runs triggered by new cov bits
         "confirm_kept": c.get("confirm_kept", 0),      # ... that reproduced some
+        "confirm_rate": round(c.get("confirm_kept", 0) / c["cov_confirms"], 4)
+        if c.get("cov_confirms") else (
+            round(c.get("confirm_kept", 0) / c["confirms"], 4) if c.get("confirms") else 0.0
+        ),
         "flaky_bits": c.get("flaky_bits", 0),          # new bits only one run had
         "flaky_retired": c.get("flaky_retired", 0),    # ... retired after FLAKY_MISSES
         "ops": c.get("ops", 0),
@@ -3149,6 +3237,7 @@ def write_stats(path, shared, workers, args, final=False):
         "x11_workers": getattr(args, "x11_workers", None),
         "ndebug_workers": getattr(args, "ndebug_workers", None),
         "nogesture_workers": getattr(args, "nogesture_workers", None),
+        "ipcsub_workers": getattr(args, "_ipcsub_workers", getattr(args, "ipcsub_workers", None)),
         "fast_txn_workers": getattr(args, "fast_txn_workers", 0),
         "fast_txn_ms": getattr(args, "fast_txn_ms", None) if getattr(args, "fast_txn_workers", 0) else None,
         "max_wait_ms": getattr(args, "max_wait_ms", None),
@@ -3178,6 +3267,22 @@ def write_stats(path, shared, workers, args, final=False):
         "backend": BACKEND_KIND,
         "model": MODEL_SOURCE, "final": final,
     }
+    if any(c.get(k) for k in ("confirms_ipcsub", "confirms_no_ipcsub")):
+        lane_stats = {}
+        for lane, suf in (("ipcsub", "_ipcsub"), ("no_ipcsub", "_no_ipcsub")):
+            lc = c.get("confirms" + suf, 0)
+            lcc = c.get("cov_confirms" + suf, 0)
+            lk = c.get("confirm_kept" + suf, 0)
+            lf = c.get("flaky_bits" + suf, 0)
+            denom = lcc or lc
+            lane_stats[lane] = {
+                "confirms": lc,
+                "cov_confirms": lcc,
+                "confirm_kept": lk,
+                "confirm_rate": round(lk / denom, 4) if denom else 0.0,
+                "flaky_bits": lf,
+            }
+        data["ipcsub_stats"] = lane_stats
     mix_slots = getattr(args, "_build_mix_slots", None)
     mix_plans = getattr(args, "_build_mix_plans", None)
     map_specs = getattr(args, "_map_specs", None) or []
@@ -3227,6 +3332,8 @@ def write_stats(path, shared, workers, args, final=False):
                 "x11_workers": sum(1 for p in sw if p["is_x11"]),
                 "ndebug_workers": sum(1 for p in sw if p["is_ndebug"]),
                 "variant_workers": sum(1 for p in sw if p["is_variant"]),
+                **({"ipcsub_workers": sum(1 for p in sw if p.get("ipcsub"))}
+                   if any(p.get("ipcsub") is not None for p in sw) else {}),
                 "execs": ex_b,
                 "execs_per_s": round(ex_b / elapsed, 2),
                 "execs_per_s_per_worker": round(ex_b / elapsed / max(1, nw), 2),
@@ -4032,6 +4139,12 @@ def main():
                         "default `bindgesture swipe:3` bindings don't swallow synthetic "
                         "swipes, and a random variant's `gestures` profile is dropped); "
                         "their findings record the variant")
+    r.add_argument("--ipcsub-workers", dest="ipcsub_workers", type=int, default=None,
+                   metavar="N",
+                   help="run the target's passive IPC event subscriber (sway: ipcsub.py, "
+                        "WLFZ_SWAY_IPCSUB) on only N workers, setting it off on the rest "
+                        "to cut coverage noise (default: ceil(workers/4), or 0 when the "
+                        "target's IPC subscriber env var is set to 0)")
     r.add_argument("--ndebug-workers", dest="ndebug_workers", type=int, default=None,
                    metavar="N",
                    help="N workers fuzz the target's NDEBUG build (sway: BUILD-ndebug, "

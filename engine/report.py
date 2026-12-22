@@ -135,9 +135,12 @@ def render_report(out_dir, title="wl-fuzzer report", limit=200):
         "| Elapsed | %dh%02dm%02ds |" % (el // 3600, (el % 3600) // 60, el % 60),
         "| Execs | %s (%s/s, %s/s/worker) |" % (
             st.get("execs"), st.get("execs_per_s"), st.get("execs_per_s_per_worker")),
-        "| Workers | %s (variants: %s, Xwayland: %s, ndebug: %s, died: %s) |" % (
+        "| Workers | %s (variants: %s, Xwayland: %s, ndebug: %s%s, died: %s) |" % (
             st.get("workers"), st.get("config_variant_workers"),
-            st.get("x11_workers"), st.get("ndebug_workers"), st.get("workers_died")),
+            st.get("x11_workers"), st.get("ndebug_workers"),
+            (", ipcsub: %s" % st.get("ipcsub_workers"))
+            if st.get("ipcsub_workers") is not None else "",
+            st.get("workers_died")),
         "| Edges / corpus | %s / %s |" % (st.get("edges"), st.get("corpus")),
         "| Crashes / hangs / state / UBSan | %s / %s / %s / %s |" % (
             st.get("crashes"), st.get("hangs"), st.get("state"), st.get("ubsan_sites")),

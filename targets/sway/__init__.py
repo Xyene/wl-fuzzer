@@ -19,6 +19,8 @@ CTL_POLICY = os.path.join(HERE, "ctl_allowlist.txt")
 CTL_ENV = "SWAYSOCK"
 # file the client's checkpoints write GET_TREE replies to (state_features)
 STATE_ENV = "WLFZ_STATE_OUT"
+# env var gating the passive IPC event subscriber (targets/sway/ipcsub.py)
+IPCSUB_ENV = "WLFZ_SWAY_IPCSUB"
 INSTANCE_ARGS = ("build=asan|planted|plain[-input][-ndebug][-xwl] (or root=PREFIX), "
                  "variant=PROFILES, libinput_uinput=BOOL, txn_timeout=MS, "
                  "renderer=pixman|gles2|vulkan")
