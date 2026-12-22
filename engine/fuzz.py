@@ -1287,6 +1287,12 @@ class Worker:
                             pass
         return progs
 
+    def _last_saved_seq(self):
+        """The highest number among this worker id's corpus files, 0 if none."""
+        pat = re.compile(r"id_w%d_(\d+)_" % self.wid)
+        return max((int(m.group(1)) for m in map(pat.match, os.listdir(self.corpus_dir)) if m),
+                   default=0)
+
     def save_corpus(self, prog, tag, found=True, died=None, srv=None):
         """Save prog to the corpus; `found`: on this instance, whose
         variant, client-death op indices and observed server objects its
@@ -1294,9 +1300,12 @@ class Worker:
         died/srv recorded when given)."""
         if getattr(self, "ndebug_spec", None) is not None and not getattr(self, "ndebug_cov", False):
             return None    # single-build NDEBUG worker only reads the corpus
-        # monotonic per-worker counter avoids an O(n) listdir on every save
-        self._save_seq = getattr(self, "_save_seq", 0) + 1
         os.makedirs(self.corpus_dir, exist_ok=True)
+        # monotonic per-worker counter avoids an O(n) listdir on every save;
+        # it goes on where an earlier run into this directory stopped
+        if getattr(self, "_save_seq", None) is None:
+            self._save_seq = self._last_saved_seq()
+        self._save_seq += 1
         fn = "id_w%d_%08d_%s.wlfz" % (self.wid, self._save_seq, tag)
         tmp = os.path.join(self.corpus_dir, ".%s.%d" % (fn, os.getpid()))
         with open(tmp, "w") as f:

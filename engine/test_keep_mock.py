@@ -70,6 +70,18 @@ w.one_case(PROG)
 check("repro_saved", len(saved(w)) == 1, saved(w))
 check("repro_retired", w.novel(bmap(100, 200)) == 0)
 
+# a later run into the same directory adds to its corpus: file numbers go on,
+# per worker id, instead of starting over and replacing the first run's files
+first = {f: open(os.path.join(w.corpus_dir, f)).read() for f in saved(w)}
+open(os.path.join(w.corpus_dir, "id_w1_00000007_cov.wlfz"), "w").close()
+w = worker("repro")
+w.runs = [ok([500]), ok([500])]
+w.one_case(fuzz.Program.parse("# wlfz v1\nconnect c1\nroundtrip c1\n"))
+check("resume_keeps_corpus_files",
+      len(saved(w)) == 3 and "id_w0_00000002_cov.wlfz" in saved(w)
+      and all(open(os.path.join(w.corpus_dir, f)).read() == t for f, t in first.items()),
+      saved(w))
+
 # a new edge bit (bit 0) only one run had is not retired at once: it may be
 # another program's to reproduce; after FLAKY_MISSES missed re-runs it is.
 # Count-bucket bits (bit >= 1, hit counts >= 2) retire on their first miss.
